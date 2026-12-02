@@ -55,9 +55,39 @@ flowchart LR
 
 ---
 
-## Quickstart: Windows (AMD ROCm / HIP)
+## Quickstart: Linux & Windows WSL2 (Recommended for AMD ROCm)
 
-Full setup details and troubleshooting live in [docs/WINDOWS_ROCM_RUNBOOK.md](docs/WINDOWS_ROCM_RUNBOOK.md).
+Running inside **WSL2 (Ubuntu 24.04)** or **native Linux** gives tier-1 `ViZDoom` support, zero Visual Studio/MSVC setup, and full AMD ROCm (`hipcc` + `rocFFT` via `ROCDXG`). See [docs/LINUX_WSL_ROCM_RUNBOOK.md](docs/LINUX_WSL_ROCM_RUNBOOK.md).
+
+```bash
+# In WSL2, clone inside the Linux filesystem (~/brian-plays-doom, not /mnt/c)
+git clone https://github.com/nroize/brian-plays-doom.git
+cd brian-plays-doom
+
+# 1. One-shot setup: compiles HIP kernels -> libnef_rocm_kernels.so, builds Rust CLI,
+#    creates Python 3.12 .venv with ViZDoom + PyO3 extension, and runs GPU parity checks
+./scripts/setup_linux_rocm.sh
+
+# 2. Benchmark CPU vs GPU parity, 33.8M real-time scale, and 1.071B scale
+./scripts/run_rocm_bench.sh
+
+# 3. Train offline Visual Cortex CNN & run interactive 33.8M DOOM-SPAUN
+./scripts/run_rocm_doom.sh --scale realtime --scenario my_way_home --train-vision --frames 700
+
+# 4. Run 1.071B neurons & record the 4-panel 35 FPS HD dashboard video
+./scripts/run_rocm_doom.sh --scale flex --scenario my_way_home --frames 2100 --max-minutes 60
+
+# Gracefully checkpoint & free GPU VRAM at any time:
+./scripts/yield_gpu.sh
+```
+
+Pass `--gpu-arch <gfxXXXX>` (e.g. `--gpu-arch gfx1100`, `gfx1201`, `gfx942`) to override the auto-detected AMD GPU target.
+
+---
+
+## Quickstart: Native Windows (AMD HIP SDK)
+
+Full native Windows setup details live in [docs/WINDOWS_ROCM_RUNBOOK.md](docs/WINDOWS_ROCM_RUNBOOK.md).
 
 ```powershell
 git clone https://github.com/nroize/brian-plays-doom.git
@@ -135,15 +165,20 @@ brian-plays-doom/
 │   ├── render_dashboard.py # 4-panel 1280x720 35 FPS HD MP4 dashboard renderer
 │   └── nengo_parity.py     # Automated numerical parity verification against Python `nengo`
 ├── scripts/
-│   ├── setup_windows.ps1       # One-shot Windows + AMD HIP SDK build & Python environment setup
-│   ├── run_rocm_bench.ps1      # GPU parity + realtime + 1.07B VRAM/bandwidth/checkpoint benchmark
-│   ├── run_rocm_doom.ps1       # Offline CNN training + closed-loop ViZDoom + 4-panel MP4 recording
-│   ├── yield_gpu.ps1           # Graceful GPU release helper (<5s checkpoint & exit)
+│   ├── setup_linux_rocm.sh     # One-shot Linux / WSL2 + AMD ROCm build & Python setup
+│   ├── run_rocm_bench.sh       # Linux / WSL2 GPU parity + realtime + 1.07B benchmark
+│   ├── run_rocm_doom.sh        # Linux / WSL2 offline CNN + ViZDoom + 4-panel MP4
+│   ├── yield_gpu.sh            # Linux / WSL2 graceful GPU yield (<5s checkpoint & exit)
+│   ├── setup_windows.ps1       # One-shot native Windows + AMD HIP SDK build & Python setup
+│   ├── run_rocm_bench.ps1      # Native Windows GPU parity + realtime + 1.07B benchmark
+│   ├── run_rocm_doom.ps1       # Native Windows offline CNN + ViZDoom + 4-panel MP4
+│   ├── yield_gpu.ps1           # Native Windows graceful GPU yield (<5s checkpoint & exit)
 │   └── test_hip_kernels_mac.sh # Host clang++ GPU-kernel syntax verifier & CPU-sim parity build
 ├── tests/
 │   └── test_python_pipeline.py # End-to-end PyO3, Nengo parity, checkpoint, and dashboard tests
 └── docs/
     ├── ARCHITECTURE.md
+    ├── LINUX_WSL_ROCM_RUNBOOK.md
     └── WINDOWS_ROCM_RUNBOOK.md
 ```
 
