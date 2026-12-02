@@ -46,12 +46,13 @@ if (Test-Path $YieldFile) {
 }
 
 if ($TrainVision) {
-    Write-Host "`n=== Offline Dual-Stream Visual Cortex CNN Training ($Scale) ===" -ForegroundColor Cyan
+    Write-Host "`n=== Offline 18-ch Dual-Stream Visual Cortex CNN Training ($Scale, DSWGT003) ===" -ForegroundColor Cyan
+    $TrainScenarios = "$Scenario,my_way_home,deadly_corridor,defend_the_center,freedoom1_e1m1,freedoom2_map01"
     & $Py -m doom_spaun.vision_train `
         --scale $Scale `
-        --scenario $Scenario `
-        --samples 600 `
-        --epochs 15 `
+        --scenario $TrainScenarios `
+        --samples 3000 `
+        --epochs 24 `
         --out $VisionWeights
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

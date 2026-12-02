@@ -128,7 +128,7 @@ if [[ "$SKIP_PYTHON" -eq 0 ]]; then
     else
         echo "[4/6] Setting up Python 3.12 .venv + ViZDoom + PyO3 extension..."
         uv venv --python 3.12 .venv
-        uv pip install --python .venv/bin/python maturin numpy scipy pillow matplotlib pytest vizdoom torch
+        uv pip install --python .venv/bin/python maturin numpy scipy pillow matplotlib imageio-ffmpeg pytest vizdoom torch
         echo "[5/6] Building PyO3 extension (doom_spaun_rs)..."
         DOOM_SPAUN_SKIP_HIP_BUILD=1 VIRTUAL_ENV="$REPO_ROOT/.venv" .venv/bin/maturin develop --release
     fi

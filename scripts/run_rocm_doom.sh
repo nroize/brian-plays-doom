@@ -63,12 +63,13 @@ rm -f "$YIELD_FILE"
 
 if [[ "$TRAIN_VISION" -eq 1 ]]; then
     echo ""
-    echo "=== Offline Dual-Stream Visual Cortex CNN Training ($SCALE) ==="
+    echo "=== Offline 18-ch Dual-Stream Visual Cortex CNN Training ($SCALE, DSWGT003) ==="
+    TRAIN_SCENARIOS="${SCENARIO},my_way_home,deadly_corridor,defend_the_center,freedoom1_e1m1,freedoom2_map01"
     "$PY" -m doom_spaun.vision_train \
         --scale "$SCALE" \
-        --scenario "$SCENARIO" \
-        --samples 600 \
-        --epochs 15 \
+        --scenario "$TRAIN_SCENARIOS" \
+        --samples 3000 \
+        --epochs 24 \
         --out "$VISION_WEIGHTS"
 fi
 

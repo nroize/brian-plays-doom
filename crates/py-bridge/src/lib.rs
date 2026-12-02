@@ -77,7 +77,7 @@ impl PyDoomSpaunBrain {
 
     /// Coarse 35 Hz step: runs `n_brain_ticks` inner `dt = 1 ms` spiking ticks and returns
     /// `(move_forward, strafe, turn_delta_deg, attack, use_action, selected_action)`.
-    #[pyo3(signature = (n_brain_ticks, rgb_frame, src_w, src_h, x, y, angle_deg, health, ammo, kills, reward_delta, forward_vel=0.0, turn_vel_deg=0.0))]
+    #[pyo3(signature = (n_brain_ticks, rgb_frame, src_w, src_h, x, y, angle_deg, health, ammo, kills, reward_delta, forward_vel=0.0, turn_vel_deg=0.0, armor=0.0, items=0))]
     #[allow(clippy::too_many_arguments)]
     fn step_frame(
         &mut self,
@@ -95,6 +95,8 @@ impl PyDoomSpaunBrain {
         reward_delta: f32,
         forward_vel: f32,
         turn_vel_deg: f32,
+        armor: f32,
+        items: u32,
     ) -> PyResult<(f32, f32, f32, bool, bool, usize)> {
         let meta = FrameMeta {
             x,
@@ -106,6 +108,8 @@ impl PyDoomSpaunBrain {
             reward_delta,
             forward_vel,
             turn_vel_deg,
+            armor,
+            items,
         };
         let cmd: MotorCmd = py.allow_threads(|| match &mut self.inner {
             BrainInstance::Cpu(b) => b.step_frame(n_brain_ticks, rgb_frame, src_w, src_h, meta),

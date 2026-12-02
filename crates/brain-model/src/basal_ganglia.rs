@@ -1,10 +1,19 @@
-//! Spiking Basal Ganglia & Thalamus Action Selection + Live Reward-Modulated PES RL.
+//! Spiking Basal Ganglia, Thalamus & Biologically Pure 3-Factor TD(lambda) Actor-Critic.
 //!
-//! Implements the exact Gurney-Prescott-Redgrave (2001) / Stewart-Choo-Eliasmith (2010)
-//! spiking Basal Ganglia circuit (`StrD1`, `StrD2`, `STN`, `GPi`, `GPe` with 2 ms AMPA
-//! and 8 ms GABA synapses) + mutually-inhibitory Thalamus WTA gate (`nengo/networks/actionselection.py`).
+//! Combines:
+//! 1. **Spiking Striatal TD(lambda) Value Critic** (`bg_value_critic`, `ens_dim = 2`, `pre_tau = 1.8 s`
+//!    eligibility trace) estimating `V(s_t)` from 8 conjunctive cortical state pairs and computing
+//!    live VTA Dopamine TD prediction error `delta_t = r_bio + gamma * V(s_t) - V(s_{t-1})`.
+//! 2. **Spiking Cortico-Striatal 3-Factor TD(lambda) Actor** (`bg_action_actor_td`, `ens_dim = 2`,
+//!    `pre_tau = 1.5 s` eligibility trace + per-action striatal eligibility trace `action_trace[a]`)
+//!    learning state-dependent action values `Q_TD(s_t, a)` online with zero backpropagation!
+//! 3. **Exact Gurney-Prescott-Redgrave (2001) / Stewart-Choo-Eliasmith (2010)** spiking Basal Ganglia
+//!    circuit (`StrD1`, `StrD2`, `STN`, `GPi`, `GPe` with 2 ms AMPA and 8 ms GABA synapses) +
+//!    mutually-inhibitory Thalamus WTA gate over 10 macro-actions.
 
-use crate::config::{ScaleConfig, NUM_ACTIONS};
+use crate::config::{
+    ScaleConfig, ACTOR_PAIRS_PER_ACTION, NUM_ACTIONS, NUM_ACTOR_TD_DIMS, NUM_CRITIC_PAIRS,
+};
 use crate::hippocampus::HippocampusCues;
 use crate::pfc::PfcGoalState;
 use crate::visual_cortex::VisualFeatures;
@@ -14,6 +23,7 @@ use nef_core::{ComputeBackend, Result, SlabMutableState};
 const TAU_AMPA: f32 = 0.002;
 const TAU_GABA: f32 = 0.008;
 const TAU_THAL: f32 = 0.005;
+const TD_GAMMA: f32 = 0.985;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BgDecision {
@@ -21,14 +31,21 @@ pub struct BgDecision {
     pub thalamus_gates: [f32; NUM_ACTIONS],
     pub selected_action: usize,
     pub pes_delta: f32,
+    pub vta_dopamine_td: f32,
+    pub critic_value: f32,
 }
 
 pub struct BasalGangliaThalamus<B: ComputeBackend> {
-    // 0: action_utility_pes, 1: strD1, 2: strD2, 3: stn, 4: gpi, 5: gpe, 6: thalamus
+    // 0: action_utility_pes
+    // 1: strD1, 2: strD2, 3: stn, 4: gpi, 5: gpe, 6: thalamus
+    // 7: bg_value_critic (2-D Striatal TD(lambda) Value Critic)
+    // 8: bg_action_actor_td (2-D Cortico-Striatal TD(lambda) State-Action Actor)
     pub slabs: Vec<B::SlabHandle>,
     pes_lr: f32,
+    critic_lr: f32,
+    actor_lr: f32,
 
-    // Device buffers (all tiny: length NUM_ACTIONS = 8)
+    // Device buffers (length NUM_ACTIONS = 10)
     raw_util_in: B::VecBuf,
     util_dec: B::VecBuf,
     util_filt: B::VecBuf,
@@ -57,9 +74,26 @@ pub struct BasalGangliaThalamus<B: ComputeBackend> {
     thal_dec: B::VecBuf,
     thal_filt: B::VecBuf,
 
+    // 3-Factor Spiking Striatal TD(lambda) Critic buffers (`in = 16`, `out/err = 8`)
+    critic_in: B::VecBuf,
+    critic_dec: B::VecBuf,
+    critic_filt: B::VecBuf,
+    critic_err: B::VecBuf,
+
+    // 3-Factor Spiking Cortico-Striatal TD(lambda) Actor buffers (`in = 80`, `out/err = 40`)
+    actor_in: B::VecBuf,
+    actor_dec: B::VecBuf,
+    actor_filt: B::VecBuf,
+    actor_err: B::VecBuf,
+
+    // Live TD(lambda) state
     last_selected: usize,
     last_utilities: [f32; NUM_ACTIONS],
     last_thal: [f32; NUM_ACTIONS],
+    action_trace: [f32; NUM_ACTIONS],
+    prev_value: f32,
+    last_value: f32,
+    last_td_error: f32,
     reward_baseline: f32,
     scan_phase: u32,
     pub last_pes_delta: f32,
@@ -70,7 +104,15 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         let specs = cfg.basal_ganglia_specs();
         let pes_lr = match specs[0].plastic {
             nef_core::PlasticMode::Pes { learning_rate, .. } => learning_rate,
-            _ => 8e-4,
+            _ => 2.5e-4,
+        };
+        let critic_lr = match specs[7].plastic {
+            nef_core::PlasticMode::Pes { learning_rate, .. } => learning_rate,
+            _ => 4.0e-5,
+        };
+        let actor_lr = match specs[8].plastic {
+            nef_core::PlasticMode::Pes { learning_rate, .. } => learning_rate,
+            _ => 3.0e-5,
         };
         let mut slabs = Vec::with_capacity(specs.len());
         for spec in &specs {
@@ -81,6 +123,8 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         Ok(Self {
             slabs,
             pes_lr,
+            critic_lr,
+            actor_lr,
             raw_util_in: a()?,
             util_dec: a()?,
             util_filt: a()?,
@@ -102,16 +146,29 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             thal_in: a()?,
             thal_dec: a()?,
             thal_filt: a()?,
+            critic_in: backend.alloc_vec(NUM_CRITIC_PAIRS * 2)?,
+            critic_dec: backend.alloc_vec(NUM_CRITIC_PAIRS)?,
+            critic_filt: backend.alloc_vec(NUM_CRITIC_PAIRS)?,
+            critic_err: backend.alloc_vec(NUM_CRITIC_PAIRS)?,
+            actor_in: backend.alloc_vec(NUM_ACTOR_TD_DIMS * 2)?,
+            actor_dec: backend.alloc_vec(NUM_ACTOR_TD_DIMS)?,
+            actor_filt: backend.alloc_vec(NUM_ACTOR_TD_DIMS)?,
+            actor_err: backend.alloc_vec(NUM_ACTOR_TD_DIMS)?,
             last_selected: 0,
             last_utilities: [0.0; NUM_ACTIONS],
             last_thal: [0.0; NUM_ACTIONS],
+            action_trace: [0.0; NUM_ACTIONS],
+            prev_value: 0.0,
+            last_value: 0.0,
+            last_td_error: 0.0,
             reward_baseline: 0.0,
             scan_phase: 0,
             last_pes_delta: 0.0,
         })
     }
 
-    /// Reset transient synaptic buffers between episodes while preserving learned PES decoders.
+    /// Reset transient synaptic & eligibility buffers between episodes while preserving
+    /// all online-learned Critic, Actor, and Utility PES decoders!
     pub fn reset_episode_synapses(&mut self, backend: &B) -> Result<()> {
         backend.zero_vec(&mut self.util_filt)?;
         backend.zero_vec(&mut self.str_d1_gaba)?;
@@ -119,14 +176,20 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         backend.zero_vec(&mut self.stn_ampa)?;
         backend.zero_vec(&mut self.gpe_gaba)?;
         backend.zero_vec(&mut self.thal_filt)?;
+        backend.zero_vec(&mut self.critic_filt)?;
+        backend.zero_vec(&mut self.actor_filt)?;
+        self.action_trace = [0.0; NUM_ACTIONS];
+        self.prev_value = 0.0;
+        self.last_value = 0.0;
+        self.last_td_error = 0.0;
         self.reward_baseline = 0.0;
         self.scan_phase = 0;
         self.last_selected = 0;
         Ok(())
     }
 
-    /// Compute action utility inputs from PFC + Hippocampus + Vision and compute
-    /// homeostatic advantage-centered PES error for the plastic `bg_action_utility_pes` slab.
+    /// Compute Striatal TD(lambda) Value Critic & 3-Factor Actor updates plus 10-action cortical
+    /// utilities driven by Vision + Hippocampus + PFC + learned spiking `Q_TD(s, a)`.
     #[allow(clippy::too_many_arguments)]
     pub fn update_frame_inputs(
         &mut self,
@@ -134,35 +197,148 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         vis: &VisualFeatures,
         hipp: &HippocampusCues,
         pfc: &PfcGoalState,
-        reward_delta: f32,
+        bio_reward: f32,
+        damage_signal: f32,
         health_norm: f32,
         ammo_norm: f32,
         turn_bias_sign: f32,
         stall_level: f32,
+        locked_door_suppress: f32,
+        has_landmark_memory: bool,
     ) -> Result<()> {
         let wall_blocked = vis.wall_center;
         let open_left = (1.0 - vis.wall_left).max(0.0);
         let open_right = (1.0 - vis.wall_right).max(0.0);
         let enemy_any = vis.enemy_center.max(vis.enemy_left).max(vis.enemy_right);
         let med_any = vis.medkit_center.max(vis.medkit_left).max(vis.medkit_right);
+        let ammo_key_any = vis.ammo_key_center.max(vis.ammo_key_left).max(vis.ammo_key_right);
+        let door_any = vis
+            .door_switch_center
+            .max(vis.door_switch_left)
+            .max(vis.door_switch_right);
+        let exit_any = vis
+            .exit_goal_center
+            .max(vis.exit_goal_left)
+            .max(vis.exit_goal_right);
         let has_ammo = if ammo_norm > 0.02 { 1.0_f32 } else { 0.0_f32 };
 
+        // -------------------------------------------------------------------
+        // 1. Spiking Striatal TD(lambda) Value Critic V(s_t) & VTA Dopamine delta_t
+        // -------------------------------------------------------------------
+        let mut critic_cur = [0.0_f32; NUM_CRITIC_PAIRS];
+        backend.download_vec(&self.critic_filt, &mut critic_cur)?;
+        let v_now = (critic_cur.iter().sum::<f32>() / (NUM_CRITIC_PAIRS as f32)).clamp(-2.0, 2.0);
+        let td_error = (bio_reward + TD_GAMMA * v_now - self.prev_value).clamp(-1.5, 1.5);
+        self.last_value = v_now;
+        self.last_td_error = td_error;
+        self.prev_value = v_now;
+
+        // 8 conjunctive 2-D cortical state pairs for Striatal Value Critic (bounded in [-1, 1])
+        let c_in: [f32; NUM_CRITIC_PAIRS * 2] = [
+            enemy_any * 2.0 - 1.0,
+            ammo_norm * 2.0 - 1.0,
+            health_norm * 2.0 - 1.0,
+            med_any * 2.0 - 1.0,
+            wall_blocked * 2.0 - 1.0,
+            stall_level * 2.0 - 1.0,
+            door_any * 2.0 - 1.0,
+            exit_any * 2.0 - 1.0,
+            hipp.novelty * 2.0 - 1.0,
+            hipp.place_reward.clamp(-1.0, 1.0),
+            hipp.goal_memory_strength * 2.0 - 1.0,
+            ammo_key_any * 2.0 - 1.0,
+            (pfc.engage - pfc.retreat).clamp(-1.0, 1.0),
+            (pfc.interact + pfc.unlock_door - pfc.explore).clamp(-1.0, 1.0),
+            hipp.place_safety.clamp(-1.0, 1.0),
+            damage_signal * 2.0 - 1.0,
+        ];
+        backend.upload_vec(&mut self.critic_in, &c_in)?;
+
+        // PES sign convention: delta_d = -lr * err * pre_filtered => err = -td_error gives +td_error * e_i(t)!
+        let mut c_err = [0.0_f32; NUM_CRITIC_PAIRS];
+        for k in 0..NUM_CRITIC_PAIRS {
+            c_err[k] = (-td_error + 0.02 * critic_cur[k]).clamp(-1.5, 1.5);
+        }
+        backend.upload_vec(&mut self.critic_err, &c_err)?;
+
+        // -------------------------------------------------------------------
+        // 2. Spiking Cortico-Striatal 3-Factor TD(lambda) State-Action Actor Q_TD(s, a)
+        // -------------------------------------------------------------------
+        for a in 0..NUM_ACTIONS {
+            self.action_trace[a] *= 0.93;
+        }
+        if self.last_selected < NUM_ACTIONS {
+            self.action_trace[self.last_selected] = (self.action_trace[self.last_selected] + 1.0).min(2.0);
+        }
+
+        let mut actor_cur = [0.0_f32; NUM_ACTOR_TD_DIMS];
+        backend.download_vec(&self.actor_filt, &mut actor_cur)?;
+        let mut q_td = [0.0_f32; NUM_ACTIONS];
+        for (a, q_slot) in q_td.iter_mut().enumerate() {
+            let base = a * ACTOR_PAIRS_PER_ACTION;
+            let mean_q = (actor_cur[base]
+                + actor_cur[base + 1]
+                + actor_cur[base + 2]
+                + actor_cur[base + 3])
+                * 0.25;
+            *q_slot = mean_q;
+        }
+        // Zero-mean advantage centering across actions prevents runaway single-action saturation!
+        let q_mean = q_td.iter().sum::<f32>() / (NUM_ACTIONS as f32);
+        for q_slot in &mut q_td {
+            *q_slot = (*q_slot - q_mean).clamp(-0.22, 0.24);
+        }
+
+        let open_bias = (open_left - open_right).clamp(-1.0, 1.0);
+        let goal_drive = (pfc.interact + pfc.unlock_door + hipp.goal_memory_strength).clamp(0.0, 1.0);
+        let shared_pairs: [(f32, f32); ACTOR_PAIRS_PER_ACTION] = [
+            (enemy_any * 2.0 - 1.0, ammo_norm * 2.0 - 1.0),
+            (wall_blocked * 2.0 - 1.0, open_bias),
+            (door_any.max(exit_any) * 2.0 - 1.0, med_any.max(ammo_key_any) * 2.0 - 1.0),
+            (hipp.novelty * 2.0 - 1.0, goal_drive * 2.0 - 1.0),
+        ];
+        let mut a_in = [0.0_f32; NUM_ACTOR_TD_DIMS * 2];
+        let mut a_err = [0.0_f32; NUM_ACTOR_TD_DIMS];
+        for (a, &trace_a) in self.action_trace.iter().enumerate() {
+            for (p, &(x0, x1)) in shared_pairs.iter().enumerate() {
+                let d_idx = a * ACTOR_PAIRS_PER_ACTION + p;
+                a_in[d_idx * 2] = x0;
+                a_in[d_idx * 2 + 1] = x1;
+                // 3-factor rule: pre-trace (1.5s) * action_trace[a] * VTA dopamine delta_t + homeostasis
+                a_err[d_idx] = (-td_error * trace_a + 0.06 * actor_cur[d_idx]).clamp(-1.0, 1.0);
+            }
+        }
+        backend.upload_vec(&mut self.actor_in, &a_in)?;
+        backend.upload_vec(&mut self.actor_err, &a_err)?;
+
+        // -------------------------------------------------------------------
+        // 3. Innate SPAUN Cortical Utilities + Learned Spiking Q_TD(s, a)
+        // -------------------------------------------------------------------
         // Doorways & hallways sit around wall_center = 0.35..0.54; true close walls are >= 0.56
         let wall_turn_drive = ((wall_blocked - 0.54).max(0.0) / 0.46).min(1.0).max(stall_level);
         // Require stronger medkit/vest confidence so textured walls don't falsely trigger SEEK_MEDKIT
         let med_thresh = if health_norm < 0.70 { 0.36 } else { 0.54 };
         let med_eff = ((med_any - med_thresh).max(0.0) / (1.0 - med_thresh)).min(1.0);
+        let key_eff = ((ammo_key_any - 0.38).max(0.0) / 0.62).min(1.0);
+        let pickup_eff = med_eff.max(0.85 * key_eff);
+
         // Calibrated enemy sensitivity: real ViZDoom enemy detections ramp strongly over [0.10, 0.45]
         let enemy_c_eff = ((vis.enemy_center - 0.10).max(0.0) / 0.35).min(1.0);
         let enemy_l_eff = ((vis.enemy_left - 0.10).max(0.0) / 0.35).min(1.0);
         let enemy_r_eff = ((vis.enemy_right - 0.10).max(0.0) / 0.35).min(1.0);
         let enemy_eff = enemy_c_eff.max(enemy_l_eff).max(enemy_r_eff);
 
+        // Door/switch & exit salience (inhibited temporarily right after hitting a locked door without key)
+        let door_eff = ((door_any - 0.26).max(0.0) / 0.74).min(1.0) * (1.0 - locked_door_suppress);
+        let exit_eff = ((exit_any - 0.24).max(0.0) / 0.76).min(1.0);
+        let interact_eff = exit_eff.max(0.88 * door_eff);
+
         self.scan_phase = self.scan_phase.wrapping_add(1);
         // In wide-open armed arenas with no visible enemy, periodically sweep view to acquire targets 360°
         let open_arena_scan = has_ammo > 0.5
             && enemy_eff < 0.08
             && wall_blocked < 0.28
+            && interact_eff < 0.20
             && (self.scan_phase % 32) < 14;
         let scan_boost = if open_arena_scan { 0.62 } else { 0.0 };
 
@@ -170,12 +346,13 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
 
         let combat_suppress = (1.0 - 0.82 * enemy_eff * has_ammo).max(0.12);
         let wall_suppress = (1.0 - 0.88 * wall_turn_drive).max(0.10);
-        let item_suppress = (1.0 - 0.65 * med_eff).max(0.20);
+        let item_suppress = (1.0 - 0.65 * pickup_eff).max(0.20);
+        let interact_suppress = (1.0 - 0.68 * interact_eff).max(0.20);
         let scan_suppress = if open_arena_scan { 0.45 } else { 1.0 };
 
-        // 0: EXPLORE_FWD (cruises cleanly through doorways & corridors; yields to walls, enemies, scans, and vests)
-        let fwd_base = 0.66 + 0.18 * (1.0 - wall_blocked) + 0.12 * pfc.explore.max(0.0) + 0.10 * hipp.novelty;
-        u[0] = fwd_base * wall_suppress * combat_suppress * item_suppress * scan_suppress;
+        // 0: EXPLORE_FWD
+        let fwd_base = 0.66 + 0.18 * (1.0 - wall_blocked) + 0.12 * pfc.explore.max(0.0) + 0.12 * hipp.novelty;
+        u[0] = fwd_base * wall_suppress * combat_suppress * item_suppress * interact_suppress * scan_suppress;
 
         // Hysteresis + Basal Ganglia turn-commitment momentum prevents left/right ping-pong in dead-end corners!
         let commit_l = if self.last_selected == 1 && wall_turn_drive > 0.10 {
@@ -202,18 +379,18 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             + 0.86 * wall_turn_drive * (0.35 + 0.65 * open_left)
             + commit_l
             + (if turn_bias_sign > 0.0 { scan_boost } else { 0.0 })
-            + 0.24 * hipp.explore_turn_hint.max(0.0)
+            + 0.28 * hipp.explore_turn_hint.max(0.0)
             + 1.05 * aim_left * has_ammo
-            + 0.38 * (vis.medkit_left - vis.medkit_right).max(0.0) * med_eff;
+            + 0.36 * (vis.medkit_left - vis.medkit_right).max(0.0) * med_eff;
 
         // 2: TURN_RIGHT
         u[2] = 0.22
             + 0.86 * wall_turn_drive * (0.35 + 0.65 * open_right)
             + commit_r
             + (if turn_bias_sign <= 0.0 { scan_boost } else { 0.0 })
-            + 0.24 * (-hipp.explore_turn_hint).max(0.0)
+            + 0.28 * (-hipp.explore_turn_hint).max(0.0)
             + 1.05 * aim_right * has_ammo
-            + 0.38 * (vis.medkit_right - vis.medkit_left).max(0.0) * med_eff;
+            + 0.36 * (vis.medkit_right - vis.medkit_left).max(0.0) * med_eff;
 
         // 3: STRAFE_LEFT
         u[3] = 0.18 + 0.24 * enemy_eff * open_left * (1.0 - enemy_c_eff) + 0.15 * vis.motion_right;
@@ -224,10 +401,10 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         let fire_drive = enemy_c_eff.max(0.55 * enemy_eff);
         u[5] = 0.20 + (1.16 * fire_drive + 0.22 * pfc.engage.max(0.0)) * has_ammo;
 
-        // 6: SEEK_MEDKIT (pursues green armor vests & medkits decisively once clearly sighted!)
+        // 6: SEEK_MEDKIT (pursues medkits, armor vests, keycards & ammo pickups!)
         let med_urgency = 1.0 + 0.45 * (1.0 - health_norm);
         u[6] = 0.18
-            + (1.05 * med_eff + 0.28 * hipp.medkit_memory_strength + 0.20 * pfc.seek_medkit.max(0.0))
+            + (1.02 * pickup_eff + 0.22 * hipp.medkit_memory_strength + 0.18 * pfc.seek_medkit.max(0.0))
                 * med_urgency;
 
         // 7: RETREAT_DODGE
@@ -236,24 +413,54 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             + 0.25 * (-hipp.place_safety).max(0.0)
             + 0.45 * (1.0 - health_norm) * enemy_any * (1.0 - 0.5 * has_ammo);
 
-        for val in &mut u {
-            *val = val.clamp(0.15, 1.38);
+        // 8: INTERACT_USE (approach and activate doors, switches, lifts, and exit buttons!)
+        let close_wall_door_bonus = if wall_blocked > 0.62 && stall_level > 0.35 && locked_door_suppress < 0.2 {
+            0.35
+        } else {
+            0.0
+        };
+        u[8] = 0.16
+            + (1.18 * exit_eff + 0.94 * door_eff + 0.22 * pfc.interact.max(0.0) + close_wall_door_bonus)
+                * combat_suppress;
+
+        // 9: NAVIGATE_GOAL (only engages when a real episode landmark was memorized & unbound above noise!)
+        let nav_goal_drive = if has_landmark_memory
+            && hipp.goal_memory_strength > 0.30
+            && interact_eff < 0.35
+        {
+            (0.82 * hipp.goal_memory_strength + 0.42 * pfc.unlock_door.max(0.0))
+                * combat_suppress
+                * wall_suppress
+        } else {
+            0.0
+        };
+        u[9] = 0.16 + nav_goal_drive;
+
+        // Add zero-mean advantage-centered spiking Q_TD(s, a) onto cortical utilities!
+        // Gate ENGAGE_FIRE bonus by ammo & active target presence so learned fire value never overrides aiming.
+        for (a, u_slot) in u.iter_mut().enumerate() {
+            let td_bonus = if a == 5 {
+                q_td[a] * has_ammo * (if enemy_eff > 0.06 { 1.0 } else { 0.15 })
+            } else if a == 9 && !has_landmark_memory {
+                0.0
+            } else {
+                q_td[a]
+            };
+            *u_slot = (*u_slot + td_bonus).clamp(0.15, 1.42);
         }
         backend.upload_vec(&mut self.raw_util_in, &u)?;
 
-        // Homeostatic advantage-centered PES error (prevents runaway single-action saturation!):
-        // - Selected action target = raw_u + 0.32 * advantage (bounded in [0.15, 1.38])
-        // - Unselected actions gently regularize back toward raw_u (synaptic homeostasis)
-        let r_clipped = reward_delta.clamp(-1.0, 1.0);
-        let adv = (r_clipped - self.reward_baseline - 0.35 * stall_level).clamp(-0.8, 0.8);
-        self.reward_baseline = 0.96 * self.reward_baseline + 0.04 * r_clipped;
+        // Homeostatic advantage-centered PES error for `bg_action_utility_pes`
+        // driven directly by live VTA Dopamine TD error `td_error`!
+        let adv = (td_error - 0.25 * stall_level).clamp(-0.8, 0.8);
+        self.reward_baseline = 0.96 * self.reward_baseline + 0.04 * bio_reward.clamp(-1.0, 1.0);
 
         let mut cur_u = [0.0_f32; NUM_ACTIONS];
         backend.download_vec(&self.util_filt, &mut cur_u)?;
         let mut err = [0.0_f32; NUM_ACTIONS];
         for i in 0..NUM_ACTIONS {
             if i == self.last_selected {
-                let target_i = (u[i] + 0.32 * adv).clamp(0.15, 1.38);
+                let target_i = (u[i] + 0.30 * adv).clamp(0.15, 1.42);
                 err[i] = (cur_u[i] - target_i).clamp(-0.6, 0.6);
             } else {
                 err[i] = (0.20 * (cur_u[i] - u[i])).clamp(-0.3, 0.3);
@@ -263,10 +470,20 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         Ok(())
     }
 
-    /// Execute one `dt = 1 ms` spiking step through PES utility -> BG nuclei -> Thalamus WTA.
-    /// Completely device-resident with ZERO host-device synchronization!
+    /// Execute one `dt = 1 ms` spiking step through Striatal TD(lambda) Critic & Actor
+    /// -> PES utility -> Gurney-Prescott-Redgrave BG nuclei -> Thalamus WTA (zero host sync!).
     pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<()> {
-        // 0: Plastic action-utility slab + online reward PES
+        // 7: Striatal 2-D TD(lambda) Value Critic + 1.8 s eligibility-trace PES update
+        backend.encode_lif_and_decode(&mut self.slabs[7], &self.critic_in, &mut self.critic_dec, dt)?;
+        backend.lowpass_step(&mut self.critic_filt, &self.critic_dec, 0.02, dt)?;
+        backend.pes_update_inplace(&mut self.slabs[7], &self.critic_err, self.critic_lr, dt)?;
+
+        // 8: Cortico-Striatal 2-D 3-Factor TD(lambda) Actor + 1.5 s eligibility-trace PES update
+        backend.encode_lif_and_decode(&mut self.slabs[8], &self.actor_in, &mut self.actor_dec, dt)?;
+        backend.lowpass_step(&mut self.actor_filt, &self.actor_dec, 0.02, dt)?;
+        backend.pes_update_inplace(&mut self.slabs[8], &self.actor_err, self.actor_lr, dt)?;
+
+        // 0: Plastic action-utility slab + online dopamine PES
         backend.encode_lif_and_decode(
             &mut self.slabs[0],
             &self.raw_util_in,
@@ -314,17 +531,20 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         Ok(())
     }
 
-    /// Collect and reset spikes and PES telemetry across all 7 BG/Thalamus slabs once per DOOM frame.
+    /// Collect and reset spikes and PES telemetry across all 9 BG/Striatal/Thalamus slabs once per DOOM frame.
     pub fn take_frame_telemetry(&mut self, backend: &B) -> Result<u64> {
         let mut spikes = 0u64;
         for slab in &mut self.slabs {
             spikes += backend.take_slab_spikes(slab)?;
         }
-        self.last_pes_delta = backend.take_slab_pes_delta(&mut self.slabs[0])?;
+        let d_util = backend.take_slab_pes_delta(&mut self.slabs[0])?;
+        let d_critic = backend.take_slab_pes_delta(&mut self.slabs[7])?;
+        let d_actor = backend.take_slab_pes_delta(&mut self.slabs[8])?;
+        self.last_pes_delta = d_util + d_critic + d_actor;
         Ok(spikes)
     }
 
-    /// Read out the selected winning action and utilities once per DOOM frame.
+    /// Read out the selected winning action, utilities, and VTA Dopamine TD telemetry once per frame.
     pub fn readout_decision(&mut self, backend: &B) -> Result<BgDecision> {
         backend.download_vec(&self.thal_filt, &mut self.last_thal)?;
         backend.download_vec(&self.util_filt, &mut self.last_utilities)?;
@@ -346,6 +566,8 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             thalamus_gates: self.last_thal,
             selected_action: best_idx,
             pes_delta: self.last_pes_delta,
+            vta_dopamine_td: self.last_td_error,
+            critic_value: self.last_value,
         })
     }
 
@@ -364,7 +586,7 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
     }
 
     pub fn dump_synapse_memories(&self, backend: &B) -> Result<Vec<(String, Vec<f32>)>> {
-        let mut out = Vec::with_capacity(6);
+        let mut out = Vec::with_capacity(10);
         for (name, buf) in [
             ("bg.syn.util", &self.util_filt),
             ("bg.syn.d1", &self.str_d1_gaba),
@@ -372,15 +594,21 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             ("bg.syn.stn", &self.stn_ampa),
             ("bg.syn.gpe", &self.gpe_gaba),
             ("bg.syn.thal", &self.thal_filt),
+            ("bg.syn.critic", &self.critic_filt),
+            ("bg.syn.actor", &self.actor_filt),
         ] {
             let mut v = vec![0.0_f32; backend.vec_len(buf)];
             backend.download_vec(buf, &mut v)?;
             out.push((name.to_string(), v));
         }
-        out.push((
-            "bg.reward_baseline".to_string(),
-            vec![self.reward_baseline, self.scan_phase as f32],
-        ));
+        let mut td_state = Vec::with_capacity(NUM_ACTIONS + 5);
+        td_state.push(self.reward_baseline);
+        td_state.push(self.scan_phase as f32);
+        td_state.push(self.prev_value);
+        td_state.push(self.last_value);
+        td_state.push(self.last_td_error);
+        td_state.extend_from_slice(&self.action_trace);
+        out.push(("bg.td_state".to_string(), td_state));
         Ok(out)
     }
 
@@ -389,7 +617,18 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         backend: &B,
         mems: &std::collections::HashMap<String, Vec<f32>>,
     ) -> Result<()> {
-        if let Some(v) = mems.get("bg.reward_baseline") {
+        if let Some(v) = mems.get("bg.td_state") {
+            if v.len() >= 5 {
+                self.reward_baseline = v[0];
+                self.scan_phase = v[1].max(0.0) as u32;
+                self.prev_value = v[2];
+                self.last_value = v[3];
+                self.last_td_error = v[4];
+                if v.len() >= 5 + NUM_ACTIONS {
+                    self.action_trace.copy_from_slice(&v[5..5 + NUM_ACTIONS]);
+                }
+            }
+        } else if let Some(v) = mems.get("bg.reward_baseline") {
             if let Some(&b) = v.first() {
                 self.reward_baseline = b;
             }
@@ -414,6 +653,12 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         }
         if let Some(v) = mems.get("bg.syn.thal") {
             backend.upload_vec(&mut self.thal_filt, v)?;
+        }
+        if let Some(v) = mems.get("bg.syn.critic") {
+            backend.upload_vec(&mut self.critic_filt, v)?;
+        }
+        if let Some(v) = mems.get("bg.syn.actor") {
+            backend.upload_vec(&mut self.actor_filt, v)?;
         }
         Ok(())
     }

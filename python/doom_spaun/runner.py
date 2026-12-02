@@ -1,14 +1,14 @@
 """Main closed-loop DOOM-SPAUN runner (coarse 35 Hz PyO3 bridge + graceful GPU yield guard).
 
 Example usage:
-  # Quick CPU demo (tiny ~119k neurons, synthetic 3D maze, 4-panel MP4 video):
+  # Quick CPU/Metal demo (tiny ~122k neurons, synthetic 3D maze, 4-panel MP4 video):
   python -m doom_spaun.runner --scale tiny --scenario synthetic --frames 120 --record-video outputs/demo.mp4
 
-  # AMD ROCm/HIP real-time scale (~33.8M neurons @ ~35 FPS in ViZDoom My Way Home):
-  python -m doom_spaun.runner --scale realtime --backend rocm --scenario my_way_home --frames 700
+  # AMD ROCm/HIP real-time scale (~35.1M neurons @ ~35 FPS in full Freedoom E1M1):
+  python -m doom_spaun.runner --scale realtime --backend rocm --scenario freedoom1_e1m1 --frames 1400
 
   # AMD ROCm/HIP 1.07B-neuron scale with graceful yield sentinel & checkpointing:
-  python -m doom_spaun.runner --scale flex --backend rocm --scenario my_way_home \
+  python -m doom_spaun.runner --scale flex --backend rocm --scenario freedoom1_e1m1 \
       --frames 2100 --ticks 29 --yield-on-file yield_gpu.flag \
       --save-checkpoint checkpoints/flex_run.dscheckpoint \
       --record-video outputs/doom_spaun_1B.mp4
@@ -32,8 +32,13 @@ def main() -> None:
     parser.add_argument("--scale", choices=["tiny", "dev", "realtime", "flex"], default="tiny")
     parser.add_argument("--backend", choices=["auto", "cpu", "metal", "rocm"], default="auto")
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--scenario", default="synthetic", help="synthetic | my_way_home | deadly_corridor | basic | defend_the_center")
+    parser.add_argument(
+        "--scenario",
+        default="synthetic",
+        help="synthetic | my_way_home | deadly_corridor | basic | defend_the_center | health_gathering | freedoom1_e1m1 | freedoom2_map01",
+    )
     parser.add_argument("--wad", type=str, default=None, help="Optional custom WAD path (e.g. DOOM1.WAD)")
+    parser.add_argument("--map", type=str, default=None, help="Optional DOOM map name (e.g. e1m1, map01)")
     parser.add_argument("--visible", action="store_true", help="Show live ViZDoom window")
     parser.add_argument("--vision-weights", type=Path, default=None, help="Path to offline-trained .dsweights")
     parser.add_argument("--frames", type=int, default=140, help="DOOM frames to simulate (35 frames = 1 sim sec)")
@@ -80,6 +85,7 @@ def main() -> None:
     env = make_env(
         scenario=args.scenario,
         wad_path=args.wad,
+        doom_map=args.map,
         width=max(img_w, 320) if args.record_video else img_w,
         height=max(img_h, 200) if args.record_video else img_h,
         visible=args.visible,
@@ -92,6 +98,7 @@ def main() -> None:
     start_wall = time.perf_counter()
     st = env.reset()
     yield_reason: Optional[str] = None
+    levels_cleared = 0
 
     try:
         for frame_idx in range(args.frames):
@@ -106,6 +113,9 @@ def main() -> None:
                 break
 
             if st.done:
+                if st.level_completed:
+                    levels_cleared += 1
+                    print(f"  *** LEVEL COMPLETED at frame {frame_idx}! (total clears={levels_cleared}) ***")
                 st = env.reset()
                 brain.reset_episode()
 
@@ -124,6 +134,8 @@ def main() -> None:
                 st.reward_delta,
                 st.forward_vel,
                 st.turn_vel_deg,
+                st.armor,
+                st.items,
             )
             tel = json.loads(brain.telemetry_json())
 
@@ -134,7 +146,13 @@ def main() -> None:
                     hipp_map,
                     tel,
                     cmd,
-                    {"health": st.health, "ammo": st.ammo, "kills": st.kills},
+                    {
+                        "health": st.health,
+                        "ammo": st.ammo,
+                        "kills": st.kills,
+                        "armor": st.armor,
+                        "items": st.items,
+                    },
                 )
 
             if log_f is not None:
@@ -144,8 +162,8 @@ def main() -> None:
                 print(
                     f"  Frame {frame_idx + 1:4d}/{args.frames} | "
                     f"{tel['last_frame_wall_ms']:6.1f} ms/frame ({tel['ms_per_brain_tick']:5.2f} ms/tick) | "
-                    f"pos=({st.x:6.1f},{st.y:6.1f}) HP={st.health:3.0f} K={st.kills} | "
-                    f"act={tel['selected_action_name']:<13} | PES={tel['bg_pes_delta']:.2e}"
+                    f"pos=({st.x:6.1f},{st.y:6.1f}) HP={st.health:3.0f} K={st.kills} I={st.items} | "
+                    f"act={tel['selected_action_name']:<13} | V={tel['critic_value']:+.2f} TD={tel['vta_dopamine_td']:+.2f}"
                 )
 
             if (
@@ -167,7 +185,7 @@ def main() -> None:
             ts = time.perf_counter()
             nbytes = brain.save_checkpoint(str(args.save_checkpoint))
             print(
-                f"[Checkpoint] Saved {nbytes / 1e6:.2f} MB in {time.perf_counter() - ts:.2f}s -> {args.save_checkpoint}"
+                f"[Checkpoint] Saved {nbytes / 1e6:.1f} MB in {time.perf_counter() - ts:.2f}s -> {args.save_checkpoint}"
             )
         if recorder is not None:
             recorder.close()

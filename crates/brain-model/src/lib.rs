@@ -1,11 +1,11 @@
-//! Complete DOOM-SPAUN Spiking Cognitive Architecture (`DoomSpaunBrain<B>`).
+//! Complete DOOM-SPAUN v2 Spiking Cognitive Architecture (`DoomSpaunBrain<B>`).
 //!
 //! Connects all 5 brain regions over a single generic `ComputeBackend`:
-//!   Visual Cortex (Spiking Dual-Stream CNN)
-//!   -> Hippocampus (High-D SSP Map + FFT Circular Convolution + 2D Voja/PES Place Cells)
-//!   -> Prefrontal Cortex (D-dim Recurrent Working Memory + Tactical Goal Binding)
-//!   -> Basal Ganglia & Thalamus (Stewart-Choo-Eliasmith Spiking WTA + Reward PES RL)
-//!   -> Cerebellum & Motor Cortex (Online Error PES + Continuous DOOM Motor Output)
+//!   Visual Cortex (Spiking Dual-Stream CNN -> 18 DOOM-level semantic channels)
+//!   -> Hippocampus (High-D SSP Map + FFT Circular Convolution + PFC-gated unbinding + 2D Voja/PES Place Cells)
+//!   -> Prefrontal Cortex (D-dim Recurrent Working Memory + 6 SPAUN Subgoals + Episodic Key-Door Binding)
+//!   -> Basal Ganglia & Thalamus (3-Factor Spiking TD(lambda) Critic & Actor + Exact Gurney-Prescott-Redgrave WTA)
+//!   -> Cerebellum & Motor Cortex (Online Error PES + Continuous DOOM Motor Output + Edge-Triggered USE)
 
 pub mod basal_ganglia;
 pub mod checkpoint;
@@ -22,7 +22,7 @@ use checkpoint::{
 };
 pub use config::{BrainBudget, ScaleConfig, ScalePreset, ACTION_NAMES, NUM_ACTIONS};
 use hippocampus::Hippocampus;
-pub use hippocampus::{HippocampalMapSnapshot, HippocampusCues};
+pub use hippocampus::{HippQueryMode, HippocampalMapSnapshot, HippocampusCues};
 pub use motor_cortex::MotorCmd;
 use motor_cortex::MotorCerebellum;
 use nef_core::{ComputeBackend, DeviceMemInfo, Result, Vocabulary};
@@ -30,7 +30,7 @@ use pfc::{PfcGoalState, PrefrontalCortex};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Instant;
-use visual_cortex::{VisualCortex, VisualFeatures};
+use visual_cortex::{VisualCortex, VisualFeatures, NUM_VISUAL_SEMANTIC_CHANNELS};
 
 /// Frame-level sensory/odometry/reward metadata supplied by DOOM once per frame (35 Hz).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -44,6 +44,10 @@ pub struct FrameMeta {
     pub reward_delta: f32,
     pub forward_vel: f32,
     pub turn_vel_deg: f32,
+    #[serde(default)]
+    pub armor: f32,
+    #[serde(default)]
+    pub items: u32,
 }
 
 /// Live telemetry snapshot returned after every DOOM frame for dashboard & logging.
@@ -64,10 +68,12 @@ pub struct BrainTelemetry {
     pub selected_action: usize,
     pub selected_action_name: String,
     pub bg_pes_delta: f32,
+    pub vta_dopamine_td: f32,
+    pub critic_value: f32,
     pub place_pes_delta: f32,
     pub cereb_pes_delta: f32,
-    pub pfc_goals: [f32; 4], // [explore, seek_medkit, engage, retreat]
-    pub vis_features: [f32; 9], // [enemy L/C/R, medkit L/C/R, wall L/C/R]
+    pub pfc_goals: [f32; 6], // [explore, seek_medkit, engage, retreat, interact, unlock_door]
+    pub vis_features: [f32; NUM_VISUAL_SEMANTIC_CHANNELS], // 18-ch semantic percepts
     pub vram_info: DeviceMemInfo,
     pub estimated_vram_bytes: u64,
 }
@@ -87,8 +93,18 @@ pub struct DoomSpaunBrain<B: ComputeBackend> {
     pub total_ticks: u64,
     pub total_spikes: u64,
     prev_health: f32,
+    prev_armor: f32,
+    prev_ammo: f32,
+    prev_kills: u32,
+    prev_items: u32,
+    prev_wall_center: f32,
     stall_counter: f32,
     turn_bias_sign: f32,
+    interact_stall_frames: u32,
+    locked_door_remembered: bool,
+    key_acquired_for_lock: bool,
+    locked_door_cooldown: u32,
+    exit_seen_cooldown: u32,
     last_vis: VisualFeatures,
     last_hipp: HippocampusCues,
     last_pfc: PfcGoalState,
@@ -124,10 +140,12 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             selected_action: 0,
             selected_action_name: ACTION_NAMES[0].to_string(),
             bg_pes_delta: 0.0,
+            vta_dopamine_td: 0.0,
+            critic_value: 0.0,
             place_pes_delta: 0.0,
             cereb_pes_delta: 0.0,
-            pfc_goals: [0.0; 4],
-            vis_features: [0.0; 9],
+            pfc_goals: [0.0; 6],
+            vis_features: [0.0; NUM_VISUAL_SEMANTIC_CHANNELS],
             vram_info: backend.mem_info(),
             estimated_vram_bytes: budget.estimated_total_vram_bytes,
         };
@@ -145,8 +163,18 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             total_ticks: 0,
             total_spikes: 0,
             prev_health: 100.0,
+            prev_armor: 0.0,
+            prev_ammo: 0.0,
+            prev_kills: 0,
+            prev_items: 0,
+            prev_wall_center: 0.0,
             stall_counter: 0.0,
             turn_bias_sign: 1.0,
+            interact_stall_frames: 0,
+            locked_door_remembered: false,
+            key_acquired_for_lock: false,
+            locked_door_cooldown: 0,
+            exit_seen_cooldown: 0,
             last_vis: VisualFeatures::default(),
             last_hipp: HippocampusCues::default(),
             last_pfc: PfcGoalState::default(),
@@ -155,6 +183,8 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                 thalamus_gates: [0.0; NUM_ACTIONS],
                 selected_action: 0,
                 pes_delta: 0.0,
+                vta_dopamine_td: 0.0,
+                critic_value: 0.0,
             },
             last_telemetry: init_tel,
         })
@@ -166,13 +196,23 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
     }
 
     /// Reset transient episodic cognitive map & working memory between DOOM episodes
-    /// while preserving online-learned PES decoders and Voja encoders!
+    /// while preserving online-learned TD(lambda) Critic/Actor PES decoders and Voja encoders!
     pub fn reset_episode(&mut self) -> Result<()> {
         self.hippocampus.reset_episodic_map(&self.backend)?;
         self.pfc.reset_working_memory(&self.backend)?;
         self.basal_ganglia.reset_episode_synapses(&self.backend)?;
         self.prev_health = 100.0;
+        self.prev_armor = 0.0;
+        self.prev_ammo = 0.0;
+        self.prev_kills = 0;
+        self.prev_items = 0;
+        self.prev_wall_center = 0.0;
         self.stall_counter = 0.0;
+        self.interact_stall_frames = 0;
+        self.locked_door_remembered = false;
+        self.key_acquired_for_lock = false;
+        self.locked_door_cooldown = 0;
+        self.exit_seen_cooldown = 0;
         self.last_vis = VisualFeatures::default();
         self.last_hipp = HippocampusCues::default();
         self.last_pfc = PfcGoalState::default();
@@ -198,15 +238,52 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         let health_norm = (meta.health / 100.0).clamp(0.0, 1.0);
         let ammo_norm = (meta.ammo / 50.0).clamp(0.0, 1.0);
         let damage_signal = ((self.prev_health - meta.health).max(0.0) / 25.0).clamp(0.0, 1.0);
+        let health_gain = ((meta.health - self.prev_health).max(0.0) / 25.0).clamp(0.0, 1.0);
+        let armor_gain = ((meta.armor - self.prev_armor).max(0.0) / 25.0).clamp(0.0, 1.0);
+        let ammo_gain = if self.total_frames > 0 {
+            ((meta.ammo - self.prev_ammo).max(0.0) / 15.0).clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        let kills_gain = meta.kills.saturating_sub(self.prev_kills) as f32;
+        let items_gain = meta.items.saturating_sub(self.prev_items) as f32;
+
+        // Track door-opening progress (INTERACT_USE succeeded and path opened!)
+        let door_opened_bonus = if self.last_bg.selected_action == 8
+            && self.prev_wall_center > 0.52
+            && self.last_vis.wall_center < self.prev_wall_center - 0.16
+        {
+            if self.locked_door_remembered && self.key_acquired_for_lock {
+                // Successfully unlocked the remembered locked door!
+                self.locked_door_remembered = false;
+                self.key_acquired_for_lock = false;
+            }
+            0.30
+        } else {
+            0.0
+        };
+
+        // Episodic keycard/progression pickup latch for locked-door subgoal!
+        if self.locked_door_remembered && items_gain > 0.0 {
+            self.key_acquired_for_lock = true;
+            self.locked_door_cooldown = 0;
+        }
+
+        // Update tracked physiological baselines
         self.prev_health = meta.health;
+        self.prev_armor = meta.armor;
+        self.prev_ammo = meta.ammo;
+        self.prev_kills = meta.kills;
+        self.prev_items = meta.items;
+        self.prev_wall_center = self.last_vis.wall_center;
         let angle_rad = meta.angle_deg.to_radians();
 
         // 1. Ingest RGB frame once per DOOM tic (35 Hz)
         self.visual.ingest_frame(&self.backend, rgb_frame, src_w, src_h)?;
 
-        // Proprioceptive wall-collision / stall detector: if trying to move forward while
-        // actual odometry velocity stays near zero, signal a wall directly ahead and steer!
-        if self.total_frames > 1 && self.last_bg.selected_action == 0 && meta.forward_vel.abs() < 1.2 {
+        // Proprioceptive wall-collision / stall & locked-door detector
+        let moving_fwd_action = matches!(self.last_bg.selected_action, 0 | 6 | 8 | 9);
+        if self.total_frames > 1 && moving_fwd_action && meta.forward_vel.abs() < 1.2 {
             self.stall_counter = (self.stall_counter + 0.35).min(1.0);
         } else {
             self.stall_counter = (self.stall_counter - 0.15).max(0.0);
@@ -214,6 +291,36 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                 self.turn_bias_sign = -self.turn_bias_sign;
             }
         }
+
+        // Locked-door detection: pressing INTERACT_USE against a door that stays blocked ->
+        // bind `LOCKED_DOOR ⊛ S(x,y)` in Hippocampus and go search for a keycard!
+        let mut record_locked_door_ahead = false;
+        if self.last_bg.selected_action == 8
+            && self.last_vis.wall_center > 0.45
+            && meta.forward_vel.abs() < 1.2
+        {
+            self.interact_stall_frames = self.interact_stall_frames.saturating_add(1);
+            if self.interact_stall_frames == 10 && !self.key_acquired_for_lock {
+                record_locked_door_ahead = true;
+                self.locked_door_remembered = true;
+                self.locked_door_cooldown = 90; // ~2.5s cooldown so agent turns away and explores
+            }
+        } else {
+            self.interact_stall_frames = 0;
+        }
+        self.locked_door_cooldown = self.locked_door_cooldown.saturating_sub(1);
+
+        let exit_visible = self
+            .last_vis
+            .exit_goal_left
+            .max(self.last_vis.exit_goal_center)
+            .max(self.last_vis.exit_goal_right);
+        if exit_visible > 0.28 {
+            self.exit_seen_cooldown = 180;
+        } else {
+            self.exit_seen_cooldown = self.exit_seen_cooldown.saturating_sub(1);
+        }
+
         let mut eff_vis = self.last_vis;
         if self.stall_counter > 0.2 {
             eff_vis.wall_center = eff_vis.wall_center.max(self.stall_counter);
@@ -224,6 +331,38 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             }
         }
 
+        // Smooth biological reward compression handles both sparse [0..1] (my_way_home)
+        // and large distance-scaled [-100..+100] (deadly_corridor) rewards without saturating TD(lambda)!
+        let env_rew_norm = if meta.reward_delta.abs() > 2.0 {
+            (meta.reward_delta * 0.025).tanh()
+        } else {
+            meta.reward_delta.clamp(-1.0, 1.0)
+        };
+        let novelty_bonus = if meta.forward_vel.abs() > 2.0 {
+            0.045 * self.last_hipp.novelty
+        } else {
+            0.0
+        };
+        let bio_reward = (env_rew_norm
+            + 0.45 * kills_gain.min(2.0)
+            + 0.30 * (health_gain + armor_gain).min(1.5)
+            + 0.25 * items_gain.min(2.0)
+            + 0.12 * ammo_gain
+            + door_opened_bonus
+            + novelty_bonus
+            - 0.30 * damage_signal
+            - 0.08 * self.stall_counter)
+            .clamp(-1.5, 1.5);
+
+        let query_mode = self.last_pfc.select_hipp_query(
+            self.locked_door_remembered,
+            self.key_acquired_for_lock,
+            self.exit_seen_cooldown > 0,
+        );
+        let locked_door_suppress = if self.locked_door_cooldown > 0 { 0.85 } else { 0.0 };
+        let has_landmark_memory = (self.locked_door_remembered && self.key_acquired_for_lock)
+            || self.exit_seen_cooldown > 0;
+
         // 2. Update cognitive region frame inputs using previous frame's cortical readouts
         self.hippocampus.update_frame_inputs(
             &self.backend,
@@ -231,8 +370,10 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             meta.y,
             angle_rad,
             &eff_vis,
-            meta.reward_delta,
+            bio_reward,
             damage_signal,
+            query_mode,
+            record_locked_door_ahead,
         )?;
         self.pfc.update_frame_inputs(
             &self.backend,
@@ -240,6 +381,8 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             ammo_norm,
             &eff_vis,
             &self.last_hipp,
+            self.locked_door_remembered,
+            self.key_acquired_for_lock,
             self.hippocampus.pos_buffer(),
             self.hippocampus.query_buffer(),
         )?;
@@ -248,11 +391,14 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             &eff_vis,
             &self.last_hipp,
             &self.last_pfc,
-            meta.reward_delta,
+            bio_reward,
+            damage_signal,
             health_norm,
             ammo_norm,
             self.turn_bias_sign,
             self.stall_counter,
+            locked_door_suppress,
+            has_landmark_memory,
         )?;
         self.motor.update_frame_inputs(
             &self.backend,
@@ -319,25 +465,12 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             selected_action: self.last_bg.selected_action,
             selected_action_name: ACTION_NAMES[self.last_bg.selected_action].to_string(),
             bg_pes_delta: self.last_bg.pes_delta,
+            vta_dopamine_td: self.last_bg.vta_dopamine_td,
+            critic_value: self.last_bg.critic_value,
             place_pes_delta: self.hippocampus.last_pes_delta,
             cereb_pes_delta: self.motor.last_pes_delta,
-            pfc_goals: [
-                self.last_pfc.explore,
-                self.last_pfc.seek_medkit,
-                self.last_pfc.engage,
-                self.last_pfc.retreat,
-            ],
-            vis_features: [
-                self.last_vis.enemy_left,
-                self.last_vis.enemy_center,
-                self.last_vis.enemy_right,
-                self.last_vis.medkit_left,
-                self.last_vis.medkit_center,
-                self.last_vis.medkit_right,
-                self.last_vis.wall_left,
-                self.last_vis.wall_center,
-                self.last_vis.wall_right,
-            ],
+            pfc_goals: self.last_pfc.as_array(),
+            vis_features: self.last_vis.semantic_array(),
             vram_info: self.backend.mem_info(),
             estimated_vram_bytes: self.budget.estimated_total_vram_bytes,
         };
@@ -369,33 +502,24 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         }
         synapse_memories.insert("vc.prev_rgb".into(), self.visual.dump_prev_rgb());
         synapse_memories.insert("brain.last_vis".into(), self.last_vis.as_array().to_vec());
-        synapse_memories.insert(
-            "brain.last_hipp".into(),
-            vec![
-                self.last_hipp.place_safety,
-                self.last_hipp.place_reward,
-                self.last_hipp.novelty,
-                self.last_hipp.medkit_turn_hint,
-                self.last_hipp.medkit_memory_strength,
-                self.last_hipp.explore_turn_hint,
-            ],
-        );
-        synapse_memories.insert(
-            "brain.last_pfc".into(),
-            vec![
-                self.last_pfc.explore,
-                self.last_pfc.seek_medkit,
-                self.last_pfc.engage,
-                self.last_pfc.retreat,
-            ],
-        );
-        let mut bg_meta = Vec::with_capacity(NUM_ACTIONS * 2 + 4);
+        synapse_memories.insert("brain.last_hipp".into(), self.last_hipp.as_array().to_vec());
+        synapse_memories.insert("brain.last_pfc".into(), self.last_pfc.as_array().to_vec());
+
+        let mut bg_meta = Vec::with_capacity(NUM_ACTIONS * 2 + 12);
         bg_meta.extend_from_slice(&self.last_bg.action_utilities);
         bg_meta.extend_from_slice(&self.last_bg.thalamus_gates);
         bg_meta.push(self.last_bg.selected_action as f32);
         bg_meta.push(self.prev_health);
         bg_meta.push(self.stall_counter);
         bg_meta.push(self.turn_bias_sign);
+        bg_meta.push(self.prev_armor);
+        bg_meta.push(self.prev_ammo);
+        bg_meta.push(self.prev_kills as f32);
+        bg_meta.push(self.prev_items as f32);
+        bg_meta.push(self.prev_wall_center);
+        bg_meta.push(if self.locked_door_remembered { 1.0 } else { 0.0 });
+        bg_meta.push(if self.key_acquired_for_lock { 1.0 } else { 0.0 });
+        bg_meta.push(self.locked_door_cooldown as f32);
         synapse_memories.insert("brain.last_bg_health".into(), bg_meta);
 
         let snap = BrainMutableSnapshot {
@@ -444,43 +568,18 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             .load_synapse_memories(&self.backend, &snap.synapse_memories)?;
 
         if let Some(v) = snap.synapse_memories.get("brain.last_vis") {
-            if v.len() == 12 {
-                self.last_vis = VisualFeatures {
-                    enemy_left: v[0],
-                    enemy_center: v[1],
-                    enemy_right: v[2],
-                    medkit_left: v[3],
-                    medkit_center: v[4],
-                    medkit_right: v[5],
-                    wall_left: v[6],
-                    wall_center: v[7],
-                    wall_right: v[8],
-                    motion_left: v[9],
-                    motion_right: v[10],
-                    brightness: v[11],
-                };
+            if let Some(vis) = VisualFeatures::from_array(v) {
+                self.last_vis = vis;
             }
         }
         if let Some(v) = snap.synapse_memories.get("brain.last_hipp") {
-            if v.len() == 6 {
-                self.last_hipp = HippocampusCues {
-                    place_safety: v[0],
-                    place_reward: v[1],
-                    novelty: v[2],
-                    medkit_turn_hint: v[3],
-                    medkit_memory_strength: v[4],
-                    explore_turn_hint: v[5],
-                };
+            if let Some(h) = HippocampusCues::from_slice(v) {
+                self.last_hipp = h;
             }
         }
         if let Some(v) = snap.synapse_memories.get("brain.last_pfc") {
-            if v.len() == 4 {
-                self.last_pfc = PfcGoalState {
-                    explore: v[0],
-                    seek_medkit: v[1],
-                    engage: v[2],
-                    retreat: v[3],
-                };
+            if let Some(p) = PfcGoalState::from_slice(v) {
+                self.last_pfc = p;
             }
         }
         if let Some(v) = snap.synapse_memories.get("brain.last_bg_health") {
@@ -494,6 +593,16 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                 if v.len() >= NUM_ACTIONS * 2 + 4 {
                     self.stall_counter = v[NUM_ACTIONS * 2 + 2];
                     self.turn_bias_sign = v[NUM_ACTIONS * 2 + 3];
+                }
+                if v.len() >= NUM_ACTIONS * 2 + 12 {
+                    self.prev_armor = v[NUM_ACTIONS * 2 + 4];
+                    self.prev_ammo = v[NUM_ACTIONS * 2 + 5];
+                    self.prev_kills = v[NUM_ACTIONS * 2 + 6].max(0.0) as u32;
+                    self.prev_items = v[NUM_ACTIONS * 2 + 7].max(0.0) as u32;
+                    self.prev_wall_center = v[NUM_ACTIONS * 2 + 8];
+                    self.locked_door_remembered = v[NUM_ACTIONS * 2 + 9] > 0.5;
+                    self.key_acquired_for_lock = v[NUM_ACTIONS * 2 + 10] > 0.5;
+                    self.locked_door_cooldown = v[NUM_ACTIONS * 2 + 11].max(0.0) as u32;
                 }
             }
         }
@@ -546,7 +655,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             ("Visual Cortex (Conv2D+LIF)", t_vis),
             ("Hippocampus (SSP+Place)", t_hipp),
             ("Prefrontal Cortex (WM)", t_pfc),
-            ("Basal Ganglia & Thalamus", t_bg),
+            ("Basal Ganglia & Striatal TD", t_bg),
             ("Cerebellum & Motor", t_mot),
         ])
     }
@@ -584,6 +693,8 @@ mod tests {
             reward_delta: 0.5,
             forward_vel: 5.0,
             turn_vel_deg: 0.0,
+            armor: 10.0,
+            items: 1,
         };
         let mut last_cmd = MotorCmd::default();
         for _ in 0..8 {
@@ -591,6 +702,8 @@ mod tests {
         }
         assert!(brain.telemetry().last_frame_spikes > 0);
         assert!(last_cmd.selected_action < NUM_ACTIONS);
+        assert!(brain.telemetry().bg_pes_delta > 0.0, "3-factor TD(lambda) PES must update!");
+        assert!(brain.telemetry().critic_value.is_finite());
 
         // Query 2D Hippocampal SSP map and verify it decodes finite non-zero map structure
         let map = brain.query_hippocampal_map(17).unwrap();
@@ -615,5 +728,46 @@ mod tests {
         assert!((cmd1.move_forward - cmd2.move_forward).abs() < 1e-4);
         assert!((cmd1.turn_delta_deg - cmd2.turn_delta_deg).abs() < 1e-4);
         let _ = std::fs::remove_file(&ckpt);
+    }
+
+    #[test]
+    fn spiking_td_lambda_critic_and_actor_learn_from_delayed_reward() {
+        let mut brain = DoomSpaunBrain::new(CpuBackend::new(), ScaleConfig::tiny()).unwrap();
+        let w = 64usize;
+        let h = 40usize;
+        let rgb = vec![60u8; w * h * 3];
+
+        let mut meta = FrameMeta {
+            x: 0.0,
+            y: 0.0,
+            angle_deg: 0.0,
+            health: 100.0,
+            ammo: 30.0,
+            kills: 0,
+            reward_delta: 0.0,
+            forward_vel: 6.0,
+            turn_vel_deg: 0.0,
+            armor: 0.0,
+            items: 0,
+        };
+
+        // Prime eligibility traces over 10 frames with zero reward
+        for i in 0..10 {
+            meta.x = (i as f32) * 12.0;
+            brain.step_frame(12, &rgb, w, h, meta).unwrap();
+        }
+        let v_before = brain.telemetry().critic_value;
+
+        // Deliver delayed positive rewards -> VTA Dopamine TD > 0 should raise spiking Critic V(s)!
+        meta.reward_delta = 1.0;
+        for i in 10..30 {
+            meta.x = (i as f32) * 12.0;
+            brain.step_frame(12, &rgb, w, h, meta).unwrap();
+        }
+        let v_after = brain.telemetry().critic_value;
+        assert!(
+            v_after > v_before + 0.05,
+            "Spiking Striatal TD(lambda) Critic failed to learn: before={v_before}, after={v_after}"
+        );
     }
 }

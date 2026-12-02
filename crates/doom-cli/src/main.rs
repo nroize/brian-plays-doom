@@ -485,6 +485,7 @@ fn run_bench_with_backend<B: ComputeBackend>(
             reward_delta: 0.1,
             forward_vel: 8.0,
             turn_vel_deg: 2.0,
+            ..FrameMeta::default()
         };
         let cmd = brain.step_frame(ticks, &rgb, w, h, meta).unwrap();
         let tel = brain.telemetry();
@@ -659,6 +660,7 @@ fn run_gridworld<B: ComputeBackend>(
             reward_delta: reward,
             forward_vel: 8.0,
             turn_vel_deg: 0.0,
+            ..FrameMeta::default()
         };
         let cmd = brain.step_frame(ticks, &rgb, w, h, meta).unwrap();
 
@@ -753,6 +755,7 @@ mod tests {
             reward_delta: 0.2,
             forward_vel: 6.0,
             turn_vel_deg: 0.5,
+            ..FrameMeta::default()
         };
 
         let mut metal_brain = DoomSpaunBrain::new(metal, cfg.clone()).unwrap();

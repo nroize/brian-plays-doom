@@ -12,6 +12,7 @@ dependencies = [
     "numpy>=1.26",
     "pillow>=10.0",
     "matplotlib>=3.8",
+    "imageio-ffmpeg>=0.5",
 ]
 
 [project.optional-dependencies]

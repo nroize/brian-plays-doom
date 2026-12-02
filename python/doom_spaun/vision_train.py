@@ -1,14 +1,21 @@
-"""Phase 2: Offline Dual-Stream Spiking Visual Cortex CNN Trainer & `.dsweights` Exporter.
+"""Phase 2: Offline Dual-Stream Spiking Visual Cortex CNN Trainer & `DSWGT003` Exporter.
 
 Trains a compact 6-layer dual-stream (Ventral 3-ch RGB + Dorsal 6-ch RGB+motion) ReLU CNN
 in PyTorch (auto-selecting AMD ROCm `cuda`, Apple Silicon `mps`, or `cpu`), applies
 rate-matched activation normalization + exact analytical LIF-rate readout calibration,
-and writes `DSWGT002` binary weights loadable directly by `DoomSpaunBrain.load_vision_weights(...)`
-across all scales!
+and writes `DSWGT003` 18-channel binary weights loadable directly by
+`DoomSpaunBrain.load_vision_weights(...)` across all scales!
 
-Offline supervision uses ViZDoom `depth_buffer` (wall/doorway proximity) and `labels_buffer`
-(enemies, armor vests, medkits) ONLY during dataset collection; live runtime gameplay remains
-100% pure RGB!
+18 Semantic Output Channels (6 concepts x 3 horizontal zones L/C/R):
+  0..3  : enemy (living monsters / fireballs)
+  3..6  : medkit / armor (medkits, stimpacks, armor vests, soulspheres)
+  6..9  : ammo / key (keycards, skull keys, weapons, ammo pickups)
+  9..12 : door / switch (doors, locked doors, lifts, switches via offline WAD teacher)
+ 12..15 : exit / goal (level exit switches/doors via offline WAD teacher)
+ 15..18 : wall_prox (obstacle proximity from depth buffer)
+
+Offline supervision uses ViZDoom `depth_buffer`, `labels_buffer`, and offline WAD linedef
+projection ONLY during dataset collection; live runtime gameplay remains 100% pure RGB!
 """
 
 from __future__ import annotations
@@ -19,7 +26,7 @@ from pathlib import Path
 import struct
 import numpy as np
 
-from doom_spaun.doom_env import make_env
+from doom_spaun.doom_env import NUM_GT_SALIENCY_CHANNELS, make_env
 
 
 PRESET_CHANNELS = {
@@ -30,7 +37,7 @@ PRESET_CHANNELS = {
 }
 
 
-def build_dual_stream_model(c1: int, c2: int, c3: int):
+def build_dual_stream_model(c1: int, c2: int, c3: int, n_out: int = NUM_GT_SALIENCY_CHANNELS):
     import torch
     import torch.nn as nn
 
@@ -47,8 +54,8 @@ def build_dual_stream_model(c1: int, c2: int, c3: int):
             self.dpar = nn.Conv2d(c2, c3, kernel_size=3, stride=2, padding=1)
 
             self.relu = nn.ReLU(inplace=True)
-            # Linear readout head from pooled L/C/R Ventral IT + Dorsal Parietal (exported in DSWGT002!)
-            self.head = nn.Linear(c3 * 6, 9)
+            # Linear readout head from pooled L/C/R Ventral IT + Dorsal Parietal (exported in DSWGT003!)
+            self.head = nn.Linear(c3 * 6, n_out)
 
         def conv_layers(self):
             return [self.v1, self.v2, self.vit, self.d1, self.dmt, self.dpar]
@@ -111,6 +118,23 @@ def _lif_rate_norm_torch(x):
     return rate / 200.0
 
 
+def _channel_pos_weights(device):
+    import torch
+
+    # Upweight rarer high-value semantic concepts (keys, doors/switches, exits) so recall is sharp
+    return torch.tensor(
+        [
+            2.0, 2.0, 2.0,  # enemy
+            2.5, 2.5, 2.5,  # medkit/armor
+            3.0, 3.0, 3.0,  # ammo/key
+            2.5, 2.5, 2.5,  # door/switch
+            3.5, 3.5, 3.5,  # exit/goal
+            1.0, 1.0, 1.0,  # wall_prox
+        ],
+        device=device,
+    )
+
+
 def export_rate_matched_weights(
     model,
     all_rgb,
@@ -120,7 +144,7 @@ def export_rate_matched_weights(
     out_path: Path,
 ) -> None:
     """Data-driven 99.5th-percentile activation normalization (Diehl et al. / NengoDL style)
-    + analytical LIF-rate readout head calibration -> writes `DSWGT002` binary weights."""
+    + analytical LIF-rate readout head calibration -> writes `DSWGT003` binary weights."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -189,14 +213,15 @@ def export_rate_matched_weights(
     f_va, y_va = f_lif[-n_val:], y_all[-n_val:]
 
     # Fit calibrated linear readout head directly on LIF firing-rate features
-    readout = nn.Linear(f_lif.shape[1], 9).to(device)
+    n_out = y_all.shape[1]
+    readout = nn.Linear(f_lif.shape[1], n_out).to(device)
     opt = torch.optim.AdamW(readout.parameters(), lr=3e-2, weight_decay=2e-3)
-    pos_w = torch.tensor([2.0, 2.0, 2.0, 2.5, 2.5, 2.5, 1.0, 1.0, 1.0], device=device)
-    for _ in range(240):
+    pos_w = _channel_pos_weights(device)
+    for _ in range(260):
         opt.zero_grad()
         logits = readout(f_tr)
         loss = (
-            F.binary_cross_entropy_with_logits(logits, y_tr, pos_weight=pos_w) * 0.5
+            F.binary_cross_entropy_with_logits(logits, y_tr, pos_weight=pos_w) * 0.45
             + F.mse_loss(torch.sigmoid(logits), y_tr) * 1.5
         )
         loss.backward()
@@ -206,15 +231,19 @@ def export_rate_matched_weights(
         val_pred = torch.sigmoid(readout(f_va)).cpu().numpy()
         val_true = y_va.cpu().numpy()
         mae_enemy = float(np.mean(np.abs(val_pred[:, 0:3] - val_true[:, 0:3])))
-        mae_item = float(np.mean(np.abs(val_pred[:, 3:6] - val_true[:, 3:6])))
-        mae_wall = float(np.mean(np.abs(val_pred[:, 6:9] - val_true[:, 6:9])))
+        mae_med = float(np.mean(np.abs(val_pred[:, 3:6] - val_true[:, 3:6])))
+        mae_key = float(np.mean(np.abs(val_pred[:, 6:9] - val_true[:, 6:9])))
+        mae_door = float(np.mean(np.abs(val_pred[:, 9:12] - val_true[:, 9:12])))
+        mae_exit = float(np.mean(np.abs(val_pred[:, 12:15] - val_true[:, 12:15])))
+        mae_wall = float(np.mean(np.abs(val_pred[:, 15:18] - val_true[:, 15:18])))
         print(
-            f"  [LIF-Calibrated Readout Val MAE] enemy={mae_enemy:.3f}, item={mae_item:.3f}, wall={mae_wall:.3f}"
+            f"  [LIF-Calibrated 18-ch Val MAE] enemy={mae_enemy:.3f}, med={mae_med:.3f}, "
+            f"key={mae_key:.3f}, door={mae_door:.3f}, exit={mae_exit:.3f}, wall={mae_wall:.3f}"
         )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:
-        f.write(b"DSWGT002")
+        f.write(b"DSWGT003")
         f.write(struct.pack("<I", len(layers)))
         for idx in range(len(layers)):
             w_flat = np.ascontiguousarray(rescaled_w[idx].cpu().numpy().reshape(-1), dtype="<f4")
@@ -229,18 +258,18 @@ def export_rate_matched_weights(
         f.write(rw_flat.tobytes())
         f.write(struct.pack("<I", rb_flat.size))
         f.write(rb_flat.tobytes())
-    print(f"Exported LIF-calibrated DSWGT002 weights -> {out_path} ({out_path.stat().st_size / 1e3:.1f} KB)")
+    print(f"Exported LIF-calibrated DSWGT003 (18-ch) weights -> {out_path} ({out_path.stat().st_size / 1e3:.1f} KB)")
 
 
 def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int, seed: int = 42):
-    """Collect offline labeled training frames from one or more scenarios (comma-separated).
-    Uses ViZDoom teacher depth/labels buffers ONLY offline here; live evaluation is 100% pure RGB!"""
+    """Collect offline 18-channel teacher-labeled frames from one or more scenarios / full levels.
+    Uses ViZDoom depth/labels & offline WAD linedef teacher ONLY here; live evaluation is 100% RGB!"""
     from PIL import Image
 
     rng = np.random.default_rng(seed)
     rgbs = np.zeros((n_samples, 3, img_h, img_w), dtype=np.float32)
     d6s = np.zeros((n_samples, 6, img_h, img_w), dtype=np.float32)
-    targets = np.zeros((n_samples, 9), dtype=np.float32)
+    targets = np.zeros((n_samples, NUM_GT_SALIENCY_CHANNELS), dtype=np.float32)
 
     def to_chw(rgb: np.ndarray) -> np.ndarray:
         if rgb.shape[0] != img_h or rgb.shape[1] != img_w:
@@ -267,10 +296,36 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
         st = env.reset()
         prev = to_chw(st.rgb)
         turn_dir = 1.0
+        # For full DOOM WAD levels during OFFLINE supervision ONLY, reserve 25% of frames to
+        # sample viewpoints around real WAD doors, switches, and the exit switch (godmode + warp)
+        # so the Visual Cortex sees diverse doors/exits that random walking from spawn rarely reaches.
+        wad_landmarks = getattr(getattr(env, "wad_teacher", None), "landmarks", None)
+        exit_landmarks = [lm for lm in wad_landmarks if lm[3]] if wad_landmarks else []
+        door_landmarks = [lm for lm in wad_landmarks if not lm[3]] if wad_landmarks else []
+        warp_start_i = int(count * 0.72) if wad_landmarks else count + 1
+        if wad_landmarks and hasattr(env, "game"):
+            env.game.send_game_command("iddqd")
 
         for step_i in range(count):
+            if wad_landmarks and step_i >= warp_start_i and (step_i - warp_start_i) % 18 == 0:
+                use_exit = bool(exit_landmarks) and (
+                    (step_i - warp_start_i) % 36 == 0 or not door_landmarks
+                )
+                pool = exit_landmarks if use_exit else door_landmarks
+                if pool:
+                    lm_x, lm_y, _, _ = pool[int(rng.integers(0, len(pool)))]
+                    ang_off = float(rng.uniform(0.0, 2.0 * math.pi))
+                    dist_off = float(rng.uniform(56.0, 120.0))
+                    wx = int(round(lm_x + math.cos(ang_off) * dist_off))
+                    wy = int(round(lm_y + math.sin(ang_off) * dist_off))
+                    env.game.send_game_command(f"warp {wx} {wy}")
+                    st = env.step(0.0, 0.0, 0.0, False, False)
+                    prev = to_chw(st.rgb)
+
             if st.done:
                 st = env.reset()
+                if wad_landmarks and hasattr(env, "game"):
+                    env.game.send_game_command("iddqd")
                 prev = to_chw(st.rgb)
             cur = to_chw(st.rgb)
             rgbs[write_idx] = cur
@@ -286,53 +341,61 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
                     targets[write_idx, z] = np.clip(np.mean(np.maximum(rz - 0.5 * (gz + bz) - 0.18, 0.0)) * 8.0, 0.0, 1.0)
                     targets[write_idx, 3 + z] = np.clip(np.mean(np.maximum(gz - 0.5 * (rz + bz) - 0.12, 0.0)) * 8.0, 0.0, 1.0)
                     luma = 0.299 * rz + 0.587 * gz + 0.114 * bz
-                    targets[write_idx, 6 + z] = np.clip(np.mean(luma < 0.30) * 1.5, 0.0, 1.0)
+                    targets[write_idx, 15 + z] = np.clip(np.mean(luma < 0.30) * 1.5, 0.0, 1.0)
 
             gt = targets[write_idx]
             write_idx += 1
             prev = cur
 
-            # Active exploratory data-collection policy so we see hallways, doorways, vests, medkits & enemies!
+            # Exploratory data-collection policy: seeks doors/switches & pulses USE to open inner rooms!
             if step_i % 45 == 0:
                 turn_dir = -turn_dir if rng.random() < 0.5 else turn_dir
-            wall_l, wall_c, wall_r = float(gt[6]), float(gt[7]), float(gt[8])
-            if wall_c > 0.55:
+            wall_l, wall_c, wall_r = float(gt[15]), float(gt[16]), float(gt[17])
+            door_l, door_c, door_r = float(gt[9]), float(gt[10]), float(gt[11])
+            exit_any = float(max(gt[12], gt[13], gt[14]))
+            door_any = max(door_l, door_c, door_r)
+
+            use_now = False
+            if (door_any > 0.35 or exit_any > 0.30) and rng.random() < 0.65:
+                fwd = 0.8
+                turn = 8.0 * (door_l - door_r)
+                use_now = (step_i % 2) == 0  # edge-triggered BT_USE pulse!
+            elif wall_c > 0.55:
                 fwd = float(rng.uniform(-0.1, 0.3))
                 turn = 10.0 if wall_l < wall_r else -10.0
                 if rng.random() < 0.25:
                     turn = turn_dir * 12.0
+                use_now = (step_i % 3) == 0
             else:
-                fwd = float(rng.uniform(0.4, 1.0))
+                fwd = float(rng.uniform(0.45, 1.0))
                 turn = float(rng.uniform(-8.0, 8.0)) + 4.0 * (wall_r - wall_l)
 
-            # Advance 2 tics per collected sample for wider spatial/visual diversity
-            for _ in range(2):
+            for sub_i in range(2):
                 st = env.step(
                     move_forward=fwd,
                     strafe=float(rng.uniform(-0.4, 0.4)),
                     turn_delta_deg=turn,
                     attack=bool(gt[1] > 0.35 or rng.random() < 0.08),
-                    use_action=False,
+                    use_action=bool(use_now and sub_i == 0),
                 )
                 if st.done:
                     break
         env.close()
 
-    # Shuffle across scenarios before returning
     perm = rng.permutation(n_samples)
     return rgbs[perm], d6s[perm], targets[perm]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train offline dual-stream Visual Cortex CNN & export DSWGT002 .dsweights")
+    parser = argparse.ArgumentParser(description="Train offline 18-ch dual-stream Visual Cortex CNN & export DSWGT003 .dsweights")
     parser.add_argument("--scale", choices=list(PRESET_CHANNELS.keys()), default="tiny")
     parser.add_argument(
         "--scenario",
         default="synthetic",
-        help="Single scenario or comma-separated list (e.g. my_way_home,deadly_corridor,defend_the_center,health_gathering)",
+        help="Single scenario or comma-separated list (e.g. my_way_home,deadly_corridor,defend_the_center,freedoom1_e1m1,freedoom2_map01)",
     )
     parser.add_argument("--samples", type=int, default=600)
-    parser.add_argument("--epochs", type=int, default=18)
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--out", type=Path, default=Path("outputs/vision_tiny.dsweights"))
@@ -353,17 +416,23 @@ def main() -> None:
 
     scenarios = [s.strip() for s in args.scenario.split(",") if s.strip()]
     img_w, img_h, c1, c2, c3 = PRESET_CHANNELS[args.scale]
-    print(f"Collecting {args.samples} teacher-labeled frames ({img_w}x{img_h}) from {scenarios}...")
+    print(f"Collecting {args.samples} 18-ch teacher-labeled frames ({img_w}x{img_h}) from {scenarios}...")
     rgbs, d6s, targets = collect_dataset(scenarios, img_w, img_h, args.samples)
     pos_enemy = float(np.mean(np.max(targets[:, 0:3], axis=1) > 0.2))
-    pos_item = float(np.mean(np.max(targets[:, 3:6], axis=1) > 0.2))
-    mean_wall = float(np.mean(targets[:, 6:9]))
-    print(f"  Dataset balance: enemy_frames={pos_enemy*100:.1f}%, item_frames={pos_item*100:.1f}%, mean_wall_prox={mean_wall:.2f}")
+    pos_med = float(np.mean(np.max(targets[:, 3:6], axis=1) > 0.2))
+    pos_key = float(np.mean(np.max(targets[:, 6:9], axis=1) > 0.2))
+    pos_door = float(np.mean(np.max(targets[:, 9:12], axis=1) > 0.2))
+    pos_exit = float(np.mean(np.max(targets[:, 12:15], axis=1) > 0.2))
+    mean_wall = float(np.mean(targets[:, 15:18]))
+    print(
+        f"  Dataset balance: enemy={pos_enemy*100:.1f}%, med={pos_med*100:.1f}%, "
+        f"key/ammo={pos_key*100:.1f}%, door/sw={pos_door*100:.1f}%, exit={pos_exit*100:.1f}%, wall={mean_wall:.2f}"
+    )
 
     model = build_dual_stream_model(c1, c2, c3).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(args.epochs, 1))
-    pos_w = torch.tensor([2.0, 2.0, 2.0, 2.5, 2.5, 2.5, 1.0, 1.0, 1.0], device=device)
+    pos_w = _channel_pos_weights(device)
 
     x_rgb = torch.from_numpy(rgbs)
     x_d6 = torch.from_numpy(d6s)
@@ -389,7 +458,7 @@ def main() -> None:
             tot_loss += float(loss.item())
             batches += 1
         sched.step()
-        if epoch == 1 or epoch % 3 == 0 or epoch == args.epochs:
+        if epoch == 1 or epoch % 4 == 0 or epoch == args.epochs:
             print(f"  Epoch {epoch:02d}/{args.epochs} | loss = {tot_loss / max(batches, 1):.5f}")
 
     export_rate_matched_weights(

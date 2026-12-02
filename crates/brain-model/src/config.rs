@@ -1,13 +1,16 @@
 //! `ScaleConfig` presets driving the exact same DOOM-SPAUN topology from
-//! `tiny` (~119k, CPU) -> `dev` (~1.3M, CPU) -> `realtime` (~33.8M, ~35 FPS AMD GPU)
-//! -> `flex` (1.071B, ~23.2 GB pure-f32 on high-VRAM AMD ROCm/HIP GPUs).
+//! `tiny` (~122k, CPU) -> `dev` (~1.35M, CPU/Metal) -> `realtime` (~35M, ~35 FPS AMD GPU)
+//! -> `flex` (1.071B, ~23.3 GB pure-f32 on high-VRAM AMD ROCm/HIP GPUs).
 
 use nef_core::{
     ConvLayerSpec, DecoderTarget, EncoderInit, LifParams, PlasticMode, SlabSpec,
 };
 use serde::{Deserialize, Serialize};
 
-pub const NUM_ACTIONS: usize = 8;
+pub const NUM_ACTIONS: usize = 10;
+pub const NUM_CRITIC_PAIRS: usize = 8;
+pub const ACTOR_PAIRS_PER_ACTION: usize = 4;
+pub const NUM_ACTOR_TD_DIMS: usize = NUM_ACTIONS * ACTOR_PAIRS_PER_ACTION;
 pub const NUM_MOTOR_CHANNELS: usize = 5;
 pub const NUM_PLACE_SCALES: usize = 4;
 
@@ -20,6 +23,8 @@ pub const ACTION_NAMES: [&str; NUM_ACTIONS] = [
     "ENGAGE_FIRE",
     "SEEK_MEDKIT",
     "RETREAT_DODGE",
+    "INTERACT_USE",
+    "NAVIGATE_GOAL",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,9 +85,11 @@ pub struct ScaleConfig {
     pub pfc_groups: usize,
     pub pfc_neurons_per_ens: u32,
 
-    // Basal Ganglia & Thalamus
+    // Basal Ganglia, Striatal TD(lambda) Actor-Critic & Thalamus
     pub bg_util_groups_per_action: usize,
     pub bg_nuclei_groups_per_action: usize,
+    pub bg_critic_groups_per_pair: usize,
+    pub bg_actor_groups_per_dim: usize,
     pub bg_neurons_per_ens: u32,
 
     // Cerebellum & Motor Cortex
@@ -104,7 +111,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~105k LIF neurons — instant parity tests & Mac CPU development.
+    /// ~122k LIF neurons — instant parity tests & Mac CPU development.
     pub fn tiny() -> Self {
         Self {
             preset: ScalePreset::Tiny,
@@ -129,6 +136,8 @@ impl ScaleConfig {
             pfc_neurons_per_ens: 50,
             bg_util_groups_per_action: 2,
             bg_nuclei_groups_per_action: 1,
+            bg_critic_groups_per_pair: 2,
+            bg_actor_groups_per_dim: 1,
             bg_neurons_per_ens: 64,
             cereb_groups_per_ch: 2,
             motor_groups_per_ch: 1,
@@ -137,7 +146,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~1.33M LIF neurons — Apple Silicon Metal (~35 FPS) & multi-core CPU dev preset.
+    /// ~1.35M LIF neurons — Apple Silicon Metal (~35 FPS) & multi-core CPU dev preset.
     pub fn dev() -> Self {
         Self {
             preset: ScalePreset::Dev,
@@ -160,8 +169,10 @@ impl ScaleConfig {
             place_neurons_per_ens: 80,
             pfc_groups: 1,
             pfc_neurons_per_ens: 64,
-            bg_util_groups_per_action: 24,
-            bg_nuclei_groups_per_action: 12,
+            bg_util_groups_per_action: 16,
+            bg_nuclei_groups_per_action: 10,
+            bg_critic_groups_per_pair: 16,
+            bg_actor_groups_per_dim: 8,
             bg_neurons_per_ens: 80,
             cereb_groups_per_ch: 36,
             motor_groups_per_ch: 24,
@@ -170,7 +181,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~33.8M LIF neurons — real-time interactive scale (~35 FPS) on AMD ROCm/HIP GPUs.
+    /// ~35.1M LIF neurons — real-time interactive scale (~35 FPS) on AMD ROCm/HIP GPUs.
     pub fn realtime() -> Self {
         Self {
             preset: ScalePreset::Realtime,
@@ -193,8 +204,10 @@ impl ScaleConfig {
             place_neurons_per_ens: 100,
             pfc_groups: 3,
             pfc_neurons_per_ens: 80,
-            bg_util_groups_per_action: 1_500,
-            bg_nuclei_groups_per_action: 375,
+            bg_util_groups_per_action: 1_000,
+            bg_nuclei_groups_per_action: 300,
+            bg_critic_groups_per_pair: 600,
+            bg_actor_groups_per_dim: 250,
             bg_neurons_per_ens: 100,
             cereb_groups_per_ch: 2_000,
             motor_groups_per_ch: 1_400,
@@ -203,7 +216,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~1.071B LIF neurons (~1.4x cat brain, ~162x Spaun 2.0) in ~23.2 GB pure-f32 on AMD ROCm/HIP GPUs.
+    /// ~1.071B LIF neurons (~1.4x cat brain, ~162x Spaun 2.0) in ~23.3 GB pure-f32 on AMD ROCm/HIP GPUs.
     pub fn flex() -> Self {
         Self {
             preset: ScalePreset::Flex,
@@ -226,8 +239,10 @@ impl ScaleConfig {
             place_neurons_per_ens: 100,
             pfc_groups: 8, // 6 slabs * 65536 * 8 * 80 = 251.66M
             pfc_neurons_per_ens: 80,
-            bg_util_groups_per_action: 50_000,   // 8 * 50k * 100 = 40M (PES)
-            bg_nuclei_groups_per_action: 12_500, // 6 nuclei * 8 * 12.5k * 100 = 60M (total BG+Thal = 100M)
+            bg_util_groups_per_action: 20_000,   // 10 * 20k * 100 = 20M (PES utility)
+            bg_nuclei_groups_per_action: 10_000, // 6 nuclei * 10 * 10k * 100 = 60M (Gurney-Prescott-Redgrave)
+            bg_critic_groups_per_pair: 12_500,   // 8 pairs * 12.5k * 100 = 10M (2D TD(lambda) Value Critic)
+            bg_actor_groups_per_dim: 2_500,      // 40 dims * 2.5k * 100  = 10M (2D TD(lambda) Actor) -> total BG = 100M!
             bg_neurons_per_ens: 100,
             cereb_groups_per_ch: 120_000, // 5 * 120k * 100 = 60M (PES)
             motor_groups_per_ch: 80_000,  // 5 * 80k * 100  = 40M (total MC = 100M)
@@ -244,7 +259,7 @@ impl ScaleConfig {
         let w2 = w1.div_ceil(2);
 
         vec![
-            // Ventral stream (3-ch RGB: objects, enemies, medkits, doors)
+            // Ventral stream (3-ch RGB: objects, enemies, medkits, keys, doors, exits)
             ConvLayerSpec {
                 name: "vc_ventral_v1".into(),
                 in_h: h1,
@@ -432,8 +447,13 @@ impl ScaleConfig {
             .collect()
     }
 
+    /// Basal Ganglia, Thalamus & Striatal 3-Factor TD(lambda) Actor-Critic slabs (9 total):
+    /// - 0: `bg_action_utility_pes` (action utility consolidation)
+    /// - 1..=6: exact Stewart-Choo-Eliasmith / Gurney-Prescott-Redgrave (`StrD1`, `StrD2`, `STN`, `GPi`, `GPe`, `Thalamus`)
+    /// - 7: `bg_value_critic` (2-D Striatal TD(lambda) Value Critic `V(s)`, `pre_tau = 1.8 s` eligibility trace)
+    /// - 8: `bg_action_actor_td` (2-D Cortico-Striatal TD(lambda) Actor `Q(s, a)`, `pre_tau = 1.5 s` eligibility trace)
     pub fn basal_ganglia_specs(&self) -> Vec<SlabSpec> {
-        // Exact Stewart-Choo-Eliasmith (2010) / Nengo BasalGanglia + Thalamus thresholds
+        let util_lr = 1.2e-4 * (self.bg_util_groups_per_action as f32).clamp(1.0, 50.0);
         let util_pes = SlabSpec {
             name: "bg_action_utility_pes".into(),
             n_logical_dims: NUM_ACTIONS,
@@ -448,8 +468,8 @@ impl ScaleConfig {
             decoder_target: DecoderTarget::Identity,
             lif: LifParams::default(),
             plastic: PlasticMode::Pes {
-                learning_rate: 2.5e-4,
-                pre_tau: 0.01,
+                learning_rate: util_lr,
+                pre_tau: 0.015,
             },
             reg: 0.1,
             seed: self.seed + 500,
@@ -492,6 +512,52 @@ impl ScaleConfig {
                 seed: self.seed + 510 + idx as u64,
             });
         }
+
+        // Scale-invariant effective TD(lambda) learning rate across tiny -> dev -> realtime -> flex!
+        let critic_lr = 1.2e-4 * (self.bg_critic_groups_per_pair.max(1) as f32);
+        out.push(SlabSpec {
+            name: "bg_value_critic".into(),
+            n_logical_dims: NUM_CRITIC_PAIRS,
+            groups_per_logical: self.bg_critic_groups_per_pair,
+            neurons_per_ens: self.bg_neurons_per_ens,
+            ens_dim: 2,
+            out_dim: 1,
+            radius: 1.2,
+            max_rates: (150.0, 300.0),
+            intercepts: (-0.4, 0.85),
+            encoder_init: EncoderInit::UniformSphere,
+            decoder_target: DecoderTarget::Zero, // Pure online TD(lambda) value learning from spikes!
+            lif: LifParams::default(),
+            plastic: PlasticMode::Pes {
+                learning_rate: critic_lr,
+                pre_tau: 1.8, // 1.8 s biological synaptic eligibility trace!
+            },
+            reg: 0.1,
+            seed: self.seed + 520,
+        });
+
+        let actor_lr = 4.0e-5 * (self.bg_actor_groups_per_dim.max(1) as f32);
+        out.push(SlabSpec {
+            name: "bg_action_actor_td".into(),
+            n_logical_dims: NUM_ACTOR_TD_DIMS,
+            groups_per_logical: self.bg_actor_groups_per_dim,
+            neurons_per_ens: self.bg_neurons_per_ens,
+            ens_dim: 2,
+            out_dim: 1,
+            radius: 1.2,
+            max_rates: (150.0, 300.0),
+            intercepts: (-0.4, 0.85),
+            encoder_init: EncoderInit::UniformSphere,
+            decoder_target: DecoderTarget::Zero, // Pure online 3-factor Q_TD(s, a) learning!
+            lif: LifParams::default(),
+            plastic: PlasticMode::Pes {
+                learning_rate: actor_lr,
+                pre_tau: 1.5, // 1.5 s cortico-striatal eligibility trace!
+            },
+            reg: 0.1,
+            seed: self.seed + 521,
+        });
+
         out
     }
 
@@ -590,7 +656,7 @@ impl ScaleConfig {
                 checkpoint_bytes: pfc_ckpt,
             },
             RegionBudget {
-                name: "Basal Ganglia & Thalamus (PES RL)".into(),
+                name: "Basal Ganglia & Striatal TD(lambda)".into(),
                 neurons: bg_n,
                 vram_bytes: bg_vram,
                 checkpoint_bytes: bg_ckpt,
@@ -606,7 +672,7 @@ impl ScaleConfig {
         let total_neurons: u64 = regions.iter().map(|r| r.neurons).sum();
         let neural_vram_bytes: u64 = regions.iter().map(|r| r.vram_bytes).sum();
         let total_checkpoint_bytes: u64 = regions.iter().map(|r| r.checkpoint_bytes).sum();
-        // Compacted active_ids (~0.5 B/neuron) + FFT workspace + decoded vectors + ROCm overhead
+        // Compacted active_ids (~0.5 B/neuron) + FFT workspace + decoded vectors + GPU runtime overhead
         let scratch_and_runtime_bytes = (total_neurons / 2) + 256 * 1024 * 1024;
 
         BrainBudget {
@@ -671,7 +737,7 @@ impl BrainBudget {
         ));
         s.push_str(&format!(
             "{:<40} {:>15} {:>10.2} GB\n",
-            "TOTAL EST. VRAM (incl. scratch/ROCm)",
+            "TOTAL EST. VRAM (incl. scratch/GPU)",
             "",
             self.estimated_total_vram_bytes as f64 / 1e9,
         ));

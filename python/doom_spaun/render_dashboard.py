@@ -3,8 +3,8 @@
 Panels:
   1. Top-Left     : DOOM Viewport + crosshair + PFC goal & motor command HUD
   2. Top-Right    : Live Decoded Hippocampal 2D SSP Cognitive Map (walls, visited, medkits, enemies)
-  3. Bottom-Left  : Basal Ganglia 8-Action Utilities & Thalamus WTA + Live PES Plasticity Sparkline
-  4. Bottom-Right : Hardware & Spiking Telemetry (`1.07B LIF Neurons | spikes/s | AMD GPU VRAM`)
+  3. Bottom-Left  : Basal Ganglia 10-Action Utilities & Thalamus WTA + Live VTA Dopamine TD / PES Sparkline
+  4. Bottom-Right : Hardware, Striatal TD(lambda) Critic V(s) & Spiking Telemetry
 """
 
 from __future__ import annotations
@@ -27,7 +27,21 @@ ACTION_SHORT = [
     "FIRE",
     "MEDKIT",
     "RETREAT",
+    "USE",
+    "NAVGOAL",
 ]
+
+
+def _resolve_ffmpeg() -> Optional[str]:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is not None:
+        return ffmpeg
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        return str(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        return None
 
 
 def _load_font(size: int) -> ImageFont.ImageFont:
@@ -58,14 +72,15 @@ class DashboardRecorder:
         self.font_lg = _load_font(20)
         self.font_md = _load_font(15)
         self.font_sm = _load_font(12)
-        self.pes_history: deque[float] = deque(maxlen=120)
+        self.font_xs = _load_font(11)
+        self.td_history: deque[float] = deque(maxlen=120)
         self.spike_history: deque[float] = deque(maxlen=120)
         self.proc: Optional[subprocess.Popen] = None
         self.frames_written = 0
 
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = _resolve_ffmpeg()
         if ffmpeg is None:
-            print("WARNING: `ffmpeg` not on PATH — saving keyframe PNGs instead of MP4.")
+            print("WARNING: `ffmpeg` not on PATH (and `imageio-ffmpeg` not installed) — saving keyframe PNGs instead of MP4.")
         else:
             cmd = [
                 ffmpeg,
@@ -121,7 +136,7 @@ class DashboardRecorder:
         # ------------------------------------------------------------------
         # Panel 1 (Top-Left): DOOM Viewport + HUD
         # ------------------------------------------------------------------
-        draw.text((pad, 8), "1. DOOM VIEWPORT & VISUAL CORTEX INPUT", fill=(230, 236, 245), font=self.font_md)
+        draw.text((pad, 8), "1. DOOM VIEWPORT & VISUAL CORTEX INPUT (18-CH)", fill=(230, 236, 245), font=self.font_md)
         vp_w, vp_h = pw - 2 * pad, ph - 52
         vp_img = Image.fromarray(doom_rgb).resize((vp_w, vp_h), Image.Resampling.NEAREST)
         canvas.paste(vp_img, (pad, 34))
@@ -131,13 +146,18 @@ class DashboardRecorder:
         draw.line([(cx - 8, cy), (cx + 8, cy)], fill=(120, 255, 160), width=1)
         draw.line([(cx, cy - 8), (cx, cy + 8)], fill=(120, 255, 160), width=1)
         fwd, strf, turn, atk, use_a, act_idx = motor_cmd
+        tags = ""
+        if atk:
+            tags += " [FIRE]"
+        if use_a:
+            tags += " [USE]"
         hud = (
-            f"HP:{env_meta.get('health', 0):.0f}  AMMO:{env_meta.get('ammo', 0):.0f}  "
-            f"KILLS:{env_meta.get('kills', 0)}  |  ACT:{telemetry.get('selected_action_name', '?')}  "
-            f"FWD:{fwd:+.2f} TURN:{turn:+.1f}° {'[FIRE]' if atk else ''}"
+            f"HP:{env_meta.get('health', 0):.0f} AM:{env_meta.get('ammo', 0):.0f} "
+            f"K:{env_meta.get('kills', 0)} I:{env_meta.get('items', 0)} | "
+            f"{telemetry.get('selected_action_name', '?')} FWD:{fwd:+.2f} T:{turn:+.1f}°{tags}"
         )
         draw.rectangle([pad, 34 + vp_h - 22, pad + vp_w, 34 + vp_h], fill=(10, 12, 18))
-        draw.text((pad + 6, 34 + vp_h - 19), hud, fill=(145, 245, 185), font=self.font_sm)
+        draw.text((pad + 6, 34 + vp_h - 19), hud, fill=(145, 245, 185), font=self.font_xs)
 
         # ------------------------------------------------------------------
         # Panel 2 (Top-Right): Live Decoded Hippocampal 2D SSP Cognitive Map
@@ -165,7 +185,6 @@ class DashboardRecorder:
             return np.clip((scaled - floor) / max(1.0 - floor, 1e-4), 0.0, 1.0)
 
         wn, inorm, en, vn = norm01(w_arr), norm01(i_arr), norm01(e_arr), norm01(v_arr)
-        # Flip Y so +Y is up
         wn, inorm, en, vn = wn[::-1], inorm[::-1], en[::-1], vn[::-1]
         hm_rgb = np.zeros((res, res, 3), dtype=np.uint8)
         hm_rgb[:, :, 0] = np.clip((en * 245 + wn * 55 + vn * 20), 0, 255).astype(np.uint8)
@@ -177,7 +196,6 @@ class DashboardRecorder:
         canvas.paste(hm_img, (x0, 34))
         draw.rectangle([x0, 34, x0 + map_sz, 34 + map_sz], outline=(70, 95, 130), width=1)
 
-        # Agent pose arrow on decoded map
         bx0, bx1, by0, by1 = bounds
         ax, ay, ang_rad = pose
         ux = float(np.clip((ax - bx0) / max(bx1 - bx0, 1.0), 0.0, 1.0))
@@ -189,13 +207,12 @@ class DashboardRecorder:
         draw.ellipse([px - 4, py - 4, px + 4, py + 4], fill=(255, 240, 80))
         draw.line([(px, py), (tx, ty)], fill=(255, 240, 80), width=2)
 
-        # Map legend
         lx = x0 + map_sz + 14
         legend = [
-            ((70, 175, 210), "Walls (SSP)"),
-            ((50, 235, 90), "Medkits (SSP)"),
-            ((245, 55, 55), "Enemies (SSP)"),
-            ((55, 110, 230), "Visited Trail"),
+            ((70, 175, 210), "Walls/Doors"),
+            ((50, 235, 90), "Items/Exit"),
+            ((245, 55, 55), "Enemies"),
+            ((55, 110, 230), "Visited"),
             ((255, 240, 80), "Agent Pose"),
         ]
         for idx, (col, label) in enumerate(legend):
@@ -204,65 +221,71 @@ class DashboardRecorder:
             draw.text((lx + 20, ly), label, fill=(210, 220, 235), font=self.font_sm)
 
         # ------------------------------------------------------------------
-        # Panel 3 (Bottom-Left): Basal Ganglia Utilities + PES Plasticity
+        # Panel 3 (Bottom-Left): Basal Ganglia 10-Action WTA + VTA Dopamine TD
         # ------------------------------------------------------------------
         y0 = ph + 8
         draw.text(
             (pad, y0),
-            "3. BASAL GANGLIA WTA ACTION UTILITIES & LIVE PES PLASTICITY",
+            "3. BASAL GANGLIA 10-ACTION WTA & 3-FACTOR TD(lambda) DOPAMINE",
             fill=(255, 195, 95),
             font=self.font_md,
         )
-        utils = telemetry.get("bg_utilities", [0.0] * 8)
-        thals = telemetry.get("bg_thalamus", [0.0] * 8)
+        utils = telemetry.get("bg_utilities", [0.0] * len(ACTION_SHORT))
+        thals = telemetry.get("bg_thalamus", [0.0] * len(ACTION_SHORT))
+        n_act = min(len(ACTION_SHORT), len(utils), len(thals))
         sel = int(telemetry.get("selected_action", 0))
 
-        bar_x = pad + 68
-        bar_max_w = pw - pad * 2 - 196
-        for i in range(8):
-            by = ph + 36 + i * 24
+        bar_x = pad + 64
+        bar_max_w = pw - pad * 2 - 190
+        row_h = 20
+        for i in range(n_act):
+            by = ph + 32 + i * row_h
             is_sel = i == sel
             label_col = (255, 220, 90) if is_sel else (180, 192, 210)
-            draw.text((pad, by + 2), ACTION_SHORT[i], fill=label_col, font=self.font_sm)
+            draw.text((pad, by + 2), ACTION_SHORT[i], fill=label_col, font=self.font_xs)
             u_val = float(np.clip(utils[i], 0.0, 1.5))
             bw = int((u_val / 1.5) * bar_max_w)
             fill_col = (255, 185, 55) if is_sel else (70, 130, 200)
-            draw.rectangle([bar_x, by + 2, bar_x + bar_max_w, by + 18], fill=(26, 32, 44))
-            draw.rectangle([bar_x, by + 2, bar_x + bw, by + 18], fill=fill_col)
+            draw.rectangle([bar_x, by + 2, bar_x + bar_max_w, by + 16], fill=(26, 32, 44))
+            draw.rectangle([bar_x, by + 2, bar_x + bw, by + 16], fill=fill_col)
             draw.text(
                 (bar_x + bar_max_w + 8, by + 2),
                 f"{u_val:.2f} (T:{thals[i]:.2f})",
                 fill=label_col,
-                font=self.font_sm,
+                font=self.font_xs,
             )
 
-        # PES plasticity sparkline at bottom of Panel 3
-        pes_mag = float(telemetry.get("bg_pes_delta", 0.0)) + float(telemetry.get("place_pes_delta", 0.0))
-        self.pes_history.append(pes_mag)
+        # VTA Dopamine TD error sparkline at bottom of Panel 3
+        vta_td = float(telemetry.get("vta_dopamine_td", 0.0))
+        v_est = float(telemetry.get("critic_value", 0.0))
+        self.td_history.append(vta_td)
         sy0 = ph + 238
         sy1 = h - 18
         draw.rectangle([pad, sy0, pw - pad, sy1], fill=(20, 26, 36), outline=(55, 68, 90))
+        mid_y = (sy0 + 22 + sy1 - 6) // 2
+        draw.line([(pad + 4, mid_y), (pw - pad - 4, mid_y)], fill=(45, 58, 78), width=1)
         draw.text(
             (pad + 6, sy0 + 4),
-            f"Live PES |dW| (BG={telemetry.get('bg_pes_delta', 0.0):.2e}, Place={telemetry.get('place_pes_delta', 0.0):.2e}, Cereb={telemetry.get('cereb_pes_delta', 0.0):.2e})",
+            f"VTA Dopamine TD={vta_td:+.3f} | Critic V(s)={v_est:+.3f} | PES={telemetry.get('bg_pes_delta', 0.0):.1e}",
             fill=(165, 225, 255),
-            font=self.font_sm,
+            font=self.font_xs,
         )
-        if len(self.pes_history) > 1:
-            mx_p = max(max(self.pes_history) * 1.15, 1e-14)
+        if len(self.td_history) > 1:
+            mx_td = max(max(abs(v) for v in self.td_history) * 1.15, 0.25)
+            half_span = max(8, (sy1 - sy0 - 30) // 2)
             pts = []
-            for idx, val in enumerate(self.pes_history):
-                px_s = pad + 6 + int(idx * (pw - 2 * pad - 12) / max(len(self.pes_history) - 1, 1))
-                py_s = sy1 - 6 - int((val / mx_p) * (sy1 - sy0 - 30))
+            for idx, val in enumerate(self.td_history):
+                px_s = pad + 6 + int(idx * (pw - 2 * pad - 12) / max(len(self.td_history) - 1, 1))
+                py_s = mid_y - int((val / mx_td) * half_span)
                 pts.append((px_s, py_s))
             draw.line(pts, fill=(95, 240, 175), width=2)
 
         # ------------------------------------------------------------------
-        # Panel 4 (Bottom-Right): Hardware & Spiking Telemetry
+        # Panel 4 (Bottom-Right): Hardware, SPAUN PFC Goals & Spiking Telemetry
         # ------------------------------------------------------------------
         draw.text(
             (x0, y0),
-            "4. HARDWARE & SPIKING TELEMETRY",
+            "4. HARDWARE, SPAUN PFC SUBGOALS & SPIKING TELEMETRY",
             fill=(155, 245, 165),
             font=self.font_md,
         )
@@ -281,7 +304,9 @@ class DashboardRecorder:
             else f"Est. {est_vram_gb:.2f} GB pure-f32"
         )
 
-        pfc = telemetry.get("pfc_goals", [0, 0, 0, 0])
+        pfc = list(telemetry.get("pfc_goals", [0, 0, 0, 0, 0, 0]))
+        while len(pfc) < 6:
+            pfc.append(0.0)
         lines = [
             f"Scale        : {telemetry.get('scale_preset', '?').upper()} ({n_label} LIF Neurons)",
             f"Device       : {telemetry.get('device_name', '?')}",
@@ -289,14 +314,13 @@ class DashboardRecorder:
             f"Spike Rate   : {sp_label}  (frame spikes: {telemetry.get('last_frame_spikes', 0):,})",
             f"Step Latency : {telemetry.get('ms_per_brain_tick', 0.0):.2f} ms / 1ms tick  ({telemetry.get('last_frame_wall_ms', 0.0):.1f} ms/frame)",
             f"Sim Clock    : Frame #{telemetry.get('total_frames', 0)}  |  Brain Tick #{telemetry.get('total_ticks', 0):,}",
-            f"PFC Goals    : EXP={pfc[0]:.2f}  MED={pfc[1]:.2f}  ENG={pfc[2]:.2f}  RET={pfc[3]:.2f}",
+            f"PFC Subgoals : EXP={pfc[0]:.2f} MED={pfc[1]:.2f} ENG={pfc[2]:.2f} RET={pfc[3]:.2f} USE={pfc[4]:.2f} UNLK={pfc[5]:.2f}",
         ]
         for idx, text in enumerate(lines):
-            draw.text((x0, ph + 38 + idx * 25), text, fill=(220, 232, 245), font=self.font_sm)
+            draw.text((x0, ph + 36 + idx * 25), text, fill=(220, 232, 245), font=self.font_xs)
 
-        # Spike-rate sparkline at bottom of Panel 4
         draw.rectangle([x0, sy0, w - pad, sy1], fill=(20, 26, 36), outline=(55, 68, 90))
-        draw.text((x0 + 6, sy0 + 4), "Population Firing Throughput (spikes / sim-sec)", fill=(165, 225, 255), font=self.font_sm)
+        draw.text((x0 + 6, sy0 + 4), "Population Firing Throughput (spikes / sim-sec)", fill=(165, 225, 255), font=self.font_xs)
         if len(self.spike_history) > 1:
             mx_s = max(max(self.spike_history), 1.0)
             pts = []

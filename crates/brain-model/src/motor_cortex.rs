@@ -20,7 +20,7 @@ pub struct MotorCmd {
     pub attack: bool,
     /// Use / open door trigger
     pub use_action: bool,
-    /// Winning Basal Ganglia macro-action index (`0..8`)
+    /// Winning Basal Ganglia macro-action index (`0..10`)
     pub selected_action: usize,
 }
 
@@ -39,6 +39,7 @@ pub struct MotorCerebellum<B: ComputeBackend> {
     motor_filt: B::VecBuf,
 
     prev_desired: [f32; NUM_MOTOR_CHANNELS],
+    use_pulse_phase: u32,
     pub last_pes_delta: f32,
 }
 
@@ -65,6 +66,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
             motor_dec: a()?,
             motor_filt: a()?,
             prev_desired: [0.0; NUM_MOTOR_CHANNELS],
+            use_pulse_phase: 0,
             last_pes_delta: 0.0,
         })
     }
@@ -81,6 +83,10 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         obs_turn_vel_deg: f32,
     ) -> Result<()> {
         // Channel mapping: [0: fwd, 1: strafe, 2: turn (+left/-right), 3: attack, 4: use]
+        self.use_pulse_phase = self.use_pulse_phase.wrapping_add(1);
+        // DOOM's BT_USE is edge-triggered: pulsing ON/OFF ensures doors, switches & exits always fire!
+        let use_pulse = if (self.use_pulse_phase % 4) < 2 { 1.0 } else { 0.0 };
+
         let mut d = [0.0_f32; NUM_MOTOR_CHANNELS];
         match bg.selected_action {
             0 => {
@@ -88,7 +94,11 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
                 d[0] = 0.90;
                 d[2] = (0.65 * (vis.wall_right - vis.wall_left) + 0.35 * hipp.explore_turn_hint)
                     .clamp(-0.75, 0.75);
-                d[4] = if vis.wall_center > 0.78 { 0.85 } else { 0.0 };
+                d[4] = if vis.wall_center > 0.56 || vis.door_switch_center > 0.25 {
+                    0.90 * use_pulse
+                } else {
+                    0.0
+                };
             }
             1 => {
                 // TURN_LEFT: decisive pivot left (slow forward crawl only if path is somewhat open)
@@ -119,9 +129,11 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
                 d[3] = 1.0;
             }
             6 => {
-                // SEEK_MEDKIT / ARMOR VEST: drive directly toward sighted or memorized pickup!
+                // SEEK_MEDKIT / ARMOR / KEYCARD: drive directly toward sighted or memorized pickup!
                 d[0] = 0.92;
-                let vis_steer = 1.2 * (vis.medkit_left - vis.medkit_right);
+                let med_steer = vis.medkit_left - vis.medkit_right;
+                let key_steer = vis.ammo_key_left - vis.ammo_key_right;
+                let vis_steer = 1.25 * (if med_steer.abs() >= key_steer.abs() { med_steer } else { key_steer });
                 d[2] = if vis_steer.abs() > 0.05 {
                     vis_steer.clamp(-0.85, 0.85)
                 } else {
@@ -133,6 +145,25 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
                 d[0] = -0.75;
                 d[1] = if vis.wall_left < vis.wall_right { -0.6 } else { 0.6 };
                 d[2] = if vis.enemy_left > vis.enemy_right { -0.5 } else { 0.5 };
+            }
+            8 => {
+                // INTERACT_USE: steer directly onto door/switch/exit, close distance, and pulse USE!
+                let exit_any = vis.exit_goal_left.max(vis.exit_goal_center).max(vis.exit_goal_right);
+                let steer = if exit_any > 0.22 {
+                    1.35 * (vis.exit_goal_left - vis.exit_goal_right)
+                } else {
+                    1.35 * (vis.door_switch_left - vis.door_switch_right)
+                };
+                d[0] = 0.82;
+                d[2] = steer.clamp(-0.85, 0.85);
+                d[4] = 0.95 * use_pulse;
+            }
+            9 => {
+                // NAVIGATE_GOAL: follow PFC-gated Hippocampus SSP unbinding toward locked door / exit / key!
+                d[0] = if vis.wall_center < 0.62 { 0.88 } else { 0.20 };
+                d[2] = (1.15 * hipp.goal_turn_hint + 0.35 * (vis.wall_right - vis.wall_left))
+                    .clamp(-0.90, 0.90);
+                d[4] = if vis.wall_center > 0.65 { 0.90 * use_pulse } else { 0.0 };
             }
             _ => {}
         }

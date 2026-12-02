@@ -10,6 +10,11 @@ use std::path::Path;
 
 pub const VISION_WEIGHTS_MAGIC_V1: &[u8; 8] = b"DSWGT001";
 pub const VISION_WEIGHTS_MAGIC_V2: &[u8; 8] = b"DSWGT002";
+pub const VISION_WEIGHTS_MAGIC_V3: &[u8; 8] = b"DSWGT003";
+
+/// Number of learned semantic channels in `DSWGT003`:
+/// `[enemy(3), medkit(3), ammo_key(3), door_switch(3), exit_goal(3), wall(3)]`.
+pub const NUM_VISUAL_SEMANTIC_CHANNELS: usize = 18;
 
 /// Compact semantic visual summary extracted from spiking IT & Parietal feature maps.
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,6 +25,15 @@ pub struct VisualFeatures {
     pub medkit_left: f32,
     pub medkit_center: f32,
     pub medkit_right: f32,
+    pub ammo_key_left: f32,
+    pub ammo_key_center: f32,
+    pub ammo_key_right: f32,
+    pub door_switch_left: f32,
+    pub door_switch_center: f32,
+    pub door_switch_right: f32,
+    pub exit_goal_left: f32,
+    pub exit_goal_center: f32,
+    pub exit_goal_right: f32,
     pub wall_left: f32,
     pub wall_center: f32,
     pub wall_right: f32,
@@ -29,7 +43,7 @@ pub struct VisualFeatures {
 }
 
 impl VisualFeatures {
-    pub fn as_array(&self) -> [f32; 12] {
+    pub fn as_array(&self) -> [f32; 21] {
         [
             self.enemy_left,
             self.enemy_center,
@@ -37,6 +51,15 @@ impl VisualFeatures {
             self.medkit_left,
             self.medkit_center,
             self.medkit_right,
+            self.ammo_key_left,
+            self.ammo_key_center,
+            self.ammo_key_right,
+            self.door_switch_left,
+            self.door_switch_center,
+            self.door_switch_right,
+            self.exit_goal_left,
+            self.exit_goal_center,
+            self.exit_goal_right,
             self.wall_left,
             self.wall_center,
             self.wall_right,
@@ -44,6 +67,76 @@ impl VisualFeatures {
             self.motion_right,
             self.brightness,
         ]
+    }
+
+    pub fn semantic_array(&self) -> [f32; NUM_VISUAL_SEMANTIC_CHANNELS] {
+        [
+            self.enemy_left,
+            self.enemy_center,
+            self.enemy_right,
+            self.medkit_left,
+            self.medkit_center,
+            self.medkit_right,
+            self.ammo_key_left,
+            self.ammo_key_center,
+            self.ammo_key_right,
+            self.door_switch_left,
+            self.door_switch_center,
+            self.door_switch_right,
+            self.exit_goal_left,
+            self.exit_goal_center,
+            self.exit_goal_right,
+            self.wall_left,
+            self.wall_center,
+            self.wall_right,
+        ]
+    }
+
+    pub fn from_array(v: &[f32]) -> Option<Self> {
+        if v.len() == 21 {
+            Some(Self {
+                enemy_left: v[0],
+                enemy_center: v[1],
+                enemy_right: v[2],
+                medkit_left: v[3],
+                medkit_center: v[4],
+                medkit_right: v[5],
+                ammo_key_left: v[6],
+                ammo_key_center: v[7],
+                ammo_key_right: v[8],
+                door_switch_left: v[9],
+                door_switch_center: v[10],
+                door_switch_right: v[11],
+                exit_goal_left: v[12],
+                exit_goal_center: v[13],
+                exit_goal_right: v[14],
+                wall_left: v[15],
+                wall_center: v[16],
+                wall_right: v[17],
+                motion_left: v[18],
+                motion_right: v[19],
+                brightness: v[20],
+            })
+        } else if v.len() == 12 {
+            // Backwards compatibility with v1 checkpoints
+            Some(Self {
+                enemy_left: v[0],
+                enemy_center: v[1],
+                enemy_right: v[2],
+                medkit_left: v[3],
+                medkit_center: v[4],
+                medkit_right: v[5],
+                wall_left: v[6],
+                wall_center: v[7],
+                wall_right: v[8],
+                motion_left: v[9],
+                motion_right: v[10],
+                brightness: v[11],
+                ..Self::default()
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -71,10 +164,11 @@ pub struct VisualCortex<B: ComputeBackend> {
     par_host: Vec<f32>,
     last_rgb_features: VisualFeatures,
 
-    // Optional offline-trained IT/Parietal -> 9-dim semantic linear readout (`DSWGT002`)
-    // Maps pooled [V_L, V_C, V_R, D_L, D_C, D_R] (6 * out_c3) -> sigmoid([enemy L/C/R, medkit L/C/R, wall L/C/R])
+    // Optional offline-trained IT/Parietal -> 9-dim (`DSWGT002`) or 18-dim (`DSWGT003`) linear readout
+    // Maps pooled [V_L, V_C, V_R, D_L, D_C, D_R] (6 * out_c3) -> sigmoid(semantic channels)
     readout_w: Option<Vec<f32>>,
     readout_b: Option<Vec<f32>>,
+    readout_dims: usize,
 }
 
 impl<B: ComputeBackend> VisualCortex<B> {
@@ -117,16 +211,20 @@ impl<B: ComputeBackend> VisualCortex<B> {
             last_rgb_features: VisualFeatures::default(),
             readout_w: None,
             readout_b: None,
+            readout_dims: 0,
         })
     }
 
     /// Load offline-trained PyTorch CNN weights exported by `python/doom_spaun/vision_train.py`.
     ///
     /// Binary layout:
-    /// - 8-byte magic `"DSWGT001"` (conv layers only) or `"DSWGT002"` (conv + 9x(6*C3) linear readout)
+    /// - 8-byte magic:
+    ///   - `"DSWGT001"` (conv layers only)
+    ///   - `"DSWGT002"` (conv + `9 x (6*C3)` linear readout: enemy/medkit/wall)
+    ///   - `"DSWGT003"` (conv + `18 x (6*C3)` linear readout: enemy/medkit/ammo_key/door_switch/exit_goal/wall)
     /// - `u32` layer_count (must equal 6)
     /// - For each layer: `u32 w_len`, `f32[w_len]`, `u32 b_len`, `f32[b_len]`
-    /// - If `DSWGT002`: `u32 rw_len`, `f32[rw_len]`, `u32 rb_len`, `f32[rb_len]`
+    /// - If `DSWGT002` or `DSWGT003`: `u32 rw_len`, `f32[rw_len]`, `u32 rb_len`, `f32[rb_len]`
     pub fn load_weights(&mut self, backend: &B, path: &Path) -> Result<()> {
         let bytes = std::fs::read(path)?;
         if bytes.len() < 12 {
@@ -135,10 +233,12 @@ impl<B: ComputeBackend> VisualCortex<B> {
                 path.display()
             )));
         }
-        let is_v2 = if &bytes[0..8] == VISION_WEIGHTS_MAGIC_V2 {
-            true
+        let expected_readout_dims = if &bytes[0..8] == VISION_WEIGHTS_MAGIC_V3 {
+            NUM_VISUAL_SEMANTIC_CHANNELS
+        } else if &bytes[0..8] == VISION_WEIGHTS_MAGIC_V2 {
+            9
         } else if &bytes[0..8] == VISION_WEIGHTS_MAGIC_V1 {
-            false
+            0
         } else {
             return Err(NefError::Serialization(format!(
                 "invalid vision weights header in {}",
@@ -183,24 +283,26 @@ impl<B: ComputeBackend> VisualCortex<B> {
             self.layers[i] = backend.create_conv_layer(&self.specs[i], &w, &b)?;
         }
 
-        if is_v2 && cursor < bytes.len() {
+        if expected_readout_dims > 0 && cursor < bytes.len() {
             let c3 = self.specs[2].out_c_base;
             let expected_in = 6 * c3;
             let rw_len = read_u32(&bytes, &mut cursor)? as usize;
             let rw = read_f32s(&bytes, &mut cursor, rw_len)?;
             let rb_len = read_u32(&bytes, &mut cursor)? as usize;
             let rb = read_f32s(&bytes, &mut cursor, rb_len)?;
-            if rw_len != 9 * expected_in || rb_len != 9 {
+            if rw_len != expected_readout_dims * expected_in || rb_len != expected_readout_dims {
                 return Err(NefError::DimensionMismatch {
-                    expected: 9 * expected_in,
+                    expected: expected_readout_dims * expected_in,
                     got: rw_len,
                 });
             }
             self.readout_w = Some(rw);
             self.readout_b = Some(rb);
+            self.readout_dims = expected_readout_dims;
         } else {
             self.readout_w = None;
             self.readout_b = None;
+            self.readout_dims = 0;
         }
         Ok(())
     }
@@ -227,6 +329,7 @@ impl<B: ComputeBackend> VisualCortex<B> {
         // to complement spiking IT/Parietal population readouts before offline CNN training.
         let mut enemy = [0.0_f32; 3];
         let mut medkit = [0.0_f32; 3];
+        let mut ammo_key = [0.0_f32; 3];
         let mut wall = [0.0_f32; 3];
         let mut motion = [0.0_f32; 2];
         let mut bright_sum = 0.0_f32;
@@ -281,6 +384,11 @@ impl<B: ComputeBackend> VisualCortex<B> {
                     };
                     medkit[zone] += green_exc + bright_white;
 
+                    // Keycard / glowing ammo pickup cue (vivid blue or bright yellow sheen)
+                    let blue_exc = (b - 0.5 * (r + g) - 0.16).max(0.0);
+                    let yellow_exc = if r > 0.72 && g > 0.66 && b < 0.28 { 0.45 } else { 0.0 };
+                    ammo_key[zone] += blue_exc + yellow_exc;
+
                     // Wall proximity cue: dark muted stone/brick textures at eye level
                     let luma = 0.299 * r + 0.587 * g + 0.114 * b;
                     let sat = r.max(g).max(b) - r.min(g).min(b);
@@ -300,6 +408,7 @@ impl<B: ComputeBackend> VisualCortex<B> {
             let d = zone_counts[z].max(1.0);
             enemy[z] = (enemy[z] / d * 8.0).clamp(0.0, 1.0);
             medkit[z] = (medkit[z] / d * 8.0).clamp(0.0, 1.0);
+            ammo_key[z] = (ammo_key[z] / d * 8.0).clamp(0.0, 1.0);
             wall[z] = (wall[z] / d * 1.8).clamp(0.0, 1.0);
         }
         let half_area = ((y_hi - y_lo) * self.img_w / 2).max(1) as f32;
@@ -310,6 +419,15 @@ impl<B: ComputeBackend> VisualCortex<B> {
             medkit_left: medkit[0],
             medkit_center: medkit[1],
             medkit_right: medkit[2],
+            ammo_key_left: ammo_key[0],
+            ammo_key_center: ammo_key[1],
+            ammo_key_right: ammo_key[2],
+            door_switch_left: 0.0,
+            door_switch_center: 0.0,
+            door_switch_right: 0.0,
+            exit_goal_left: 0.0,
+            exit_goal_center: 0.0,
+            exit_goal_right: 0.0,
             wall_left: wall[0],
             wall_center: wall[1],
             wall_right: wall[2],
@@ -347,8 +465,8 @@ impl<B: ComputeBackend> VisualCortex<B> {
     }
 
     /// Read out spiking IT & Parietal feature maps (called once per DOOM frame at 35 Hz)
-    /// into `VisualFeatures`. When offline-trained `DSWGT002` readout weights are loaded,
-    /// semantic detections come directly from the spiking IT & Parietal populations!
+    /// into `VisualFeatures`. When offline-trained `DSWGT002`/`DSWGT003` readout weights are
+    /// loaded, semantic detections come directly from the spiking IT & Parietal populations!
     pub fn readout_features(&mut self, backend: &B) -> Result<VisualFeatures> {
         backend.download_vec(&self.it_out, &mut self.it_host)?;
         backend.download_vec(&self.par_out, &mut self.par_host)?;
@@ -387,8 +505,9 @@ impl<B: ComputeBackend> VisualCortex<B> {
                 }
             }
 
-            let mut pred = [0.0_f32; 9];
-            for (k, p_out) in pred.iter_mut().enumerate() {
+            let n_out = self.readout_dims.min(NUM_VISUAL_SEMANTIC_CHANNELS);
+            let mut pred = [0.0_f32; NUM_VISUAL_SEMANTIC_CHANNELS];
+            for (k, p_out) in pred.iter_mut().take(n_out).enumerate() {
                 let row = &rw[k * feat_dim..(k + 1) * feat_dim];
                 let mut z = rb[k];
                 for (w_i, f_i) in row.iter().zip(feat.iter()) {
@@ -398,17 +517,38 @@ impl<B: ComputeBackend> VisualCortex<B> {
             }
 
             let mut f = self.last_rgb_features;
-            // Drive semantic features directly from spiking IT/Parietal readout
-            // (with a tiny 10% retinal reflex blend for bright immediate flashes)
-            f.enemy_left = (0.90 * pred[0] + 0.10 * f.enemy_left).clamp(0.0, 1.0);
-            f.enemy_center = (0.90 * pred[1] + 0.10 * f.enemy_center).clamp(0.0, 1.0);
-            f.enemy_right = (0.90 * pred[2] + 0.10 * f.enemy_right).clamp(0.0, 1.0);
-            f.medkit_left = (0.90 * pred[3] + 0.10 * f.medkit_left).clamp(0.0, 1.0);
-            f.medkit_center = (0.90 * pred[4] + 0.10 * f.medkit_center).clamp(0.0, 1.0);
-            f.medkit_right = (0.90 * pred[5] + 0.10 * f.medkit_right).clamp(0.0, 1.0);
-            f.wall_left = pred[6].clamp(0.0, 1.0);
-            f.wall_center = pred[7].clamp(0.0, 1.0);
-            f.wall_right = pred[8].clamp(0.0, 1.0);
+            if n_out == NUM_VISUAL_SEMANTIC_CHANNELS {
+                // `DSWGT003`: full 18-channel spiking IT/Parietal semantic readout
+                f.enemy_left = (0.92 * pred[0] + 0.08 * f.enemy_left).clamp(0.0, 1.0);
+                f.enemy_center = (0.92 * pred[1] + 0.08 * f.enemy_center).clamp(0.0, 1.0);
+                f.enemy_right = (0.92 * pred[2] + 0.08 * f.enemy_right).clamp(0.0, 1.0);
+                f.medkit_left = (0.92 * pred[3] + 0.08 * f.medkit_left).clamp(0.0, 1.0);
+                f.medkit_center = (0.92 * pred[4] + 0.08 * f.medkit_center).clamp(0.0, 1.0);
+                f.medkit_right = (0.92 * pred[5] + 0.08 * f.medkit_right).clamp(0.0, 1.0);
+                f.ammo_key_left = (0.92 * pred[6] + 0.08 * f.ammo_key_left).clamp(0.0, 1.0);
+                f.ammo_key_center = (0.92 * pred[7] + 0.08 * f.ammo_key_center).clamp(0.0, 1.0);
+                f.ammo_key_right = (0.92 * pred[8] + 0.08 * f.ammo_key_right).clamp(0.0, 1.0);
+                f.door_switch_left = pred[9].clamp(0.0, 1.0);
+                f.door_switch_center = pred[10].clamp(0.0, 1.0);
+                f.door_switch_right = pred[11].clamp(0.0, 1.0);
+                f.exit_goal_left = pred[12].clamp(0.0, 1.0);
+                f.exit_goal_center = pred[13].clamp(0.0, 1.0);
+                f.exit_goal_right = pred[14].clamp(0.0, 1.0);
+                f.wall_left = pred[15].clamp(0.0, 1.0);
+                f.wall_center = pred[16].clamp(0.0, 1.0);
+                f.wall_right = pred[17].clamp(0.0, 1.0);
+            } else {
+                // `DSWGT002`: legacy 9-channel spiking readout
+                f.enemy_left = (0.90 * pred[0] + 0.10 * f.enemy_left).clamp(0.0, 1.0);
+                f.enemy_center = (0.90 * pred[1] + 0.10 * f.enemy_center).clamp(0.0, 1.0);
+                f.enemy_right = (0.90 * pred[2] + 0.10 * f.enemy_right).clamp(0.0, 1.0);
+                f.medkit_left = (0.90 * pred[3] + 0.10 * f.medkit_left).clamp(0.0, 1.0);
+                f.medkit_center = (0.90 * pred[4] + 0.10 * f.medkit_center).clamp(0.0, 1.0);
+                f.medkit_right = (0.90 * pred[5] + 0.10 * f.medkit_right).clamp(0.0, 1.0);
+                f.wall_left = pred[6].clamp(0.0, 1.0);
+                f.wall_center = pred[7].clamp(0.0, 1.0);
+                f.wall_right = pred[8].clamp(0.0, 1.0);
+            }
             return Ok(f);
         }
 
@@ -447,6 +587,9 @@ impl<B: ComputeBackend> VisualCortex<B> {
         f.medkit_left = (f.medkit_left * it_gain(0)).clamp(0.0, 1.0);
         f.medkit_center = (f.medkit_center * it_gain(1)).clamp(0.0, 1.0);
         f.medkit_right = (f.medkit_right * it_gain(2)).clamp(0.0, 1.0);
+        f.ammo_key_left = (f.ammo_key_left * it_gain(0)).clamp(0.0, 1.0);
+        f.ammo_key_center = (f.ammo_key_center * it_gain(1)).clamp(0.0, 1.0);
+        f.ammo_key_right = (f.ammo_key_right * it_gain(2)).clamp(0.0, 1.0);
         f.wall_left = (f.wall_left * par_gain(0)).clamp(0.0, 1.0);
         f.wall_center = (f.wall_center * par_gain(1)).clamp(0.0, 1.0);
         f.wall_right = (f.wall_right * par_gain(2)).clamp(0.0, 1.0);

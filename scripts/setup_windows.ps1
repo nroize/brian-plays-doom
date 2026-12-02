@@ -117,6 +117,12 @@ New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 $OutDll = Join-Path $ReleaseDir "nef_rocm_kernels.dll"
 $KernelsDir = Join-Path $RepoRoot "crates\nef-rocm\kernels"
 
+$HipPathForFlags = $HipPath
+if ($HipPath -match "\s") {
+    $shortCand = (cmd /c "for %I in (`"$HipPath`") do @echo %~sI").Trim()
+    if ($shortCand -and (Test-Path $shortCand)) { $HipPathForFlags = $shortCand }
+}
+
 $hipArgs = @(
     "--offload-arch=$GpuArch",
     "-O3",
@@ -124,8 +130,8 @@ $hipArgs = @(
     "-shared",
     "-DNEF_BUILD_DLL",
     "-I$KernelsDir",
-    "-I$HipPath\include",
-    "-L$HipPath\lib"
+    "-I$HipPathForFlags\include",
+    "-L$HipPathForFlags\lib"
 )
 if ($hasRocFft) {
     $hipArgs += "-DNEF_HAVE_ROCFFT"
@@ -133,7 +139,7 @@ if ($hasRocFft) {
 $hipArgs += (Join-Path $KernelsDir "runtime_api.hip")
 $hipArgs += @("-o", $OutDll)
 if ($hasRocFft) {
-    $hipArgs += (Join-Path $HipPath "lib\rocfft.lib")
+    $hipArgs += (Join-Path $HipPathForFlags "lib\rocfft.lib")
 }
 
 Write-Host "[3/6] Compiling HIP kernels ($GpuArch, rocFFT=$hasRocFft) -> $OutDll ..." -ForegroundColor Cyan
@@ -162,7 +168,7 @@ if (-not $SkipPython) {
         Write-Host "[5/6] Setting up Python 3.12 .venv + ViZDoom + PyO3 bridge..." -ForegroundColor Cyan
         uv venv --python 3.12 .venv
         $PyBin = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-        uv pip install --python $PyBin maturin numpy scipy pillow matplotlib pytest vizdoom
+        uv pip install --python $PyBin maturin numpy scipy pillow matplotlib imageio-ffmpeg pytest vizdoom
 
         if ($InstallPyTorchRocm) {
             Write-Host "Installing PyTorch for Windows ROCm (falling back to CPU wheel if unavailable)..." -ForegroundColor Yellow
