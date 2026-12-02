@@ -143,8 +143,8 @@ def test_auto_backend_map_correlation_and_reset():
     assert float(np.max(np.abs(visited_after))) < 1e-6
 
 
-def test_vision_dswgt003_export_and_load(tmp_path: Path):
-    """Verify DSWGT003 18-ch LIF-calibrated Visual Cortex export loads and runs cleanly in Rust."""
+def test_vision_dswgt004_export_and_load(tmp_path: Path):
+    """Verify DSWGT004 30-ch foveated LIF-calibrated Visual Cortex export loads and runs cleanly in Rust."""
     torch = pytest.importorskip("torch")
     from doom_spaun.vision_train import (
         PRESET_CHANNELS,
@@ -157,7 +157,7 @@ def test_vision_dswgt003_export_and_load(tmp_path: Path):
     rgbs, d6s, targets = collect_dataset(["synthetic"], img_w, img_h, 36, seed=7)
     assert targets.shape == (36, NUM_GT_SALIENCY_CHANNELS)
     model = build_dual_stream_model(c1, c2, c3)
-    out_w = tmp_path / "vision_tiny_v3.dsweights"
+    out_w = tmp_path / "vision_tiny_v4.dsweights"
     export_rate_matched_weights(
         model,
         torch.from_numpy(rgbs),
@@ -166,7 +166,7 @@ def test_vision_dswgt003_export_and_load(tmp_path: Path):
         torch.device("cpu"),
         out_w,
     )
-    assert out_w.read_bytes()[:8] == b"DSWGT003"
+    assert out_w.read_bytes()[:8] == b"DSWGT004"
 
     brain = rs.DoomSpaunBrain(scale="tiny", backend="auto")
     brain.load_vision_weights(str(out_w))

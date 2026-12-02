@@ -562,6 +562,8 @@ impl ScaleConfig {
     }
 
     pub fn motor_specs(&self) -> (SlabSpec, SlabSpec) {
+        // Scale-invariant gentle Cerebellar PES lr (prevents saturation at tiny/dev while active at flex!)
+        let cereb_lr = 1.5e-5 * (self.cereb_groups_per_ch.max(1) as f32);
         let cerebellum = SlabSpec {
             name: "cerebellum_pes".into(),
             n_logical_dims: NUM_MOTOR_CHANNELS,
@@ -576,8 +578,8 @@ impl ScaleConfig {
             decoder_target: DecoderTarget::Zero, // Pure online PES motor error compensation
             lif: LifParams::default(),
             plastic: PlasticMode::Pes {
-                learning_rate: 5e-4,
-                pre_tau: 0.01,
+                learning_rate: cereb_lr,
+                pre_tau: 0.015,
             },
             reg: 0.1,
             seed: self.seed + 600,

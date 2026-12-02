@@ -201,6 +201,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         self.hippocampus.reset_episodic_map(&self.backend)?;
         self.pfc.reset_working_memory(&self.backend)?;
         self.basal_ganglia.reset_episode_synapses(&self.backend)?;
+        self.motor.reset_episode_synapses(&self.backend)?;
         self.prev_health = 100.0;
         self.prev_armor = 0.0;
         self.prev_ammo = 0.0;
@@ -249,9 +250,10 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         let items_gain = meta.items.saturating_sub(self.prev_items) as f32;
 
         // Track door-opening progress (INTERACT_USE succeeded and path opened!)
+        let cur_wall_center = self.last_vis.wall_center();
         let door_opened_bonus = if self.last_bg.selected_action == 8
             && self.prev_wall_center > 0.52
-            && self.last_vis.wall_center < self.prev_wall_center - 0.16
+            && cur_wall_center < self.prev_wall_center - 0.16
         {
             if self.locked_door_remembered && self.key_acquired_for_lock {
                 // Successfully unlocked the remembered locked door!
@@ -275,7 +277,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         self.prev_ammo = meta.ammo;
         self.prev_kills = meta.kills;
         self.prev_items = meta.items;
-        self.prev_wall_center = self.last_vis.wall_center;
+        self.prev_wall_center = cur_wall_center;
         let angle_rad = meta.angle_deg.to_radians();
 
         // 1. Ingest RGB frame once per DOOM tic (35 Hz)
@@ -296,26 +298,22 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         // bind `LOCKED_DOOR ⊛ S(x,y)` in Hippocampus and go search for a keycard!
         let mut record_locked_door_ahead = false;
         if self.last_bg.selected_action == 8
-            && self.last_vis.wall_center > 0.45
+            && cur_wall_center > 0.45
             && meta.forward_vel.abs() < 1.2
         {
             self.interact_stall_frames = self.interact_stall_frames.saturating_add(1);
             if self.interact_stall_frames == 10 && !self.key_acquired_for_lock {
                 record_locked_door_ahead = true;
                 self.locked_door_remembered = true;
-                self.locked_door_cooldown = 90; // ~2.5s cooldown so agent turns away and explores
+                self.locked_door_cooldown = 90;
             }
         } else {
             self.interact_stall_frames = 0;
         }
         self.locked_door_cooldown = self.locked_door_cooldown.saturating_sub(1);
 
-        let exit_visible = self
-            .last_vis
-            .exit_goal_left
-            .max(self.last_vis.exit_goal_center)
-            .max(self.last_vis.exit_goal_right);
-        if exit_visible > 0.28 {
+        let exit_visible = self.last_vis.exit_any();
+        if exit_visible > 0.30 {
             self.exit_seen_cooldown = 180;
         } else {
             self.exit_seen_cooldown = self.exit_seen_cooldown.saturating_sub(1);
@@ -323,11 +321,13 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
 
         let mut eff_vis = self.last_vis;
         if self.stall_counter > 0.2 {
-            eff_vis.wall_center = eff_vis.wall_center.max(self.stall_counter);
+            eff_vis.wall[2] = eff_vis.wall[2].max(self.stall_counter);
             if self.turn_bias_sign > 0.0 {
-                eff_vis.wall_right = eff_vis.wall_right.max(0.75 * self.stall_counter);
+                eff_vis.wall[3] = eff_vis.wall[3].max(0.75 * self.stall_counter);
+                eff_vis.wall[4] = eff_vis.wall[4].max(0.75 * self.stall_counter);
             } else {
-                eff_vis.wall_left = eff_vis.wall_left.max(0.75 * self.stall_counter);
+                eff_vis.wall[0] = eff_vis.wall[0].max(0.75 * self.stall_counter);
+                eff_vis.wall[1] = eff_vis.wall[1].max(0.75 * self.stall_counter);
             }
         }
 
@@ -400,6 +400,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             locked_door_suppress,
             has_landmark_memory,
         )?;
+        let active_motor_action = self.last_bg.selected_action;
         self.motor.update_frame_inputs(
             &self.backend,
             &self.last_bg,
@@ -407,6 +408,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             &self.last_hipp,
             meta.forward_vel,
             meta.turn_vel_deg,
+            self.stall_counter,
         )?;
 
         // 3. Run `ticks` inner dt = 1 ms spiking integration steps across all 5 regions
@@ -440,7 +442,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         self.last_bg = self.basal_ganglia.readout_decision(&self.backend)?;
         let cmd = self
             .motor
-            .readout_cmd(&self.backend, self.last_bg.selected_action)?;
+            .readout_cmd(&self.backend, active_motor_action)?;
 
         self.total_frames += 1;
         self.total_ticks += ticks as u64;

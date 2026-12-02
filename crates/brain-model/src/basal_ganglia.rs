@@ -206,20 +206,14 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         locked_door_suppress: f32,
         has_landmark_memory: bool,
     ) -> Result<()> {
-        let wall_blocked = vis.wall_center;
-        let open_left = (1.0 - vis.wall_left).max(0.0);
-        let open_right = (1.0 - vis.wall_right).max(0.0);
-        let enemy_any = vis.enemy_center.max(vis.enemy_left).max(vis.enemy_right);
-        let med_any = vis.medkit_center.max(vis.medkit_left).max(vis.medkit_right);
-        let ammo_key_any = vis.ammo_key_center.max(vis.ammo_key_left).max(vis.ammo_key_right);
-        let door_any = vis
-            .door_switch_center
-            .max(vis.door_switch_left)
-            .max(vis.door_switch_right);
-        let exit_any = vis
-            .exit_goal_center
-            .max(vis.exit_goal_left)
-            .max(vis.exit_goal_right);
+        let wall_blocked = vis.wall_center();
+        let open_left = (1.0 - vis.wall_left()).max(0.0);
+        let open_right = (1.0 - vis.wall_right()).max(0.0);
+        let enemy_any = vis.enemy_any();
+        let med_any = vis.medkit_any();
+        let ammo_key_any = vis.ammo_key_any();
+        let door_any = vis.door_any();
+        let exit_any = vis.exit_any();
         let has_ammo = if ammo_norm > 0.02 { 1.0_f32 } else { 0.0_f32 };
 
         // -------------------------------------------------------------------
@@ -312,115 +306,131 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         backend.upload_vec(&mut self.actor_err, &a_err)?;
 
         // -------------------------------------------------------------------
-        // 3. Innate SPAUN Cortical Utilities + Learned Spiking Q_TD(s, a)
+        // 3. Innate SPAUN Cortical Utilities + Foveated Aiming + Learned Q_TD(s, a)
         // -------------------------------------------------------------------
-        // Doorways & hallways sit around wall_center = 0.35..0.54; true close walls are >= 0.56
-        let wall_turn_drive = ((wall_blocked - 0.54).max(0.0) / 0.46).min(1.0).max(stall_level);
-        // Require stronger medkit/vest confidence so textured walls don't falsely trigger SEEK_MEDKIT
-        let med_thresh = if health_norm < 0.70 { 0.36 } else { 0.54 };
+        // 5-column foveated wall clearance: doorways sit around wall_center <= 0.52; real close walls >= 0.56
+        let wall_turn_drive = ((wall_blocked - 0.55).max(0.0) / 0.45)
+            .min(1.0)
+            .max(stall_level);
+
+        // Calibrated unbiased thresholds (DSWGT004 has ~0.01-0.05 background vs 0.50-0.95 true positives!)
+        let med_thresh = if health_norm < 0.70 { 0.32 } else { 0.48 };
         let med_eff = ((med_any - med_thresh).max(0.0) / (1.0 - med_thresh)).min(1.0);
-        let key_eff = ((ammo_key_any - 0.38).max(0.0) / 0.62).min(1.0);
-        let pickup_eff = med_eff.max(0.85 * key_eff);
+        let key_eff = ((ammo_key_any - 0.36).max(0.0) / 0.64).min(1.0);
+        let pickup_eff = med_eff.max(0.90 * key_eff);
 
-        // Calibrated enemy sensitivity: real ViZDoom enemy detections ramp strongly over [0.10, 0.45]
-        let enemy_c_eff = ((vis.enemy_center - 0.10).max(0.0) / 0.35).min(1.0);
-        let enemy_l_eff = ((vis.enemy_left - 0.10).max(0.0) / 0.35).min(1.0);
-        let enemy_r_eff = ((vis.enemy_right - 0.10).max(0.0) / 0.35).min(1.0);
-        let enemy_eff = enemy_c_eff.max(enemy_l_eff).max(enemy_r_eff);
+        // Foveated 5-column enemy detection:
+        //   - Central cone [near_L, fovea, near_R] -> ENGAGE_FIRE servos crosshair onto ±6° fovea & fires!
+        //   - Far periphery [far_L, far_R] -> TURN_LEFT / TURN_RIGHT snaps fast toward flankers!
+        let enemy_fovea_eff = ((vis.enemy_fovea() - 0.24).max(0.0) / 0.50).min(1.0);
+        let enemy_near_l = ((vis.enemy[1] - 0.26).max(0.0) / 0.50).min(1.0);
+        let enemy_near_r = ((vis.enemy[3] - 0.26).max(0.0) / 0.50).min(1.0);
+        let enemy_far_l = ((vis.enemy[0] - 0.28).max(0.0) / 0.50).min(1.0);
+        let enemy_far_r = ((vis.enemy[4] - 0.28).max(0.0) / 0.50).min(1.0);
+        let enemy_cone_eff = enemy_fovea_eff.max(0.88 * enemy_near_l).max(0.88 * enemy_near_r);
+        let enemy_eff = enemy_cone_eff.max(enemy_far_l).max(enemy_far_r);
 
-        // Door/switch & exit salience (inhibited temporarily right after hitting a locked door without key)
-        let door_eff = ((door_any - 0.26).max(0.0) / 0.74).min(1.0) * (1.0 - locked_door_suppress);
-        let exit_eff = ((exit_any - 0.24).max(0.0) / 0.76).min(1.0);
-        let interact_eff = exit_eff.max(0.88 * door_eff);
+        // Physical doors/switches ONLY when reasonably close (wall_blocked > 0.30) so open hallways never stall!
+        let door_close_gate = if wall_blocked > 0.30 || vis.door_fovea() > 0.55 { 1.0 } else { 0.25 };
+        let door_eff = ((door_any - 0.36).max(0.0) / 0.64).min(1.0)
+            * door_close_gate
+            * (1.0 - locked_door_suppress);
+        let exit_eff = ((exit_any - 0.32).max(0.0) / 0.68).min(1.0);
+        let interact_eff = exit_eff.max(0.85 * door_eff);
 
         self.scan_phase = self.scan_phase.wrapping_add(1);
-        // In wide-open armed arenas with no visible enemy, periodically sweep view to acquire targets 360°
+        // In wide-open armed arenas (like defend_the_center) with no visible enemy, sweep 360° smoothly
         let open_arena_scan = has_ammo > 0.5
             && enemy_eff < 0.08
-            && wall_blocked < 0.28
-            && interact_eff < 0.20
-            && (self.scan_phase % 32) < 14;
-        let scan_boost = if open_arena_scan { 0.62 } else { 0.0 };
+            && wall_blocked < 0.26
+            && interact_eff < 0.15
+            && (self.scan_phase % 36) < 16;
+        let scan_boost = if open_arena_scan { 0.66 } else { 0.0 };
 
-        let mut u = [0.20_f32; NUM_ACTIONS];
+        let mut u = [0.18_f32; NUM_ACTIONS];
 
-        let combat_suppress = (1.0 - 0.82 * enemy_eff * has_ammo).max(0.12);
-        let wall_suppress = (1.0 - 0.88 * wall_turn_drive).max(0.10);
-        let item_suppress = (1.0 - 0.65 * pickup_eff).max(0.20);
-        let interact_suppress = (1.0 - 0.68 * interact_eff).max(0.20);
-        let scan_suppress = if open_arena_scan { 0.45 } else { 1.0 };
+        let combat_suppress = (1.0 - 0.88 * enemy_eff * has_ammo).max(0.08);
+        let wall_suppress = (1.0 - 0.90 * wall_turn_drive).max(0.08);
+        let item_suppress = (1.0 - 0.68 * pickup_eff).max(0.18);
+        let interact_suppress = (1.0 - 0.68 * interact_eff).max(0.18);
+        let scan_suppress = if open_arena_scan { 0.42 } else { 1.0 };
 
-        // 0: EXPLORE_FWD
-        let fwd_base = 0.66 + 0.18 * (1.0 - wall_blocked) + 0.12 * pfc.explore.max(0.0) + 0.12 * hipp.novelty;
+        // 0: EXPLORE_FWD (threads open doorways smoothly via 5-col gap-seeking; yields decisively to combat/walls)
+        let fwd_base = 0.68
+            + 0.20 * (1.0 - wall_blocked)
+            + 0.12 * pfc.explore.max(0.0)
+            + 0.12 * hipp.novelty;
         u[0] = fwd_base * wall_suppress * combat_suppress * item_suppress * interact_suppress * scan_suppress;
 
-        // Hysteresis + Basal Ganglia turn-commitment momentum prevents left/right ping-pong in dead-end corners!
-        let commit_l = if self.last_selected == 1 && wall_turn_drive > 0.10 {
-            0.34
+        // Strong turn commitment hysteresis while escaping dead-ends/walls prevents left/right ping-pong!
+        let commit_l = if self.last_selected == 1 && wall_turn_drive > 0.08 {
+            0.40
         } else if turn_bias_sign > 0.0 {
             0.16 * wall_turn_drive
         } else {
             0.0
         };
-        let commit_r = if self.last_selected == 2 && wall_turn_drive > 0.10 {
-            0.34
+        let commit_r = if self.last_selected == 2 && wall_turn_drive > 0.08 {
+            0.40
         } else if turn_bias_sign <= 0.0 {
             0.16 * wall_turn_drive
         } else {
             0.0
         };
 
-        // Peripheral enemy aiming drive (turns decisively toward side enemies before firing)
-        let aim_left = (enemy_l_eff - 0.70 * enemy_c_eff).max(0.0);
-        let aim_right = (enemy_r_eff - 0.70 * enemy_c_eff).max(0.0);
+        // Far-peripheral flanker snap turns (when enemy is >24° off-center and NOT yet in central cone)
+        let snap_left = (enemy_far_l - 0.80 * enemy_cone_eff).max(0.0);
+        let snap_right = (enemy_far_r - 0.80 * enemy_cone_eff).max(0.0);
 
         // 1: TURN_LEFT
-        u[1] = 0.22
-            + 0.86 * wall_turn_drive * (0.35 + 0.65 * open_left)
+        u[1] = 0.20
+            + 0.92 * wall_turn_drive * (0.30 + 0.70 * open_left)
             + commit_l
             + (if turn_bias_sign > 0.0 { scan_boost } else { 0.0 })
-            + 0.28 * hipp.explore_turn_hint.max(0.0)
-            + 1.05 * aim_left * has_ammo
-            + 0.36 * (vis.medkit_left - vis.medkit_right).max(0.0) * med_eff;
+            + 0.26 * hipp.explore_turn_hint.max(0.0)
+            + 1.15 * snap_left * has_ammo
+            + 0.35 * vis.medkit_aim_err().max(0.0) * med_eff;
 
         // 2: TURN_RIGHT
-        u[2] = 0.22
-            + 0.86 * wall_turn_drive * (0.35 + 0.65 * open_right)
+        u[2] = 0.20
+            + 0.92 * wall_turn_drive * (0.30 + 0.70 * open_right)
             + commit_r
             + (if turn_bias_sign <= 0.0 { scan_boost } else { 0.0 })
-            + 0.28 * (-hipp.explore_turn_hint).max(0.0)
-            + 1.05 * aim_right * has_ammo
-            + 0.36 * (vis.medkit_right - vis.medkit_left).max(0.0) * med_eff;
+            + 0.26 * (-hipp.explore_turn_hint).max(0.0)
+            + 1.15 * snap_right * has_ammo
+            + 0.35 * (-vis.medkit_aim_err()).max(0.0) * med_eff;
 
-        // 3: STRAFE_LEFT
-        u[3] = 0.18 + 0.24 * enemy_eff * open_left * (1.0 - enemy_c_eff) + 0.15 * vis.motion_right;
+        // 3: STRAFE_LEFT (used sparingly when enemy is flanking without ammo)
+        u[3] = 0.16 + 0.20 * enemy_eff * open_left * (1.0 - has_ammo) + 0.12 * vis.motion_right;
         // 4: STRAFE_RIGHT
-        u[4] = 0.18 + 0.24 * enemy_eff * open_right * (1.0 - enemy_c_eff) + 0.15 * vis.motion_left;
+        u[4] = 0.16 + 0.20 * enemy_eff * open_right * (1.0 - has_ammo) + 0.12 * vis.motion_left;
 
-        // 5: ENGAGE_FIRE (wins decisively whenever an enemy is in center view and ammo > 0!)
-        let fire_drive = enemy_c_eff.max(0.55 * enemy_eff);
-        u[5] = 0.20 + (1.16 * fire_drive + 0.22 * pfc.engage.max(0.0)) * has_ammo;
+        // 5: ENGAGE_FIRE (wins whenever an enemy is in the central cone [near_L, fovea, near_R] & ammo > 0;
+        //    Motor Cortex servos continuously onto ±6° fovea and pulls trigger ONLY when locked on!)
+        u[5] = 0.18 + (1.22 * enemy_cone_eff + 0.16 * pfc.engage.max(0.0) * enemy_eff) * has_ammo;
 
         // 6: SEEK_MEDKIT (pursues medkits, armor vests, keycards & ammo pickups!)
         let med_urgency = 1.0 + 0.45 * (1.0 - health_norm);
         u[6] = 0.18
-            + (1.02 * pickup_eff + 0.22 * hipp.medkit_memory_strength + 0.18 * pfc.seek_medkit.max(0.0))
-                * med_urgency;
+            + (1.05 * pickup_eff + 0.20 * hipp.medkit_memory_strength + 0.16 * pfc.seek_medkit.max(0.0))
+                * med_urgency
+                * combat_suppress;
 
         // 7: RETREAT_DODGE
         u[7] = 0.16
             + 0.45 * pfc.retreat.max(0.0)
             + 0.25 * (-hipp.place_safety).max(0.0)
-            + 0.45 * (1.0 - health_norm) * enemy_any * (1.0 - 0.5 * has_ammo);
+            + 0.48 * (1.0 - health_norm) * enemy_eff * (1.0 - 0.6 * has_ammo);
 
-        // 8: INTERACT_USE (approach and activate doors, switches, lifts, and exit buttons!)
-        let close_wall_door_bonus = if wall_blocked > 0.62 && stall_level > 0.35 && locked_door_suppress < 0.2 {
-            0.35
-        } else {
-            0.0
-        };
+        // 8: INTERACT_USE (approach & activate real physical doors, switches, and exit buttons!)
+        let close_wall_door_bonus =
+            if wall_blocked > 0.64 && stall_level > 0.45 && locked_door_suppress < 0.2 && door_any > 0.25 {
+                0.32
+            } else {
+                0.0
+            };
         u[8] = 0.16
-            + (1.18 * exit_eff + 0.94 * door_eff + 0.22 * pfc.interact.max(0.0) + close_wall_door_bonus)
+            + (1.20 * exit_eff + 0.96 * door_eff + 0.18 * pfc.interact.max(0.0) + close_wall_door_bonus)
                 * combat_suppress;
 
         // 9: NAVIGATE_GOAL (only engages when a real episode landmark was memorized & unbound above noise!)
@@ -428,7 +438,7 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             && hipp.goal_memory_strength > 0.30
             && interact_eff < 0.35
         {
-            (0.82 * hipp.goal_memory_strength + 0.42 * pfc.unlock_door.max(0.0))
+            (0.84 * hipp.goal_memory_strength + 0.42 * pfc.unlock_door.max(0.0))
                 * combat_suppress
                 * wall_suppress
         } else {
@@ -436,11 +446,15 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         };
         u[9] = 0.16 + nav_goal_drive;
 
+        // Gentle Basal Ganglia action hysteresis (+0.08 persistence) prevents frame-to-frame thrashing!
+        if self.last_selected < NUM_ACTIONS && u[self.last_selected] > 0.40 {
+            u[self.last_selected] += 0.08;
+        }
+
         // Add zero-mean advantage-centered spiking Q_TD(s, a) onto cortical utilities!
-        // Gate ENGAGE_FIRE bonus by ammo & active target presence so learned fire value never overrides aiming.
         for (a, u_slot) in u.iter_mut().enumerate() {
             let td_bonus = if a == 5 {
-                q_td[a] * has_ammo * (if enemy_eff > 0.06 { 1.0 } else { 0.15 })
+                q_td[a] * has_ammo * (if enemy_cone_eff > 0.08 { 1.0 } else { 0.0 })
             } else if a == 9 && !has_landmark_memory {
                 0.0
             } else {

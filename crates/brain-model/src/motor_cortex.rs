@@ -1,4 +1,10 @@
-//! Cerebellum (online PES motor-error compensator) & Motor Cortex (spiking continuous DOOM controls).
+//! Cerebellum (stall-gated online PES motor-error compensator) & Motor Cortex (spiking continuous DOOM controls).
+//!
+//! Features:
+//! - Foveated continuous oculomotor/head yaw (`±16°/frame`) for sub-degree crosshair servoing
+//! - Crosshair-locked firing (only pulls trigger when target is locked inside the `±6°` fovea!)
+//! - 5-column doorway/gap-seeking corridor steering
+//! - Stall-gated, homeostatically damped Cerebellum PES so wall collisions NEVER jam forward thrust!
 
 use crate::basal_ganglia::BgDecision;
 use crate::config::{ScaleConfig, NUM_MOTOR_CHANNELS};
@@ -24,6 +30,8 @@ pub struct MotorCmd {
     pub selected_action: usize,
 }
 
+const MAX_TURN_DEG: f32 = 16.0;
+
 pub struct MotorCerebellum<B: ComputeBackend> {
     pub cerebellum: B::SlabHandle,
     pub motor_cortex: B::SlabHandle,
@@ -48,7 +56,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         let (cereb_spec, motor_spec) = cfg.motor_specs();
         let cereb_lr = match cereb_spec.plastic {
             nef_core::PlasticMode::Pes { learning_rate, .. } => learning_rate,
-            _ => 5e-4,
+            _ => 1.5e-5,
         };
         let cerebellum = backend.create_slab(&cereb_spec)?;
         let motor_cortex = backend.create_slab(&motor_spec)?;
@@ -71,8 +79,17 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         })
     }
 
-    /// Translate Basal Ganglia WTA action + visual/hippocampal aiming cues into desired motor
-    /// targets and compute cerebellar sensory-motor prediction error from observed odometry.
+    pub fn reset_episode_synapses(&mut self, backend: &B) -> Result<()> {
+        backend.zero_vec(&mut self.cereb_filt)?;
+        backend.zero_vec(&mut self.motor_filt)?;
+        self.prev_desired = [0.0; NUM_MOTOR_CHANNELS];
+        self.use_pulse_phase = 0;
+        Ok(())
+    }
+
+    /// Translate Basal Ganglia WTA action + 5-column foveated visual/hippocampal cues into
+    /// desired continuous motor targets & stall-gated Cerebellar motor-tracking PES error.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_frame_inputs(
         &mut self,
         backend: &B,
@@ -81,99 +98,131 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         hipp: &HippocampusCues,
         obs_forward_vel: f32,
         obs_turn_vel_deg: f32,
+        stall_level: f32,
     ) -> Result<()> {
         // Channel mapping: [0: fwd, 1: strafe, 2: turn (+left/-right), 3: attack, 4: use]
         self.use_pulse_phase = self.use_pulse_phase.wrapping_add(1);
-        // DOOM's BT_USE is edge-triggered: pulsing ON/OFF ensures doors, switches & exits always fire!
+        // DOOM's BT_USE is edge-triggered: pulsing ON/OFF ensures doors, switches & exits trigger cleanly!
         let use_pulse = if (self.use_pulse_phase % 4) < 2 { 1.0 } else { 0.0 };
 
         let mut d = [0.0_f32; NUM_MOTOR_CHANNELS];
         match bg.selected_action {
             0 => {
-                // EXPLORE_FWD: cruise forward while smoothly steering toward open doorways & novel regions
-                d[0] = 0.90;
-                d[2] = (0.65 * (vis.wall_right - vis.wall_left) + 0.35 * hipp.explore_turn_hint)
-                    .clamp(-0.75, 0.75);
-                d[4] = if vis.wall_center > 0.56 || vis.door_switch_center > 0.25 {
+                // EXPLORE_FWD: cruise forward while threading open doorways via 5-col gap-seeking + SSP frontier!
+                d[0] = 0.92;
+                d[2] = (0.72 * vis.gap_steer_hint() + 0.30 * hipp.explore_turn_hint).clamp(-0.82, 0.82);
+                d[4] = if vis.wall_center() > 0.56 || vis.door_fovea() > 0.38 {
                     0.90 * use_pulse
                 } else {
                     0.0
                 };
             }
             1 => {
-                // TURN_LEFT: decisive pivot left (slow forward crawl only if path is somewhat open)
-                d[0] = if vis.wall_center > 0.45 { 0.0 } else { 0.25 };
-                d[2] = 0.92;
+                // TURN_LEFT: decisive in-place pivot left (NEVER jams into wall!)
+                d[0] = if vis.wall_center() > 0.42 || stall_level > 0.20 { 0.0 } else { 0.25 };
+                d[2] = 0.88;
             }
             2 => {
-                // TURN_RIGHT: decisive pivot right
-                d[0] = if vis.wall_center > 0.45 { 0.0 } else { 0.25 };
-                d[2] = -0.92;
+                // TURN_RIGHT: decisive in-place pivot right
+                d[0] = if vis.wall_center() > 0.42 || stall_level > 0.20 { 0.0 } else { 0.25 };
+                d[2] = -0.88;
             }
             3 => {
                 // STRAFE_LEFT
-                d[0] = 0.20;
-                d[1] = -0.85;
-                d[2] = (1.1 * (vis.enemy_left - vis.enemy_right)).clamp(-0.7, 0.7);
+                d[0] = 0.15;
+                d[1] = -0.88;
+                d[2] = (1.15 * vis.enemy_aim_err()).clamp(-0.80, 0.80);
             }
             4 => {
                 // STRAFE_RIGHT
-                d[0] = 0.20;
-                d[1] = 0.85;
-                d[2] = (1.1 * (vis.enemy_left - vis.enemy_right)).clamp(-0.7, 0.7);
+                d[0] = 0.15;
+                d[1] = 0.88;
+                d[2] = (1.15 * vis.enemy_aim_err()).clamp(-0.80, 0.80);
             }
             5 => {
-                // ENGAGE_FIRE: push briskly down open corridors while tracking target & firing continuously!
-                d[0] = if vis.wall_center < 0.56 { 0.72 } else { 0.0 };
-                d[2] = (1.55 * (vis.enemy_left - vis.enemy_right)).clamp(-0.90, 0.90);
-                d[3] = 1.0;
+                // ENGAGE_FIRE: precision foveated visual-oculomotor servoing + crosshair-locked firing!
+                let aim_err = vis.enemy_aim_err();
+                let locked = vis.enemy_fovea() > 0.26
+                    || (vis.enemy_any() > 0.38 && aim_err.abs() < 0.20);
+                // Advance down open corridors unless already very close to target/wall
+                d[0] = if vis.wall_center() < 0.46 && vis.enemy_fovea() < 0.68 {
+                    0.52
+                } else {
+                    0.0
+                };
+                // Smooth lateral dodge-strafing while locked on target to evade fireballs & hitscans!
+                let open_l = 1.0 - vis.wall_left();
+                let open_r = 1.0 - vis.wall_right();
+                let dodge_dir = if ((self.use_pulse_phase / 18) & 1) == 0 { 1.0 } else { -1.0 };
+                if locked && open_l.max(open_r) > 0.45 {
+                    d[1] = if dodge_dir > 0.0 && open_r > 0.45 {
+                        0.62
+                    } else if open_l > 0.45 {
+                        -0.62
+                    } else {
+                        0.0
+                    };
+                }
+                // Proportional analog foveated yaw straight onto the ±6° crosshair!
+                d[2] = (1.25 * aim_err).clamp(-1.0, 1.0);
+                // ONLY pull the trigger when crosshair is locked on the enemy!
+                d[3] = if locked { 1.0 } else { 0.0 };
             }
             6 => {
-                // SEEK_MEDKIT / ARMOR / KEYCARD: drive directly toward sighted or memorized pickup!
-                d[0] = 0.92;
-                let med_steer = vis.medkit_left - vis.medkit_right;
-                let key_steer = vis.ammo_key_left - vis.ammo_key_right;
-                let vis_steer = 1.25 * (if med_steer.abs() >= key_steer.abs() { med_steer } else { key_steer });
-                d[2] = if vis_steer.abs() > 0.05 {
-                    vis_steer.clamp(-0.85, 0.85)
+                // SEEK_MEDKIT / ARMOR / KEYCARD: steer directly onto sighted or memorized pickup!
+                d[0] = if vis.wall_center() < 0.62 { 0.92 } else { 0.20 };
+                let med_err = vis.medkit_aim_err();
+                let key_err = vis.ammo_key_aim_err();
+                let vis_steer = 1.15 * (if vis.medkit_any() >= vis.ammo_key_any() { med_err } else { key_err });
+                d[2] = if vis_steer.abs() > 0.04 {
+                    vis_steer.clamp(-0.88, 0.88)
                 } else {
-                    hipp.medkit_turn_hint.clamp(-0.85, 0.85)
+                    hipp.medkit_turn_hint.clamp(-0.88, 0.88)
                 };
             }
             7 => {
                 // RETREAT_DODGE
-                d[0] = -0.75;
-                d[1] = if vis.wall_left < vis.wall_right { -0.6 } else { 0.6 };
-                d[2] = if vis.enemy_left > vis.enemy_right { -0.5 } else { 0.5 };
+                d[0] = -0.78;
+                d[1] = if vis.wall_left() < vis.wall_right() { -0.65 } else { 0.65 };
+                d[2] = if vis.enemy_aim_err() > 0.0 { -0.50 } else { 0.50 };
             }
             8 => {
-                // INTERACT_USE: steer directly onto door/switch/exit, close distance, and pulse USE!
-                let exit_any = vis.exit_goal_left.max(vis.exit_goal_center).max(vis.exit_goal_right);
-                let steer = if exit_any > 0.22 {
-                    1.35 * (vis.exit_goal_left - vis.exit_goal_right)
+                // INTERACT_USE: steer straight onto physical door/switch/exit, close distance, and pulse USE!
+                let steer = if vis.exit_any() > 0.28 {
+                    1.25 * vis.exit_aim_err()
                 } else {
-                    1.35 * (vis.door_switch_left - vis.door_switch_right)
+                    1.25 * vis.door_aim_err()
                 };
-                d[0] = 0.82;
+                d[0] = if vis.wall_center() < 0.72 { 0.82 } else { 0.15 };
                 d[2] = steer.clamp(-0.85, 0.85);
                 d[4] = 0.95 * use_pulse;
             }
             9 => {
                 // NAVIGATE_GOAL: follow PFC-gated Hippocampus SSP unbinding toward locked door / exit / key!
-                d[0] = if vis.wall_center < 0.62 { 0.88 } else { 0.20 };
-                d[2] = (1.15 * hipp.goal_turn_hint + 0.35 * (vis.wall_right - vis.wall_left))
-                    .clamp(-0.90, 0.90);
-                d[4] = if vis.wall_center > 0.65 { 0.90 * use_pulse } else { 0.0 };
+                d[0] = if vis.wall_center() < 0.58 { 0.88 } else { 0.15 };
+                d[2] = (1.10 * hipp.goal_turn_hint + 0.40 * vis.gap_steer_hint()).clamp(-0.90, 0.90);
+                d[4] = if vis.wall_center() > 0.58 { 0.90 * use_pulse } else { 0.0 };
             }
             _ => {}
         }
 
-        // Compute cerebellar motor tracking error (observed velocity vs desired)
-        let obs_fwd_norm = (obs_forward_vel / 12.0).clamp(-1.0, 1.0);
-        let obs_turn_norm = (obs_turn_vel_deg / 12.0).clamp(-1.0, 1.0);
+        // Stall-gated, homeostatically damped Cerebellar motor-tracking PES error:
+        // NEVER integrate forward tracking error during wall collision (prevents jamming into walls!)
+        let mut cereb_cur = [0.0_f32; NUM_MOTOR_CHANNELS];
+        backend.download_vec(&self.cereb_filt, &mut cereb_cur)?;
+
+        let obs_fwd_norm = (obs_forward_vel / 14.0).clamp(-1.0, 1.0);
+        let obs_turn_norm = (obs_turn_vel_deg / MAX_TURN_DEG).clamp(-1.0, 1.0);
         let mut err = [0.0_f32; NUM_MOTOR_CHANNELS];
-        err[0] = (obs_fwd_norm - self.prev_desired[0]).clamp(-1.0, 1.0);
-        err[2] = (obs_turn_norm - self.prev_desired[2]).clamp(-1.0, 1.0);
+        if stall_level < 0.15 {
+            err[0] = (obs_fwd_norm - self.prev_desired[0] + 0.25 * cereb_cur[0]).clamp(-0.8, 0.8);
+            err[2] = (obs_turn_norm - self.prev_desired[2] + 0.25 * cereb_cur[2]).clamp(-0.8, 0.8);
+        } else {
+            // While stalled against a wall, gently decay cerebellar bias back to 0!
+            for ch in 0..NUM_MOTOR_CHANNELS {
+                err[ch] = (0.40 * cereb_cur[ch]).clamp(-0.8, 0.8);
+            }
+        }
 
         self.prev_desired = d;
         backend.upload_vec(&mut self.desired_in, &d)?;
@@ -197,9 +246,9 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
             dt,
         )?;
 
-        // Motor cortex input = desired_in + 0.35 * cerebellar_correction
+        // Motor cortex input = desired_in + 0.18 * cerebellar_correction (assistive, never overrides turn!)
         backend.axpby_vec(&mut self.motor_in, 1.0, &self.desired_in, 0.0)?;
-        backend.axpby_vec(&mut self.motor_in, 0.35, &self.cereb_filt, 1.0)?;
+        backend.axpby_vec(&mut self.motor_in, 0.18, &self.cereb_filt, 1.0)?;
 
         backend.encode_lif_and_decode(
             &mut self.motor_cortex,
@@ -207,7 +256,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
             &mut self.motor_dec,
             dt,
         )?;
-        backend.lowpass_step(&mut self.motor_filt, &self.motor_dec, 0.01, dt)?;
+        backend.lowpass_step(&mut self.motor_filt, &self.motor_dec, 0.008, dt)?;
         Ok(())
     }
 
@@ -225,7 +274,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         Ok(MotorCmd {
             move_forward: m[0].clamp(-1.0, 1.0),
             strafe: m[1].clamp(-1.0, 1.0),
-            turn_delta_deg: (m[2].clamp(-1.0, 1.0)) * 12.0,
+            turn_delta_deg: (m[2].clamp(-1.0, 1.0)) * MAX_TURN_DEG,
             attack: m[3] > 0.45,
             use_action: m[4] > 0.45,
             selected_action,

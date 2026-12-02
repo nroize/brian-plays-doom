@@ -206,44 +206,35 @@ impl<B: ComputeBackend> PrefrontalCortex<B> {
         hipp_pos: &B::VecBuf,
         hipp_query: &B::VecBuf,
     ) -> Result<()> {
-        let enemy_sal = vis.enemy_center.max(vis.enemy_left).max(vis.enemy_right);
-        let med_sal = vis.medkit_center.max(vis.medkit_left).max(vis.medkit_right);
-        let door_sal = vis
-            .door_switch_center
-            .max(vis.door_switch_left)
-            .max(vis.door_switch_right);
-        let exit_sal = vis
-            .exit_goal_center
-            .max(vis.exit_goal_left)
-            .max(vis.exit_goal_right);
-        let key_sal = vis
-            .ammo_key_center
-            .max(vis.ammo_key_left)
-            .max(vis.ammo_key_right);
+        let enemy_sal = vis.enemy_any();
+        let med_sal = vis.medkit_any();
+        let door_sal = vis.door_any();
+        let exit_sal = vis.exit_any();
+        let key_sal = vis.ammo_key_any();
 
         // Compute tactical drive weights (blended into recurrent spiking working memory)
-        let w_retreat = if health_norm < 0.30 && enemy_sal > 0.15 {
+        let w_retreat = if health_norm < 0.25 && enemy_sal > 0.35 {
             0.55
-        } else if hipp_cues.place_safety < -0.35 && health_norm < 0.45 {
+        } else if hipp_cues.place_safety < -0.45 && health_norm < 0.35 {
             0.35
         } else {
             0.0
         };
-        let w_seek_med = if health_norm < 0.65 && (med_sal > 0.12 || hipp_cues.medkit_memory_strength > 0.15) {
+        let w_seek_med = if health_norm < 0.65 && (med_sal > 0.32 || hipp_cues.medkit_memory_strength > 0.25) {
             0.50 * (1.0 - health_norm)
-        } else if med_sal > 0.28 || key_sal > 0.28 {
-            0.34
+        } else if med_sal > 0.45 || key_sal > 0.42 {
+            0.36
         } else {
             0.0
         };
-        let w_engage = if enemy_sal > 0.15 && ammo_norm > 0.05 && health_norm >= 0.25 {
-            0.58 * enemy_sal
+        let w_engage = if enemy_sal > 0.30 && ammo_norm > 0.04 && health_norm >= 0.20 {
+            0.62 * enemy_sal
         } else {
             0.0
         };
-        let w_interact = if exit_sal > 0.22 {
-            0.65 * exit_sal
-        } else if door_sal > 0.28 && enemy_sal < 0.30 {
+        let w_interact = if exit_sal > 0.32 {
+            0.68 * exit_sal
+        } else if door_sal > 0.42 && vis.wall_center() > 0.30 && enemy_sal < 0.32 {
             0.48 * door_sal
         } else {
             0.0

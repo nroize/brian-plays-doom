@@ -136,7 +136,7 @@ class DashboardRecorder:
         # ------------------------------------------------------------------
         # Panel 1 (Top-Left): DOOM Viewport + HUD
         # ------------------------------------------------------------------
-        draw.text((pad, 8), "1. DOOM VIEWPORT & VISUAL CORTEX INPUT (18-CH)", fill=(230, 236, 245), font=self.font_md)
+        draw.text((pad, 8), "1. DOOM VIEWPORT & FOVEATED VISUAL CORTEX (30-CH)", fill=(230, 236, 245), font=self.font_md)
         vp_w, vp_h = pw - 2 * pad, ph - 52
         vp_img = Image.fromarray(doom_rgb).resize((vp_w, vp_h), Image.Resampling.NEAREST)
         canvas.paste(vp_img, (pad, 34))

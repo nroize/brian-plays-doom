@@ -1,14 +1,14 @@
-"""Offline DOOM WAD geometry teacher for Visual Cortex supervision (`DSWGT003`).
+"""Offline DOOM WAD geometry teacher for Visual Cortex supervision (`DSWGT004`).
 
 Parses standard DOOM `IWAD`/`PWAD` `VERTEXES` and `LINEDEFS` lumps for a given map
-(`E1M1`, `MAP01`, etc.) to identify 2-D segments corresponding to:
-  - Interactive doors, locked doors, lifts, and switches (`door_switch[L, C, R]`)
-  - Level exit switches, exit doors, and exit walkovers (`exit_goal[L, C, R]`)
+(`E1M1`, `MAP01`, etc.) to identify 2-D segments corresponding to **physically pressable**
+interactive doors, locked doors, switches (`door_switch[5]`), and level exits (`exit_goal[5]`).
+Excludes invisible walk-over floor trigger linedefs so the Visual Cortex only learns real
+visible doors, switches, and exit buttons!
 
 STRICT BIOLOGICAL PURITY BOUNDARY:
-  This module is used ONLY offline during supervised Visual Cortex dataset collection
-  (`vision_train.py` with `enable_teacher_buffers=True`). It is NEVER loaded or called
-  during live gameplay or evaluation — live DOOM-SPAUN sees 100% pure RGB frames!
+  Used ONLY offline during supervised Visual Cortex dataset collection (`vision_train.py`).
+  NEVER loaded or called during live gameplay or evaluation (100% pure RGB at runtime).
 """
 
 from __future__ import annotations
@@ -20,20 +20,42 @@ from typing import Optional
 import numpy as np
 
 
-# Classic DOOM / Boom linedef action specials for doors, locked doors, lifts, and switches
+# ONLY physically visible, player-pressable doors (`D1`/`DR`) and wall switches (`S1`/`SR`)!
+# Excludes invisible walk-over triggers (`W1`/`WR`: 2, 19, 88, 90, 97, 120, etc.)
 DOOR_AND_SWITCH_SPECIALS: frozenset[int] = frozenset(
     {
-        # Doors (DR / D1 / locked / blazing)
-        1, 26, 27, 28, 31, 32, 33, 34, 46, 61, 63, 99, 103, 117, 118, 133, 135, 137,
-        # Switches / lifts / stairs / floor triggers
-        7, 14, 15, 18, 20, 21, 23, 29, 41, 42, 49, 50, 62, 64, 65, 66, 67, 68, 69,
-        70, 71, 88, 101, 102, 111, 112, 113, 114, 115, 116, 120, 122, 123, 127,
-        131, 132, 138, 139, 140,
+        # Direct doors (DR / D1 / locked / blazing)
+        1, 26, 27, 28, 31, 32, 33, 34, 99, 117, 118, 133, 135, 137,
+        # Wall switches (S1 / SR)
+        7, 14, 15, 18, 20, 21, 23, 29, 41, 42, 49, 50, 61, 62, 63, 64, 65, 66,
+        67, 68, 69, 70, 71, 101, 102, 103, 111, 112, 113, 114, 115, 116, 122,
+        123, 127, 131, 132, 138, 139, 140,
     }
 )
 
-# Classic DOOM linedef action specials for level exits (switch & walkover, normal & secret)
+# Level exit switches & exit walkovers
 EXIT_SPECIALS: frozenset[int] = frozenset({11, 51, 52, 124})
+
+# Foveated 5-column horizontal boundaries in normalized screen x in [0, 1]:
+#   0: far_L   [0.00, 0.24)  (-45°..-24°)
+#   1: near_L  [0.24, 0.43)  (-24°.. -6°)
+#   2: fovea   [0.43, 0.57)  ( -6°.. +6° — crosshair lock!)
+#   3: near_R  [0.57, 0.76)  ( +6°..+24°)
+#   4: far_R   [0.76, 1.00]  (+24°..+45°)
+FOVEA_EDGES: tuple[float, ...] = (0.0, 0.24, 0.43, 0.57, 0.76, 1.0)
+
+
+def foveated_zone_from_u(u: float) -> int:
+    """Map normalized screen x `u in [0, 1]` to foveated column index `0..4`."""
+    if u < 0.24:
+        return 0
+    if u < 0.43:
+        return 1
+    if u < 0.57:
+        return 2
+    if u < 0.76:
+        return 3
+    return 4
 
 
 def _segments_intersect(
@@ -56,7 +78,7 @@ def _segments_intersect(
 
 
 class WadGeometryTeacher:
-    """Offline projector from WAD door/switch/exit linedefs into L/C/R visual saliency."""
+    """Offline projector from physical WAD door/switch/exit linedefs into 5-col foveated saliency."""
 
     def __init__(self, wad_path: Path | str, map_name: str):
         self.wad_path = Path(wad_path)
@@ -118,8 +140,6 @@ class WadGeometryTeacher:
                 self.landmarks.append((mx, my, half_len, special in EXIT_SPECIALS))
 
     def _has_line_of_sight(self, x0: float, y0: float, x1: float, y1: float) -> bool:
-        """Check that no 1-sided solid wall blocks the segment from player to landmark."""
-        # Shrink target slightly toward player so a switch mounted ON a 1-sided wall doesn't self-occlude!
         dx = x1 - x0
         dy = y1 - y0
         dist = math.hypot(dx, dy)
@@ -145,16 +165,16 @@ class WadGeometryTeacher:
         y: float,
         angle_deg: float,
         depth_buffer: Optional[np.ndarray] = None,
-        max_dist: float = 440.0,
+        max_dist: float = 250.0,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Project visible doors/switches and exits into `[L, C, R]` saliency vectors in `[0, 1]`."""
-        door_s = np.zeros(3, dtype=np.float32)
-        exit_s = np.zeros(3, dtype=np.float32)
+        """Project nearby visible physical doors/switches and exits into 5-col foveated saliency `[0, 1]`."""
+        door_s = np.zeros(5, dtype=np.float32)
+        exit_s = np.zeros(5, dtype=np.float32)
         if not self.landmarks:
             return door_s, exit_s
 
         rad = math.radians(angle_deg)
-        fov_half = math.radians(45.0)  # ViZDoom 90 deg horizontal FOV
+        fov_half = math.radians(45.0)
         has_depth = depth_buffer is not None and depth_buffer.ndim == 2
         if has_depth:
             dh, dw = depth_buffer.shape
@@ -164,7 +184,8 @@ class WadGeometryTeacher:
             dx = mx - x
             dy = my - y
             dist = math.hypot(dx, dy)
-            if dist < 10.0 or dist > max_dist:
+            limit = 340.0 if is_exit else max_dist
+            if dist < 10.0 or dist > limit:
                 continue
             bearing = math.atan2(dy, dx) - rad
             rel = (bearing + math.pi) % (2.0 * math.pi) - math.pi
@@ -173,27 +194,22 @@ class WadGeometryTeacher:
             if not self._has_line_of_sight(x, y, mx, my):
                 continue
 
-            # Map horizontal angle onto screen column `u in [0, 1]` (+rel = left, -rel = right)
             u = 0.5 - (math.tan(rel) / math.tan(fov_half)) * 0.5
             if u < 0.0 or u > 1.0:
                 continue
 
-            # Optional depth occlusion check against ViZDoom depth buffer (catches closed doors/pillars)
             if has_depth:
                 col = min(dw - 1, max(0, int(u * dw)))
                 c_lo = max(0, col - 4)
                 c_hi = min(dw, col + 5)
                 col_depth = float(np.percentile(depth_buffer[y0:y1, c_lo:c_hi], 60))
-                # Calibrated ViZDoom depth scale: ~1 depth unit ~= 7.5 DOOM map units
-                approx_depth_units = col_depth * 7.5
-                if approx_depth_units + 64.0 < dist:
+                if col_depth * 7.5 + 48.0 < dist:
                     continue
 
-            zone = min(2, max(0, int(u * 3.0)))
-            # Proximity + apparent width strength in [0.25, 1.0]
-            prox = math.exp(-dist / 230.0)
-            width_boost = min(0.25, half_len / 128.0)
-            strength = float(np.clip(0.20 + 0.85 * prox + width_boost, 0.20, 1.0))
+            zone = foveated_zone_from_u(u)
+            prox = math.exp(-dist / 160.0)
+            width_boost = min(0.20, half_len / 128.0)
+            strength = float(np.clip(0.25 + 0.80 * prox + width_boost, 0.25, 1.0))
             if is_exit:
                 exit_s[zone] = max(exit_s[zone], strength)
             else:

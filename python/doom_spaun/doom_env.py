@@ -1,10 +1,18 @@
 """Unified DOOM environment wrapper supporting:
   1. Real `ViZDoom` scenarios (`my_way_home`, `deadly_corridor`, `basic`, `defend_the_center`,
      `health_gathering`), built-in full DOOM levels (`freedoom1_e1m1`, `freedoom2_map01`),
-     and custom `--wad` + `--map` files.
-  2. Built-in zero-dependency 3D First-Person Raycaster DOOM Arena (`synthetic`) with brick
-     maze walls, glowing medkits, and patrolling demons so the entire closed-loop cognitive map,
-     CNN training, and 4-panel video renderer work even without a WAD!
+     and custom `--wad` + `--map` files — using continuous analog `TURN_LEFT_RIGHT_DELTA`
+     for sub-degree biological oculomotor/head aiming!
+  2. Built-in zero-dependency 3D First-Person Raycaster DOOM Arena (`synthetic`).
+
+30-Channel Foveated Visual Cortex Semantic Layout (`DSWGT004`, 6 concepts x 5 foveated columns):
+  Columns: [0: far_L [0..24%), 1: near_L [24..43%), 2: fovea [43..57%), 3: near_R [57..76%), 4: far_R [76..100%]]
+    0..5  : enemy       (living monsters & fireballs)
+    5..10 : medkit/armor(medkits, stimpacks, armor vests, soulspheres)
+   10..15 : ammo/key    (keycards, skull keys, weapons, ammo pickups)
+   15..20 : door/switch (physical pressable doors & switches via offline WAD teacher)
+   20..25 : exit/goal   (level exit switches/doors via offline WAD teacher)
+   25..30 : wall_prox   (5-column horizon depth profile for doorway/gap threading!)
 """
 
 from __future__ import annotations
@@ -15,15 +23,11 @@ from pathlib import Path
 from typing import Optional
 import numpy as np
 
+from doom_spaun.wad_teacher import FOVEA_EDGES, foveated_zone_from_u
 
-# 18-channel Visual Cortex semantic layout (`DSWGT003`):
-#   0..3  : enemy       (L, C, R)
-#   3..6  : medkit/armor(L, C, R)
-#   6..9  : ammo/key    (L, C, R)
-#   9..12 : door/switch (L, C, R)
-#  12..15 : exit/goal   (L, C, R)
-#  15..18 : wall_prox   (L, C, R)
-NUM_GT_SALIENCY_CHANNELS = 18
+
+NUM_FOVEA_ZONES = 5
+NUM_GT_SALIENCY_CHANNELS = 6 * NUM_FOVEA_ZONES  # 30
 
 
 @dataclass
@@ -42,7 +46,7 @@ class EnvStep:
     armor: float = 0.0
     items: int = 0
     level_completed: bool = False
-    # Ground-truth 18-channel visual saliency vector (strictly for offline CNN teacher training!)
+    # Ground-truth 30-channel foveated visual saliency (strictly for offline CNN teacher training!)
     gt_saliency: Optional[np.ndarray] = None
     # Ground-truth world object coordinates (strictly for offline eval_suite map metrics!)
     gt_objects: Optional[list[tuple[str, float, float]]] = None
@@ -51,7 +55,6 @@ class EnvStep:
 class SyntheticDoomMazeEnv:
     """Fast pure-NumPy 3D raycast first-person DOOM-like maze with rooms, medkits, and enemies."""
 
-    # 11x11 multi-room maze (1 = wall, 0 = open)
     MAZE = np.array(
         [
             [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
@@ -68,7 +71,7 @@ class SyntheticDoomMazeEnv:
         ],
         dtype=np.int32,
     )
-    CELL_SIZE = 140.0  # Maps 11x11 maze neatly into [-770, +770] DOOM units!
+    CELL_SIZE = 140.0
 
     def __init__(self, width: int = 320, height: int = 200, seed: int = 42):
         self.width = width
@@ -148,7 +151,6 @@ class SyntheticDoomMazeEnv:
         dx = (ca * move_forward - sa * strafe) * speed
         dy = (sa * move_forward + ca * strafe) * speed
 
-        # Sliding collision against maze walls
         nx = self.x + dx
         ny = self.y + dy
         margin = 26.0
@@ -160,18 +162,15 @@ class SyntheticDoomMazeEnv:
         fwd_vel = (self.x - prev_x) * ca + (self.y - prev_y) * sa
         reward = 0.01 * max(0.0, fwd_vel / speed)
 
-        # Medkit pickups
         for mk in self.medkits:
             if math.hypot(self.x - mk[0], self.y - mk[1]) < 62.0:
                 self.health = min(100.0, self.health + 30.0)
                 self.items += 1
                 reward += 1.0
-                # Respawn medkit in another open cell
                 gx = self.rng.choice([2.5, 5.5, 8.5])
                 gy = self.rng.choice([2.5, 8.5])
                 mk[0], mk[1] = self._grid_to_world(gx, gy)
 
-        # Combat: hitscan fire along player heading
         if attack and self.ammo > 0:
             self.ammo = max(0.0, self.ammo - 1.0)
             for en in self.enemies:
@@ -180,19 +179,17 @@ class SyntheticDoomMazeEnv:
                 dist = math.hypot(en[0] - self.x, en[1] - self.y)
                 bearing = math.atan2(en[1] - self.y, en[0] - self.x) - rad
                 rel = (bearing + math.pi) % (2 * math.pi) - math.pi
-                if abs(rel) < 0.18 and dist < 480.0:
+                if abs(rel) < 0.16 and dist < 480.0:
                     en[2] -= 30.0
                     reward += 0.35
                     if en[2] <= 0.0:
                         self.kills += 1
                         reward += 1.5
-                        # Respawn demon in another room
                         gx = self.rng.choice([2.5, 8.5])
                         gy = self.rng.choice([2.5, 5.5, 8.5])
                         en[0], en[1] = self._grid_to_world(gx, gy)
                         en[2] = 60.0
 
-        # Enemy gentle patrol & proximity damage
         for idx, en in enumerate(self.enemies):
             t = self.step_count * 0.04 + idx * 2.1
             ex_try = en[0] + math.cos(t) * 3.0
@@ -223,7 +220,6 @@ class SyntheticDoomMazeEnv:
         )
 
     def _render_frame(self) -> tuple[np.ndarray, np.ndarray]:
-        """Vectorized 3D raycaster rendering walls, floor, ceiling, medkits, and demons."""
         w, h = self.width, self.height
         img = np.zeros((h, w, 3), dtype=np.uint8)
         mid = h // 2
@@ -287,13 +283,12 @@ class SyntheticDoomMazeEnv:
             img[y0:y1, x, 1] = int(88 * sh)
             img[y0:y1, x, 2] = int(98 * sh)
 
-        # 18-channel ground-truth saliency vector (`DSWGT003` layout):
-        # [enemy(3), medkit(3), ammo_key(3), door_switch(3), exit_goal(3), wall_prox(3)]
+        # 30-channel foveated ground-truth saliency (`DSWGT004` layout)
         gt = np.zeros(NUM_GT_SALIENCY_CHANNELS, dtype=np.float32)
-        for z in range(3):
-            c0 = (z * w) // 3
-            c1 = ((z + 1) * w) // 3
-            gt[15 + z] = float(np.clip(1.0 - np.mean(z_buf[c0:c1]) / 320.0, 0.0, 1.0))
+        for z in range(NUM_FOVEA_ZONES):
+            c0 = int(round(FOVEA_EDGES[z] * w))
+            c1 = max(c0 + 1, int(round(FOVEA_EDGES[z + 1] * w)))
+            gt[25 + z] = float(np.clip(1.0 - np.mean(z_buf[c0:c1]) / 320.0, 0.0, 1.0))
 
         sprites: list[tuple[float, float, float, str]] = []
         for mk in self.medkits:
@@ -339,12 +334,12 @@ class SyntheticDoomMazeEnv:
                         if abs(px - cx) in (max(1, spr_w // 5), max(1, spr_w // 5) + 1):
                             img[ey : min(h, ey + 2), px] = [255, 220, 40]
             if visible_cols > 0:
-                zone = min(2, max(0, int((cx * 3) / max(w, 1))))
-                strength = float(np.clip(220.0 / dist, 0.15, 1.0))
+                zone = foveated_zone_from_u(cx / max(float(w), 1.0))
+                strength = float(np.clip(220.0 / dist, 0.25, 1.0))
                 if kind == "enemy":
                     gt[zone] = max(gt[zone], strength)
                 else:
-                    gt[3 + zone] = max(gt[3 + zone], strength)
+                    gt[5 + zone] = max(gt[5 + zone], strength)
 
         return img, gt
 
@@ -353,8 +348,9 @@ class SyntheticDoomMazeEnv:
 
 
 class VizDoomEnv:
-    """Real ViZDoom environment wrapper with full-level (`freedoom1_e1m1`, `freedoom2_map01`)
-    and custom WAD support, rich odometry/armor/items, and 18-channel offline teacher supervision."""
+    """Real ViZDoom environment wrapper with continuous analog `TURN_LEFT_RIGHT_DELTA` aiming,
+    full-level (`freedoom1_e1m1`, `freedoom2_map01`) & custom WAD support, and 30-channel
+    foveated offline teacher supervision."""
 
     SCENARIO_CFG = {
         "my_way_home": "my_way_home.cfg",
@@ -470,7 +466,7 @@ class VizDoomEnv:
             self.game.set_doom_map(resolved_map)
             self.game.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
             self.game.set_screen_format(vzd.ScreenFormat.RGB24)
-            self.game.set_doom_skill(2)  # "Hey, Not Too Rough" for learnable full-level progression
+            self.game.set_doom_skill(2)
             self.game.set_episode_timeout(episode_timeout)
         elif self.scenario_name in self.FULL_LEVEL_PRESETS:
             wad_file, default_map = self.FULL_LEVEL_PRESETS[self.scenario_name]
@@ -506,14 +502,14 @@ class VizDoomEnv:
         if enable_objects_info:
             self.game.set_objects_info_enabled(True)
 
-        # Uniform 8-button set including edge-triggered USE for doors, switches & exits
+        # Continuous analog yaw (`TURN_LEFT_RIGHT_DELTA`) + WASD + ATTACK + edge-triggered USE!
+        # Empirically verified: positive TURN_LEFT_RIGHT_DELTA turns RIGHT (ANGLE decreases).
         self.buttons = [
             vzd.Button.MOVE_FORWARD,
             vzd.Button.MOVE_BACKWARD,
             vzd.Button.MOVE_LEFT,
             vzd.Button.MOVE_RIGHT,
-            vzd.Button.TURN_LEFT,
-            vzd.Button.TURN_RIGHT,
+            vzd.Button.TURN_LEFT_RIGHT_DELTA,
             vzd.Button.ATTACK,
             vzd.Button.USE,
         ]
@@ -582,15 +578,17 @@ class VizDoomEnv:
         if self.enable_teacher_buffers:
             h, w, _ = rgb.shape
             gt = np.zeros(NUM_GT_SALIENCY_CHANNELS, dtype=np.float32)
-            # 1. Wall proximity per L/C/R third from ViZDoom depth buffer in horizon band [22%..66%]
+            # 1. 5-column foveated wall proximity in horizon band [22%..66%]
             if st.depth_buffer is not None:
                 y0, y1 = int(h * 0.22), int(h * 0.66)
                 depth_band = st.depth_buffer[y0:y1, :].astype(np.float32)
-                for z in range(3):
-                    c0, c1 = (z * w) // 3, ((z + 1) * w) // 3
+                for z in range(NUM_FOVEA_ZONES):
+                    c0 = int(round(FOVEA_EDGES[z] * w))
+                    c1 = max(c0 + 1, int(round(FOVEA_EDGES[z + 1] * w)))
                     med_d = float(np.percentile(depth_band[:, c0:c1], 35))
-                    gt[15 + z] = float(np.clip(math.exp(-med_d / 20.0), 0.0, 1.0))
-            # 2. Live enemies, medkits/armor, and ammo/keycards from ViZDoom labels
+                    gt[25 + z] = float(np.clip(math.exp(-med_d / 20.0), 0.0, 1.0))
+            # 2. Live enemies, medkits/armor, and ammo/keycards in 5 foveated columns
+            #    (Also stamp bounding-box span when a close enemy overlaps the fovea!)
             if st.labels:
                 for lb in st.labels:
                     name = lb.object_name
@@ -601,22 +599,27 @@ class VizDoomEnv:
                     is_ammo_key = name in self.AMMO_KEY_NAMES
                     if not (is_enemy or is_med or is_ammo_key):
                         continue
-                    cx = lb.x + 0.5 * lb.width
-                    zone = min(2, max(0, int((cx * 3.0) / max(w, 1))))
-                    strength = float(np.clip(0.35 + 0.65 * (lb.height / max(h * 0.38, 1.0)), 0.35, 1.0))
-                    if is_enemy:
-                        gt[zone] = max(gt[zone], strength)
-                    elif is_med:
-                        gt[3 + zone] = max(gt[3 + zone], strength)
-                    else:
-                        gt[6 + zone] = max(gt[6 + zone], strength)
-            # 3. Doors, switches, lifts & level exit switches from offline WAD geometry teacher!
+                    # Ignore tiny 1-2px distant specks that aren't visually distinguishable
+                    if lb.width < 4 or lb.height < 5:
+                        continue
+                    u_c = (lb.x + 0.5 * lb.width) / max(float(w), 1.0)
+                    u_lo = lb.x / max(float(w), 1.0)
+                    u_hi = (lb.x + lb.width) / max(float(w), 1.0)
+                    strength = float(np.clip(0.45 + 0.55 * (lb.height / max(h * 0.36, 1.0)), 0.45, 1.0))
+                    base = 0 if is_enemy else (5 if is_med else 10)
+                    z_c = foveated_zone_from_u(u_c)
+                    gt[base + z_c] = max(gt[base + z_c], strength)
+                    # If target's horizontal hitbox overlaps the central crosshair fovea [0.43..0.57],
+                    # activate the fovea slot so close/wide enemies register dead-on-crosshair!
+                    if u_lo <= 0.55 and u_hi >= 0.45:
+                        gt[base + 2] = max(gt[base + 2], strength)
+            # 3. Physical pressable doors, switches & exit switches from offline WAD geometry teacher!
             if self.wad_teacher is not None:
                 door_s, exit_s = self.wad_teacher.project_saliency(
                     x, y, ang, depth_buffer=st.depth_buffer
                 )
-                gt[9:12] = door_s
-                gt[12:15] = exit_s
+                gt[15:20] = door_s
+                gt[20:25] = exit_s
             gt_saliency = gt
 
         gt_objects: Optional[list[tuple[str, float, float]]] = None
@@ -663,15 +666,16 @@ class VizDoomEnv:
         use_action: bool,
     ) -> EnvStep:
         self.step_count += 1
+        # Motor Cortex `turn_delta_deg > 0` = turn LEFT; ViZDoom `TURN_LEFT_RIGHT_DELTA > 0` = turn RIGHT!
+        yaw_delta = float(np.clip(-turn_delta_deg, -18.0, 18.0))
         action = [
-            move_forward > 0.25,
-            move_forward < -0.25,
-            strafe < -0.25,
-            strafe > 0.25,
-            turn_delta_deg > 1.5,
-            turn_delta_deg < -1.5,
-            bool(attack),
-            bool(use_action),
+            1.0 if move_forward > 0.22 else 0.0,
+            1.0 if move_forward < -0.22 else 0.0,
+            1.0 if strafe < -0.22 else 0.0,
+            1.0 if strafe > 0.22 else 0.0,
+            yaw_delta,
+            1.0 if attack else 0.0,
+            1.0 if use_action else 0.0,
         ]
         reward = float(self.game.make_action(action, 1))
         done = bool(self.game.is_episode_finished())

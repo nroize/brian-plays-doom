@@ -365,19 +365,16 @@ impl<B: ComputeBackend> Hippocampus<B> {
 
         // Walls + Doors + Locked Doors memory slab (`walls_in` / `walls_mem`)
         backend.axpby_vec(&mut self.walls_in, 0.995, &self.walls_mem, 0.0)?;
-        let wall_strength = vis.wall_center.max(0.5 * (vis.wall_left + vis.wall_right));
+        let wall_strength = vis.wall_center().max(0.5 * (vis.wall_left() + vis.wall_right()));
         if wall_strength > 0.38 {
             let wall_ssp = self.ssp.encode(wx, wy);
             backend.upload_vec(&mut self.bind_a, &wall_ssp)?;
             backend.circconv(&self.fft_plan, &self.tag_wall, &self.bind_a, &mut self.bind_out, false, false)?;
             backend.axpby_vec(&mut self.walls_in, 0.15 * wall_strength, &self.bind_out, 1.0)?;
         }
-        let door_strength = vis
-            .door_switch_center
-            .max(vis.door_switch_left)
-            .max(vis.door_switch_right);
-        if door_strength > 0.28 {
-            let side_offset = (vis.door_switch_right - vis.door_switch_left) * 0.45;
+        let door_strength = vis.door_any();
+        if door_strength > 0.35 {
+            let side_offset = -vis.door_aim_err() * 0.45;
             let (ds, dc) = (angle_rad - side_offset).sin_cos();
             let dx = x + dc * 125.0;
             let dy = y + ds * 125.0;
@@ -395,9 +392,9 @@ impl<B: ComputeBackend> Hippocampus<B> {
 
         // Items memory slab (`items_in` / `items_mem`): superposes MEDKIT, KEY, and EXIT!
         backend.axpby_vec(&mut self.items_in, 0.997, &self.items_mem, 0.0)?;
-        let med_strength = vis.medkit_center.max(vis.medkit_left).max(vis.medkit_right);
-        if med_strength > 0.20 {
-            let side_offset = (vis.medkit_right - vis.medkit_left) * 0.45;
+        let med_strength = vis.medkit_any();
+        if med_strength > 0.30 {
+            let side_offset = -vis.medkit_aim_err() * 0.45;
             let (ms, mc) = (angle_rad - side_offset).sin_cos();
             let mx = x + mc * 130.0;
             let my = y + ms * 130.0;
@@ -406,9 +403,9 @@ impl<B: ComputeBackend> Hippocampus<B> {
             backend.circconv(&self.fft_plan, &self.tag_item, &self.bind_a, &mut self.bind_out, false, false)?;
             backend.axpby_vec(&mut self.items_in, 0.25 * med_strength, &self.bind_out, 1.0)?;
         }
-        let key_strength = vis.ammo_key_center.max(vis.ammo_key_left).max(vis.ammo_key_right);
-        if key_strength > 0.25 {
-            let side_offset = (vis.ammo_key_right - vis.ammo_key_left) * 0.45;
+        let key_strength = vis.ammo_key_any();
+        if key_strength > 0.32 {
+            let side_offset = -vis.ammo_key_aim_err() * 0.45;
             let (ks, kc) = (angle_rad - side_offset).sin_cos();
             let kx = x + kc * 130.0;
             let ky = y + ks * 130.0;
@@ -417,9 +414,9 @@ impl<B: ComputeBackend> Hippocampus<B> {
             backend.circconv(&self.fft_plan, &self.tag_key, &self.bind_a, &mut self.bind_out, false, false)?;
             backend.axpby_vec(&mut self.items_in, 0.26 * key_strength, &self.bind_out, 1.0)?;
         }
-        let exit_strength = vis.exit_goal_center.max(vis.exit_goal_left).max(vis.exit_goal_right);
-        if exit_strength > 0.24 {
-            let side_offset = (vis.exit_goal_right - vis.exit_goal_left) * 0.45;
+        let exit_strength = vis.exit_any();
+        if exit_strength > 0.30 {
+            let side_offset = -vis.exit_aim_err() * 0.45;
             let (exs, exc) = (angle_rad - side_offset).sin_cos();
             let ex = x + exc * 140.0;
             let ey = y + exs * 140.0;
@@ -431,9 +428,9 @@ impl<B: ComputeBackend> Hippocampus<B> {
 
         // Enemy sighting memory write (faster decay since enemies move)
         backend.axpby_vec(&mut self.enemies_in, 0.96, &self.enemies_mem, 0.0)?;
-        let enemy_strength = vis.enemy_center.max(vis.enemy_left).max(vis.enemy_right);
-        if enemy_strength > 0.18 {
-            let side_offset = (vis.enemy_right - vis.enemy_left) * 0.45;
+        let enemy_strength = vis.enemy_any();
+        if enemy_strength > 0.30 {
+            let side_offset = -vis.enemy_aim_err() * 0.45;
             let (es, ec) = (angle_rad - side_offset).sin_cos();
             let ex = x + ec * 150.0;
             let ey = y + es * 150.0;
