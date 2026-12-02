@@ -1,0 +1,9 @@
+[package]
+name = "nef-cpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nef-core = { path = "../nef-core" }
+rayon.workspace = true
+rustfft.workspace = true

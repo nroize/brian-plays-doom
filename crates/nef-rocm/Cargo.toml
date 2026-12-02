@@ -1,0 +1,11 @@
+[package]
+name = "nef-rocm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libloading.workspace = true
+nef-core = { path = "../nef-core" }
+
+[dev-dependencies]
+nef-cpu = { path = "../nef-cpu" }

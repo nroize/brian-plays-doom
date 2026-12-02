@@ -1,0 +1,37 @@
+# Build outputs
+/target/
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.pdb
+*.obj
+*.o
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Checkpoints, weights, videos, logs
+checkpoints/
+outputs/
+_vizdoom.ini
+*.dscheckpoint
+*.dsweights
+*.mp4
+*.avi
+*.wad
+*.WAD
+
+# Shared-GPU graceful yield sentinel
+yield_gpu.flag
+
+# OS
+.DS_Store
+Thumbs.db

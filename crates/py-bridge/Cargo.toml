@@ -1,0 +1,16 @@
+[package]
+name = "py-bridge"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "doom_spaun_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+brain-model = { path = "../brain-model" }
+nef-core = { path = "../nef-core" }
+nef-cpu = { path = "../nef-cpu" }
+nef-rocm = { path = "../nef-rocm" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+serde_json.workspace = true

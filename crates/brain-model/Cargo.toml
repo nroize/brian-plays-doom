@@ -1,0 +1,15 @@
+[package]
+name = "brain-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bincode.workspace = true
+ctrlc.workspace = true
+memmap2.workspace = true
+nef-core = { path = "../nef-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nef-cpu = { path = "../nef-cpu" }

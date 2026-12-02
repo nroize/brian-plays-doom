@@ -1,0 +1,152 @@
+# brian-plays-doom (DOOM-SPAUN)
+
+A **>1-billion-neuron spiking cognitive architecture** built on a lean **Rust + AMD ROCm/HIP slab runtime** that plays **DOOM** with a live spiking **Hippocampal Spatial Semantic Pointer (SSP) cognitive map**, recurrent **Prefrontal Cortex** working memory, biological **Basal Ganglia / Thalamus** action selection, and online **`Voja` + `PES` synaptic plasticity**.
+
+Designed for **AMD ROCm/HIP machines** (Windows & Linux, RDNA & CDNA) with a fast multi-threaded **Rayon CPU backend** for development, parity testing, and smaller-scale runs on macOS, Linux, or Windows.
+
+---
+
+## Highlights
+
+- **Scale from `119k` to `1.071B` LIF neurons with one config (`ScaleConfig`):**
+  - Pure `f32` throughout — fits **1.071 billion spiking LIF neurons** in **~23.2 GB VRAM** (~1.4× cat brain, ~160× Spaun 2.0) without quantization drift.
+  - Factored 1-D `EnsembleArray` slabs + $O(D \log D)$ FFT circular convolution (`rocFFT` or built-in pure-HIP radix-2 fallback) avoid dense $D \times D$ DFT matrices at $D = 65{,}536$.
+- **Exact Nengo NEF / SPA Math:**
+  - Verified against reference Python [Nengo](https://github.com/nengo/nengo) to machine-epsilon tolerances: sub-timestep LIF spike interpolation, ZOH `Lowpass`, `LstsqL2` Cholesky decoder solving, FFT circular convolution, in-place `PES` & `Voja`, and the Gurney–Prescott–Redgrave / Stewart–Choo–Eliasmith Basal Ganglia + Thalamus WTA circuit.
+- **Minimal AMD HIP Dependencies (Windows & Linux Ready):**
+  - Zero `MIOpen` and zero `rocSOLVER` dependencies — ships with custom fused `.hip` Spiking Conv2D kernels and a streamed GPU-batched LDS Cholesky solver, plus automatic fallback to a pure-HIP FFT if `rocFFT` is not installed.
+- **Fast Lossless Pause / Resume Checkpointing:**
+  - Static NEF weights regenerate deterministically from seed; `memmap2` checkpoints store only mutable state (voltages, refractory timers, recurrent cognitive maps, and live `PES`/`Voja` plastic weights) and support graceful GPU release via `Ctrl+C`, `--max-minutes`, or `--yield-on-file`.
+- **Live 4-Panel 35 FPS HD Dashboard Video:**
+  - Renders DOOM viewport, live spiking 2-D Hippocampal SSP cognitive map (walls, medkits, enemies, visited trail), Basal Ganglia action utilities + `PES` plasticity sparkline, and real-time spike/hardware telemetry.
+
+---
+
+## Brain Architecture & Scale Presets
+
+```mermaid
+flowchart LR
+    DOOM["DOOM Engine (320x200, 35 Hz)"] --> VC["Visual Cortex<br/>Dual-Stream Spiking Conv2D"]
+    VC --> HIPP["Hippocampus & Entorhinal Cortex<br/>D-dim SSP Map + 2-D Voja/PES Place Cells"]
+    VC --> PFC["Prefrontal Cortex<br/>D-dim Working Memory & Goal Binding"]
+    HIPP <--> PFC
+    PFC --> BG["Basal Ganglia & Thalamus<br/>StrD1/D2/STN/GPi/GPe + WTA + PES RL"]
+    HIPP --> BG
+    BG --> MC["Cerebellum & Motor Cortex<br/>Aim/Strafe + Online PES Adaptation"]
+    MC --> DOOM
+```
+
+| Preset | Total LIF Neurons | SSP Dim $D$ | Neural VRAM (`f32`) | Est. Total VRAM | Mutable Ckpt | Recommended Hardware |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `tiny` | `119,488` | `64` | `~3 MB` | `0.27 GB` | `~1.4 MB` | Any CPU (dev & tests) |
+| `dev` | `1,329,728` | `512` | `~24 MB` | `0.29 GB` | `~15 MB` | Multi-core CPU |
+| `realtime` | `33,837,152` | `4,096` | `0.70 GB` | `0.99 GB` | `0.39 GB` | Any AMD ROCm/HIP GPU (~35 FPS interactive) |
+| `flex` | **`1,071,440,640`** | **`65,536`** | **`22.39 GB`** | **`23.19 GB`** | **`11.40 GB`** | High-VRAM AMD ROCm/HIP GPU ($\ge 32\text{ GB}$) |
+
+### Region Breakdown at `flex` (`1,071,440,640` LIF neurons)
+| Brain Region | Architecture | Plasticity | LIF Neurons | VRAM (`f32`) |
+| :--- | :--- | :--- | ---: | ---: |
+| **Visual Cortex (V1–IT)** | Dual-stream weight-shared Spiking Conv2D (`320×200`) | Offline CNN $\to$ rate-matched LIF | `100,352,000` | `0.84 GB` |
+| **Hippocampus — SSP Map** | 8× $D=65{,}536$ 1-D `EnsembleArray` + `Product` + FFT | NEF-compiled | `419,430,400` | `8.44 GB` |
+| **Hippocampus — Place Cells** | 4-scale 2-D spatial place fields | Live `Voja` + `PES` | `100,000,000` | `3.61 GB` |
+| **Prefrontal Cortex (PFC)** | 6× $D=65{,}536$ recurrent WM + rule binding | NEF-compiled | `251,658,240` | `5.06 GB` |
+| **Basal Ganglia & Thalamus** | 8-action `StrD1`/`StrD2`/`STN`/`GPi`/`GPe` + Thalamus WTA | Live reward `PES` | `100,000,000` | `2.17 GB` |
+| **Cerebellum & Motor Cortex** | 5-channel continuous motor control & error compensation | Live error `PES` | `100,000,000` | `2.25 GB` |
+
+---
+
+## Quickstart: Windows (AMD ROCm / HIP)
+
+Full setup details and troubleshooting live in [docs/WINDOWS_ROCM_RUNBOOK.md](docs/WINDOWS_ROCM_RUNBOOK.md).
+
+```powershell
+git clone https://github.com/nroize/brian-plays-doom.git
+cd brian-plays-doom
+
+# 1. One-shot setup: compiles HIP kernels -> nef_rocm_kernels.dll, builds Rust CLI,
+#    creates Python 3.12 .venv with ViZDoom + PyO3 extension, and runs GPU parity checks
+.\scripts\setup_windows.ps1
+
+# 2. Benchmark CPU vs GPU parity, 33.8M real-time scale, and 1.071B scale
+.\scripts\run_rocm_bench.ps1
+
+# 3. Train offline Visual Cortex CNN & run interactive 33.8M DOOM-SPAUN
+.\scripts\run_rocm_doom.ps1 -Scale realtime -Scenario my_way_home -TrainVision -Frames 700
+
+# 4. Run 1.071B neurons & record the 4-panel 35 FPS HD dashboard video
+.\scripts\run_rocm_doom.ps1 -Scale flex -Scenario my_way_home -Frames 2100 -MaxMinutes 60
+
+# Gracefully checkpoint & free GPU VRAM at any time:
+.\scripts\yield_gpu.ps1
+```
+
+Pass `-GpuArch <gfxXXXX>` (e.g. `-GpuArch gfx1100`, `gfx1201`, `gfx942`) to `setup_windows.ps1` if you want to override the auto-detected AMD GPU target architecture.
+
+---
+
+## Quickstart: Linux / macOS (CPU Dev & Linux ROCm)
+
+```bash
+# 1. Run Rust tests & CLI (works on CPU anywhere; auto-builds HIP .so on Linux ROCm)
+cargo test
+cargo run --release --bin doom-spaun -- info
+cargo run --release --bin doom-spaun -- gridworld --scale tiny --frames 60
+
+# Optional (macOS): syntax-check all __global__ GPU kernels and run CPU-sim FFI parity
+./scripts/test_hip_kernels_mac.sh
+DOOM_SPAUN_ROCM_LIB=target/hip-cpusim/libnef_rocm_kernels_cpusim.dylib \
+  cargo run --release --bin doom-spaun -- parity
+
+# 2. Python environment + PyO3 bridge + ViZDoom / synthetic 3D arena
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python maturin numpy scipy pillow matplotlib torch vizdoom
+VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+
+# 3. Train offline visual CNN & record a 4-panel HD dashboard video
+.venv/bin/python -m doom_spaun.vision_train --scale tiny --scenario my_way_home --out outputs/vision_tiny.dsweights
+.venv/bin/python -m doom_spaun.runner --scale tiny --scenario my_way_home \
+  --vision-weights outputs/vision_tiny.dsweights --frames 140 \
+  --record-video outputs/demo.mp4
+```
+
+To run the automated numerical parity suite against upstream Python `nengo`:
+```bash
+uv pip install --python .venv/bin/python nengo
+.venv/bin/python -m doom_spaun.nengo_parity
+```
+
+---
+
+## Repository Layout
+
+```text
+brian-plays-doom/
+├── crates/
+│   ├── nef-core/       # Slab specs, LIF/Lowpass math, SSP algebra, deterministic RNG, ComputeBackend trait
+│   ├── nef-cpu/        # Multi-threaded Rayon CPU backend + exact Nengo LstsqL2 Cholesky solver
+│   ├── nef-rocm/       # 6 HIP kernels + GPU LDS Cholesky solver (kernels/*.hip) + dynamic FFI loader
+│   ├── brain-model/    # 5-region DOOM-SPAUN architecture + memmap2 checkpointing + YieldGuard
+│   ├── doom-cli/       # Standalone Rust CLI (`info`, `parity`, `bench`, `gridworld`)
+│   └── py-bridge/      # Coarse 35 Hz PyO3 bridge (`doom_spaun.doom_spaun_rs`)
+├── python/doom_spaun/
+│   ├── doom_env.py         # ViZDoom wrapper (scenarios & custom WADs) + synthetic 3D raycaster arena
+│   ├── vision_train.py     # Offline PyTorch (ROCm/MPS/CPU) dual-stream CNN trainer & .dsweights exporter
+│   ├── runner.py           # Closed-loop DOOM runner with checkpointing & graceful yield guard
+│   ├── render_dashboard.py # 4-panel 1280x720 35 FPS HD MP4 dashboard renderer
+│   └── nengo_parity.py     # Automated numerical parity verification against Python `nengo`
+├── scripts/
+│   ├── setup_windows.ps1       # One-shot Windows + AMD HIP SDK build & Python environment setup
+│   ├── run_rocm_bench.ps1      # GPU parity + realtime + 1.07B VRAM/bandwidth/checkpoint benchmark
+│   ├── run_rocm_doom.ps1       # Offline CNN training + closed-loop ViZDoom + 4-panel MP4 recording
+│   ├── yield_gpu.ps1           # Graceful GPU release helper (<5s checkpoint & exit)
+│   └── test_hip_kernels_mac.sh # Host clang++ GPU-kernel syntax verifier & CPU-sim parity build
+├── tests/
+│   └── test_python_pipeline.py # End-to-end PyO3, Nengo parity, checkpoint, and dashboard tests
+└── docs/
+    ├── ARCHITECTURE.md
+    └── WINDOWS_ROCM_RUNBOOK.md
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

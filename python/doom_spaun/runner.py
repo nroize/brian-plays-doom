@@ -1,0 +1,181 @@
+"""Main closed-loop DOOM-SPAUN runner (coarse 35 Hz PyO3 bridge + graceful GPU yield guard).
+
+Example usage:
+  # Quick CPU demo (tiny ~119k neurons, synthetic 3D maze, 4-panel MP4 video):
+  python -m doom_spaun.runner --scale tiny --scenario synthetic --frames 120 --record-video outputs/demo.mp4
+
+  # AMD ROCm/HIP real-time scale (~33.8M neurons @ ~35 FPS in ViZDoom My Way Home):
+  python -m doom_spaun.runner --scale realtime --backend rocm --scenario my_way_home --frames 700
+
+  # AMD ROCm/HIP 1.07B-neuron scale with graceful yield sentinel & checkpointing:
+  python -m doom_spaun.runner --scale flex --backend rocm --scenario my_way_home \
+      --frames 2100 --ticks 29 --yield-on-file yield_gpu.flag \
+      --save-checkpoint checkpoints/flex_run.dscheckpoint \
+      --record-video outputs/doom_spaun_1B.mp4
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import signal
+import time
+from typing import Optional
+
+from doom_spaun.doom_env import make_env
+from doom_spaun.render_dashboard import DashboardRecorder
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run closed-loop DOOM-SPAUN spiking cognitive architecture")
+    parser.add_argument("--scale", choices=["tiny", "dev", "realtime", "flex"], default="tiny")
+    parser.add_argument("--backend", choices=["auto", "cpu", "rocm"], default="auto")
+    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--scenario", default="synthetic", help="synthetic | my_way_home | deadly_corridor | basic | defend_the_center")
+    parser.add_argument("--wad", type=str, default=None, help="Optional custom WAD path (e.g. DOOM1.WAD)")
+    parser.add_argument("--visible", action="store_true", help="Show live ViZDoom window")
+    parser.add_argument("--vision-weights", type=Path, default=None, help="Path to offline-trained .dsweights")
+    parser.add_argument("--frames", type=int, default=140, help="DOOM frames to simulate (35 frames = 1 sim sec)")
+    parser.add_argument("--ticks", type=int, default=28, help="Brain dt=1ms steps per 35Hz DOOM frame")
+    parser.add_argument("--map-res", type=int, default=48, help="Decoded 2D Hippocampal SSP heatmap resolution")
+    parser.add_argument("--resume-checkpoint", type=Path, default=None)
+    parser.add_argument("--save-checkpoint", type=Path, default=None)
+    parser.add_argument("--checkpoint-every", type=int, default=0, help="Periodic checkpoint interval in frames (0=off)")
+    parser.add_argument("--max-minutes", type=float, default=None, help="Wall-clock deadline before clean yield")
+    parser.add_argument("--yield-on-file", type=Path, default=None, help="Sentinel file path triggering immediate checkpoint & GPU release")
+    parser.add_argument("--record-video", type=Path, default=None, help="Output path for 4-panel 35 FPS MP4 video")
+    parser.add_argument("--log-jsonl", type=Path, default=None, help="Optional telemetry JSONL log path")
+    args = parser.parse_args()
+
+    from doom_spaun import doom_spaun_rs as rs
+
+    stop_requested = False
+
+    def _on_signal(signum, _frame):
+        nonlocal stop_requested
+        print(f"\n[YieldGuard] Caught signal {signum}; finishing current DOOM tic and saving checkpoint...")
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _on_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_signal)
+
+    print(f"Building DOOM-SPAUN brain [scale={args.scale}, backend={args.backend}]...")
+    t0 = time.perf_counter()
+    brain = rs.DoomSpaunBrain(scale=args.scale, backend=args.backend, device=args.device)
+    print(brain.budget_table())
+    print(f"Brain built in {time.perf_counter() - t0:.2f}s on {brain.backend_name}")
+
+    if args.vision_weights is not None:
+        print(f"Loading offline-trained Visual Cortex weights: {args.vision_weights}")
+        brain.load_vision_weights(str(args.vision_weights))
+
+    if args.resume_checkpoint is not None and args.resume_checkpoint.exists():
+        tr = time.perf_counter()
+        brain.load_checkpoint(str(args.resume_checkpoint))
+        print(f"Resumed checkpoint {args.resume_checkpoint} in {time.perf_counter() - tr:.2f}s")
+
+    img_w, img_h = brain.img_size
+    env = make_env(
+        scenario=args.scenario,
+        wad_path=args.wad,
+        width=max(img_w, 320) if args.record_video else img_w,
+        height=max(img_h, 200) if args.record_video else img_h,
+        visible=args.visible,
+    )
+    recorder: Optional[DashboardRecorder] = (
+        DashboardRecorder(args.record_video, fps=35) if args.record_video else None
+    )
+    log_f = open(args.log_jsonl, "w", encoding="utf-8") if args.log_jsonl else None
+
+    start_wall = time.perf_counter()
+    st = env.reset()
+    yield_reason: Optional[str] = None
+
+    try:
+        for frame_idx in range(args.frames):
+            if stop_requested:
+                yield_reason = "interrupt signal"
+                break
+            if args.max_minutes is not None and (time.perf_counter() - start_wall) >= args.max_minutes * 60.0:
+                yield_reason = f"max-minutes ({args.max_minutes}) reached"
+                break
+            if args.yield_on_file is not None and args.yield_on_file.exists():
+                yield_reason = f"yield sentinel file detected ({args.yield_on_file})"
+                break
+
+            if st.done:
+                st = env.reset()
+
+            rgb_h, rgb_w, _ = st.rgb.shape
+            cmd = brain.step_frame(
+                args.ticks,
+                st.rgb.tobytes(),
+                rgb_w,
+                rgb_h,
+                st.x,
+                st.y,
+                st.angle_deg,
+                st.health,
+                st.ammo,
+                st.kills,
+                st.reward_delta,
+                st.forward_vel,
+                st.turn_vel_deg,
+            )
+            tel = json.loads(brain.telemetry_json())
+
+            if recorder is not None:
+                hipp_map = brain.query_hippocampal_map(args.map_res)
+                recorder.write(
+                    st.rgb,
+                    hipp_map,
+                    tel,
+                    cmd,
+                    {"health": st.health, "ammo": st.ammo, "kills": st.kills},
+                )
+
+            if log_f is not None:
+                log_f.write(json.dumps(tel) + "\n")
+
+            if frame_idx == 0 or (frame_idx + 1) % 20 == 0 or frame_idx + 1 == args.frames:
+                print(
+                    f"  Frame {frame_idx + 1:4d}/{args.frames} | "
+                    f"{tel['last_frame_wall_ms']:6.1f} ms/frame ({tel['ms_per_brain_tick']:5.2f} ms/tick) | "
+                    f"pos=({st.x:6.1f},{st.y:6.1f}) HP={st.health:3.0f} K={st.kills} | "
+                    f"act={tel['selected_action_name']:<13} | PES={tel['bg_pes_delta']:.2e}"
+                )
+
+            if (
+                args.checkpoint_every > 0
+                and args.save_checkpoint is not None
+                and (frame_idx + 1) % args.checkpoint_every == 0
+            ):
+                ts = time.perf_counter()
+                nbytes = brain.save_checkpoint(str(args.save_checkpoint))
+                print(f"  [Checkpoint] Saved {nbytes / 1e6:.1f} MB in {time.perf_counter() - ts:.2f}s")
+
+            fwd, strf, turn, atk, use_a, _ = cmd
+            st = env.step(fwd, strf, turn, atk, use_a)
+
+        if yield_reason:
+            print(f"\n[YieldGuard] Yielding GPU cleanly: {yield_reason}")
+    finally:
+        if args.save_checkpoint is not None:
+            ts = time.perf_counter()
+            nbytes = brain.save_checkpoint(str(args.save_checkpoint))
+            print(
+                f"[Checkpoint] Saved {nbytes / 1e6:.2f} MB in {time.perf_counter() - ts:.2f}s -> {args.save_checkpoint}"
+            )
+        if recorder is not None:
+            recorder.close()
+        if log_f is not None:
+            log_f.close()
+        env.close()
+        del brain
+        print("Clean shutdown complete — GPU VRAM released.")
+
+
+if __name__ == "__main__":
+    main()

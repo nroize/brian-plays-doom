@@ -1,0 +1,47 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "doom-spaun"
+version = "0.1.0"
+description = "DOOM-SPAUN: >1B LIF Neuron Spiking Cognitive Architecture playing DOOM on AMD ROCm/HIP GPUs"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+doom = [
+    "vizdoom>=1.2.4",
+]
+vision = [
+    "torch>=2.3",
+]
+parity = [
+    "nengo>=4.0",
+    "scipy>=1.11",
+]
+dev = [
+    "maturin>=1.7",
+    "pytest>=8.0",
+]
+
+[project.scripts]
+doom-spaun-run = "doom_spaun.runner:main"
+doom-spaun-train-vision = "doom_spaun.vision_train:main"
+doom-spaun-parity = "doom_spaun.nengo_parity:main"
+
+[tool.maturin]
+manifest-path = "crates/py-bridge/Cargo.toml"
+python-source = "python"
+module-name = "doom_spaun.doom_spaun_rs"
+bindings = "pyo3"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+addopts = "-p no:nengo"
+testpaths = ["tests"]

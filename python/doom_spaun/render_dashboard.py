@@ -1,0 +1,326 @@
+"""Phase 4: 4-Panel 35 FPS HD Dashboard Video Renderer (1280x720 MP4 via FFmpeg).
+
+Panels:
+  1. Top-Left     : DOOM Viewport + crosshair + PFC goal & motor command HUD
+  2. Top-Right    : Live Decoded Hippocampal 2D SSP Cognitive Map (walls, visited, medkits, enemies)
+  3. Bottom-Left  : Basal Ganglia 8-Action Utilities & Thalamus WTA + Live PES Plasticity Sparkline
+  4. Bottom-Right : Hardware & Spiking Telemetry (`1.07B LIF Neurons | spikes/s | AMD GPU VRAM`)
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import math
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Optional
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+ACTION_SHORT = [
+    "EXPLORE",
+    "TURN_L",
+    "TURN_R",
+    "STRF_L",
+    "STRF_R",
+    "FIRE",
+    "MEDKIT",
+    "RETREAT",
+]
+
+
+def _load_font(size: int) -> ImageFont.ImageFont:
+    for candidate in (
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "C:/Windows/Fonts/consola.ttf",
+        "C:/Windows/Fonts/lucon.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ):
+        if Path(candidate).exists():
+            try:
+                return ImageFont.truetype(candidate, size=size)
+            except OSError:
+                pass
+    return ImageFont.load_default()
+
+
+class DashboardRecorder:
+    """Streaming 1280x720 35 FPS 4-panel dashboard renderer piping raw RGB into FFmpeg."""
+
+    def __init__(self, out_mp4: Path, fps: int = 35, width: int = 1280, height: int = 720):
+        self.out_mp4 = Path(out_mp4)
+        self.out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        self.fps = fps
+        self.width = width
+        self.height = height
+        self.font_lg = _load_font(20)
+        self.font_md = _load_font(15)
+        self.font_sm = _load_font(12)
+        self.pes_history: deque[float] = deque(maxlen=120)
+        self.spike_history: deque[float] = deque(maxlen=120)
+        self.proc: Optional[subprocess.Popen] = None
+        self.frames_written = 0
+
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            print("WARNING: `ffmpeg` not on PATH — saving keyframe PNGs instead of MP4.")
+        else:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{width}x{height}",
+                "-r",
+                str(fps),
+                "-i",
+                "-",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "fast",
+                "-crf",
+                "19",
+                str(self.out_mp4),
+            ]
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    def render_frame(
+        self,
+        doom_rgb: np.ndarray,
+        hipp_map: tuple,
+        telemetry: dict,
+        motor_cmd: tuple,
+        env_meta: dict,
+    ) -> Image.Image:
+        w, h = self.width, self.height
+        canvas = Image.new("RGB", (w, h), (13, 16, 23))
+        draw = ImageDraw.Draw(canvas)
+
+        pw, ph = w // 2, h // 2
+        pad = 14
+
+        # Panel dividers
+        draw.line([(pw, 0), (pw, h)], fill=(45, 55, 72), width=2)
+        draw.line([(0, ph), (w, ph)], fill=(45, 55, 72), width=2)
+
+        # ------------------------------------------------------------------
+        # Panel 1 (Top-Left): DOOM Viewport + HUD
+        # ------------------------------------------------------------------
+        draw.text((pad, 8), "1. DOOM VIEWPORT & VISUAL CORTEX INPUT", fill=(230, 236, 245), font=self.font_md)
+        vp_w, vp_h = pw - 2 * pad, ph - 52
+        vp_img = Image.fromarray(doom_rgb).resize((vp_w, vp_h), Image.Resampling.NEAREST)
+        canvas.paste(vp_img, (pad, 34))
+
+        # Crosshair & motor overlay
+        cx, cy = pad + vp_w // 2, 34 + vp_h // 2
+        draw.line([(cx - 8, cy), (cx + 8, cy)], fill=(120, 255, 160), width=1)
+        draw.line([(cx, cy - 8), (cx, cy + 8)], fill=(120, 255, 160), width=1)
+        fwd, strf, turn, atk, use_a, act_idx = motor_cmd
+        hud = (
+            f"HP:{env_meta.get('health', 0):.0f}  AMMO:{env_meta.get('ammo', 0):.0f}  "
+            f"KILLS:{env_meta.get('kills', 0)}  |  ACT:{telemetry.get('selected_action_name', '?')}  "
+            f"FWD:{fwd:+.2f} TURN:{turn:+.1f}° {'[FIRE]' if atk else ''}"
+        )
+        draw.rectangle([pad, 34 + vp_h - 22, pad + vp_w, 34 + vp_h], fill=(10, 12, 18))
+        draw.text((pad + 6, 34 + vp_h - 19), hud, fill=(145, 245, 185), font=self.font_sm)
+
+        # ------------------------------------------------------------------
+        # Panel 2 (Top-Right): Live Decoded Hippocampal 2D SSP Cognitive Map
+        # ------------------------------------------------------------------
+        x0 = pw + pad
+        draw.text(
+            (x0, 8),
+            "2. LIVE HIPPOCAMPAL 2D SSP COGNITIVE MAP (FROM SPIKES)",
+            fill=(110, 230, 255),
+            font=self.font_md,
+        )
+        walls, items, enemies, visited, bounds, pose = hipp_map
+        res = int(round(math.sqrt(len(visited))))
+        w_arr = np.asarray(walls, dtype=np.float32).reshape(res, res)
+        i_arr = np.asarray(items, dtype=np.float32).reshape(res, res)
+        e_arr = np.asarray(enemies, dtype=np.float32).reshape(res, res)
+        v_arr = np.asarray(visited, dtype=np.float32).reshape(res, res)
+
+        def norm01(arr: np.ndarray, floor: float = 0.28, min_signal: float = 0.12) -> np.ndarray:
+            arr = np.maximum(arr, 0.0)
+            mx = float(np.max(arr))
+            if mx <= min_signal:
+                return np.zeros_like(arr)
+            scaled = arr / mx
+            return np.clip((scaled - floor) / max(1.0 - floor, 1e-4), 0.0, 1.0)
+
+        wn, inorm, en, vn = norm01(w_arr), norm01(i_arr), norm01(e_arr), norm01(v_arr)
+        # Flip Y so +Y is up
+        wn, inorm, en, vn = wn[::-1], inorm[::-1], en[::-1], vn[::-1]
+        hm_rgb = np.zeros((res, res, 3), dtype=np.uint8)
+        hm_rgb[:, :, 0] = np.clip((en * 245 + wn * 55 + vn * 20), 0, 255).astype(np.uint8)
+        hm_rgb[:, :, 1] = np.clip((inorm * 240 + wn * 145 + vn * 70), 0, 255).astype(np.uint8)
+        hm_rgb[:, :, 2] = np.clip((vn * 215 + wn * 195 + inorm * 60), 0, 255).astype(np.uint8)
+
+        map_sz = min(pw - 2 * pad - 140, ph - 52)
+        hm_img = Image.fromarray(hm_rgb).resize((map_sz, map_sz), Image.Resampling.BILINEAR)
+        canvas.paste(hm_img, (x0, 34))
+        draw.rectangle([x0, 34, x0 + map_sz, 34 + map_sz], outline=(70, 95, 130), width=1)
+
+        # Agent pose arrow on decoded map
+        bx0, bx1, by0, by1 = bounds
+        ax, ay, ang_rad = pose
+        ux = float(np.clip((ax - bx0) / max(bx1 - bx0, 1.0), 0.0, 1.0))
+        uy = float(np.clip(1.0 - (ay - by0) / max(by1 - by0, 1.0), 0.0, 1.0))
+        px = x0 + int(ux * map_sz)
+        py = 34 + int(uy * map_sz)
+        tx = px + int(math.cos(ang_rad) * 14)
+        ty = py - int(math.sin(ang_rad) * 14)
+        draw.ellipse([px - 4, py - 4, px + 4, py + 4], fill=(255, 240, 80))
+        draw.line([(px, py), (tx, ty)], fill=(255, 240, 80), width=2)
+
+        # Map legend
+        lx = x0 + map_sz + 14
+        legend = [
+            ((70, 175, 210), "Walls (SSP)"),
+            ((50, 235, 90), "Medkits (SSP)"),
+            ((245, 55, 55), "Enemies (SSP)"),
+            ((55, 110, 230), "Visited Trail"),
+            ((255, 240, 80), "Agent Pose"),
+        ]
+        for idx, (col, label) in enumerate(legend):
+            ly = 44 + idx * 28
+            draw.rectangle([lx, ly, lx + 14, ly + 14], fill=col)
+            draw.text((lx + 20, ly), label, fill=(210, 220, 235), font=self.font_sm)
+
+        # ------------------------------------------------------------------
+        # Panel 3 (Bottom-Left): Basal Ganglia Utilities + PES Plasticity
+        # ------------------------------------------------------------------
+        y0 = ph + 8
+        draw.text(
+            (pad, y0),
+            "3. BASAL GANGLIA WTA ACTION UTILITIES & LIVE PES PLASTICITY",
+            fill=(255, 195, 95),
+            font=self.font_md,
+        )
+        utils = telemetry.get("bg_utilities", [0.0] * 8)
+        thals = telemetry.get("bg_thalamus", [0.0] * 8)
+        sel = int(telemetry.get("selected_action", 0))
+
+        bar_x = pad + 68
+        bar_max_w = pw - pad * 2 - 196
+        for i in range(8):
+            by = ph + 36 + i * 24
+            is_sel = i == sel
+            label_col = (255, 220, 90) if is_sel else (180, 192, 210)
+            draw.text((pad, by + 2), ACTION_SHORT[i], fill=label_col, font=self.font_sm)
+            u_val = float(np.clip(utils[i], 0.0, 1.5))
+            bw = int((u_val / 1.5) * bar_max_w)
+            fill_col = (255, 185, 55) if is_sel else (70, 130, 200)
+            draw.rectangle([bar_x, by + 2, bar_x + bar_max_w, by + 18], fill=(26, 32, 44))
+            draw.rectangle([bar_x, by + 2, bar_x + bw, by + 18], fill=fill_col)
+            draw.text(
+                (bar_x + bar_max_w + 8, by + 2),
+                f"{u_val:.2f} (T:{thals[i]:.2f})",
+                fill=label_col,
+                font=self.font_sm,
+            )
+
+        # PES plasticity sparkline at bottom of Panel 3
+        pes_mag = float(telemetry.get("bg_pes_delta", 0.0)) + float(telemetry.get("place_pes_delta", 0.0))
+        self.pes_history.append(pes_mag)
+        sy0 = ph + 238
+        sy1 = h - 18
+        draw.rectangle([pad, sy0, pw - pad, sy1], fill=(20, 26, 36), outline=(55, 68, 90))
+        draw.text(
+            (pad + 6, sy0 + 4),
+            f"Live PES |dW| (BG={telemetry.get('bg_pes_delta', 0.0):.2e}, Place={telemetry.get('place_pes_delta', 0.0):.2e}, Cereb={telemetry.get('cereb_pes_delta', 0.0):.2e})",
+            fill=(165, 225, 255),
+            font=self.font_sm,
+        )
+        if len(self.pes_history) > 1:
+            mx_p = max(max(self.pes_history), 1e-8)
+            pts = []
+            for idx, val in enumerate(self.pes_history):
+                px_s = pad + 6 + int(idx * (pw - 2 * pad - 12) / max(len(self.pes_history) - 1, 1))
+                py_s = sy1 - 6 - int((val / mx_p) * (sy1 - sy0 - 30))
+                pts.append((px_s, py_s))
+            draw.line(pts, fill=(95, 240, 175), width=2)
+
+        # ------------------------------------------------------------------
+        # Panel 4 (Bottom-Right): Hardware & Spiking Telemetry
+        # ------------------------------------------------------------------
+        draw.text(
+            (x0, y0),
+            "4. HARDWARE & SPIKING TELEMETRY",
+            fill=(155, 245, 165),
+            font=self.font_md,
+        )
+        total_n = int(telemetry.get("total_neurons", 0))
+        n_label = f"{total_n / 1e9:.2f}B" if total_n >= 1e9 else f"{total_n / 1e6:.2f}M" if total_n >= 1e6 else f"{total_n / 1e3:.1f}k"
+        sp_sec = float(telemetry.get("spikes_per_sim_sec", 0.0))
+        self.spike_history.append(sp_sec)
+        sp_label = f"{sp_sec / 1e9:.2f}B/s" if sp_sec >= 1e9 else f"{sp_sec / 1e6:.2f}M/s"
+        vram = telemetry.get("vram_info", {})
+        est_vram_gb = float(telemetry.get("estimated_vram_bytes", 0)) / 1e9
+        tot_vram_gib = float(vram.get("total_bytes", 0)) / (1024**3)
+        used_vram_gib = float(vram.get("used_bytes", 0)) / (1024**3)
+        vram_str = (
+            f"{used_vram_gib:.1f} / {tot_vram_gib:.1f} GiB VRAM"
+            if tot_vram_gib > 0.1
+            else f"Est. {est_vram_gb:.2f} GB pure-f32"
+        )
+
+        pfc = telemetry.get("pfc_goals", [0, 0, 0, 0])
+        lines = [
+            f"Scale        : {telemetry.get('scale_preset', '?').upper()} ({n_label} LIF Neurons)",
+            f"Device       : {telemetry.get('device_name', '?')}",
+            f"Memory       : {vram_str}",
+            f"Spike Rate   : {sp_label}  (frame spikes: {telemetry.get('last_frame_spikes', 0):,})",
+            f"Step Latency : {telemetry.get('ms_per_brain_tick', 0.0):.2f} ms / 1ms tick  ({telemetry.get('last_frame_wall_ms', 0.0):.1f} ms/frame)",
+            f"Sim Clock    : Frame #{telemetry.get('total_frames', 0)}  |  Brain Tick #{telemetry.get('total_ticks', 0):,}",
+            f"PFC Goals    : EXP={pfc[0]:.2f}  MED={pfc[1]:.2f}  ENG={pfc[2]:.2f}  RET={pfc[3]:.2f}",
+        ]
+        for idx, text in enumerate(lines):
+            draw.text((x0, ph + 38 + idx * 25), text, fill=(220, 232, 245), font=self.font_sm)
+
+        # Spike-rate sparkline at bottom of Panel 4
+        draw.rectangle([x0, sy0, w - pad, sy1], fill=(20, 26, 36), outline=(55, 68, 90))
+        draw.text((x0 + 6, sy0 + 4), "Population Firing Throughput (spikes / sim-sec)", fill=(165, 225, 255), font=self.font_sm)
+        if len(self.spike_history) > 1:
+            mx_s = max(max(self.spike_history), 1.0)
+            pts = []
+            for idx, val in enumerate(self.spike_history):
+                px_s = x0 + 6 + int(idx * (pw - 2 * pad - 12) / max(len(self.spike_history) - 1, 1))
+                py_s = sy1 - 6 - int((val / mx_s) * (sy1 - sy0 - 30))
+                pts.append((px_s, py_s))
+            draw.line(pts, fill=(115, 200, 255), width=2)
+
+        return canvas
+
+    def write(self, doom_rgb: np.ndarray, hipp_map: tuple, telemetry: dict, motor_cmd: tuple, env_meta: dict) -> None:
+        img = self.render_frame(doom_rgb, hipp_map, telemetry, motor_cmd, env_meta)
+        if self.proc is not None and self.proc.stdin is not None:
+            self.proc.stdin.write(img.tobytes())
+        elif self.frames_written % 10 == 0:
+            png_path = self.out_mp4.with_name(f"{self.out_mp4.stem}_f{self.frames_written:05d}.png")
+            img.save(png_path)
+        self.frames_written += 1
+
+    def close(self) -> None:
+        if self.proc is not None:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+            self.proc.wait()
+            self.proc = None
+            print(f"Saved 4-panel dashboard video ({self.frames_written} frames @ {self.fps} FPS) -> {self.out_mp4}")

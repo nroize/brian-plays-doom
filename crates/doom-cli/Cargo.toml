@@ -1,0 +1,16 @@
+[package]
+name = "doom-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "doom-spaun"
+path = "src/main.rs"
+
+[dependencies]
+brain-model = { path = "../brain-model" }
+clap.workspace = true
+nef-core = { path = "../nef-core" }
+nef-cpu = { path = "../nef-cpu" }
+nef-rocm = { path = "../nef-rocm" }
+serde_json.workspace = true
