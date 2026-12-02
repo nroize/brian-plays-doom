@@ -581,16 +581,32 @@ impl<B: ComputeBackend> VisualCortex<B> {
                             let mut d_max = 0.0_f32;
                             for y in y0..y1 {
                                 let row = c_off + y * it_w;
+                                let ny0 = y.saturating_sub(1);
+                                let ny1 = (y + 2).min(it_h);
                                 for x in x0..x1 {
-                                    let vv = self.it_host[row + x];
-                                    let dd = self.par_host[row + x];
-                                    v_sum += vv;
-                                    if vv > v_max {
-                                        v_max = vv;
+                                    v_sum += self.it_host[row + x];
+                                    d_sum += self.par_host[row + x];
+                                    // Hubel & Wiesel 3x3 local receptive field average (exact match to PyTorch
+                                    // `F.avg_pool2d(..., kernel_size=3, stride=1, padding=1, count_include_pad=False)`)
+                                    let nx0 = x.saturating_sub(1);
+                                    let nx1 = (x + 2).min(it_w);
+                                    let mut v_loc = 0.0_f32;
+                                    let mut d_loc = 0.0_f32;
+                                    let cnt = ((ny1 - ny0) * (nx1 - nx0)) as f32;
+                                    for ny in ny0..ny1 {
+                                        let nrow = c_off + ny * it_w;
+                                        for nx in nx0..nx1 {
+                                            v_loc += self.it_host[nrow + nx];
+                                            d_loc += self.par_host[nrow + nx];
+                                        }
                                     }
-                                    d_sum += dd;
-                                    if dd > d_max {
-                                        d_max = dd;
+                                    v_loc /= cnt;
+                                    d_loc /= cnt;
+                                    if v_loc > v_max {
+                                        v_max = v_loc;
+                                    }
+                                    if d_loc > d_max {
+                                        d_max = d_loc;
                                     }
                                 }
                             }

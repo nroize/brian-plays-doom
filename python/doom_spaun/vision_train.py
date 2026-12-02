@@ -81,17 +81,25 @@ def build_dual_stream_model(c1: int, c2: int, c3: int, n_out: int = NUM_GT_SALIE
         @staticmethod
         def pool_foveated_complex(v, d):
             """Exact match to Rust `VisualCortex::readout_features` (`DSWGT004`):
-            crops y in [10%..84%] and concatenates [v_max(5*C), v_mean(5*C), d_max(5*C), d_mean(5*C)]."""
+            applies Hubel & Wiesel 3x3 local receptive-field averaging before column MAX
+            (suppresses single-neuron LIF shot noise while preserving small sprites!),
+            crops y in [10%..84%], and concatenates [v_max(5*C), v_mean(5*C), d_max(5*C), d_mean(5*C)]."""
+            import torch.nn.functional as F
+
             h, w = v.shape[-2], v.shape[-1]
             y0 = (h * 10) // 100
             y1 = min(h, max(y0 + 1, (h * 84) // 100))
+            v_rf = F.avg_pool2d(v, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+            d_rf = F.avg_pool2d(d, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+            vr_rf = v_rf[:, :, y0:y1, :]
+            dr_rf = d_rf[:, :, y0:y1, :]
             vr = v[:, :, y0:y1, :]
             dr = d[:, :, y0:y1, :]
             ranges = _fovea_col_ranges(w)
 
-            v_max = [vr[:, :, :, x0:x1].amax(dim=(2, 3)) for (x0, x1) in ranges]
+            v_max = [vr_rf[:, :, :, x0:x1].amax(dim=(2, 3)) for (x0, x1) in ranges]
             v_mean = [vr[:, :, :, x0:x1].mean(dim=(2, 3)) for (x0, x1) in ranges]
-            d_max = [dr[:, :, :, x0:x1].amax(dim=(2, 3)) for (x0, x1) in ranges]
+            d_max = [dr_rf[:, :, :, x0:x1].amax(dim=(2, 3)) for (x0, x1) in ranges]
             d_mean = [dr[:, :, :, x0:x1].mean(dim=(2, 3)) for (x0, x1) in ranges]
             return torch.cat(v_max + v_mean + d_max + d_mean, dim=1)
 
@@ -153,9 +161,13 @@ def export_rate_matched_weights(
     model.eval()
     layers = model.conv_layers()
     scales = [1.0] * len(layers)
-    calib_n = min(128, all_rgb.shape[0])
-    calib_rgb = all_rgb[:calib_n].to(device)
-    calib_d6 = all_d6[:calib_n].to(device)
+    n_tot = all_rgb.shape[0]
+    g = torch.Generator().manual_seed(12345)
+    perm_all = torch.randperm(n_tot, generator=g)
+    calib_n = min(192, n_tot)
+    calib_idx = perm_all[:calib_n]
+    calib_rgb = all_rgb[calib_idx].to(device)
+    calib_d6 = all_d6[calib_idx].to(device)
 
     def _safe_p995(t) -> float:
         flat = t.reshape(-1)
@@ -205,9 +217,8 @@ def export_rate_matched_weights(
 
             lif_feats.append(model.pool_foveated_complex(v, d).cpu())
 
-    f_lif = torch.cat(lif_feats, dim=0).to(device)
-    y_all = all_targets.to(device)
-    n_tot = f_lif.shape[0]
+    f_lif = torch.cat(lif_feats, dim=0)[perm_all].to(device)
+    y_all = all_targets[perm_all].to(device)
     n_val = max(1, n_tot // 6)
     f_tr, y_tr = f_lif[:-n_val], y_all[:-n_val]
     f_va, y_va = f_lif[-n_val:], y_all[-n_val:]
