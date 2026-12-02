@@ -313,10 +313,10 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             .min(1.0)
             .max(stall_level);
 
-        // Calibrated unbiased thresholds (DSWGT004 has ~0.01-0.05 background vs 0.50-0.95 true positives!)
-        let med_thresh = if health_norm < 0.70 { 0.32 } else { 0.48 };
+        // Calibrated thresholds for DSWGT004 (background medkit/key ~0.01-0.03 vs true pickups 0.20-0.85!)
+        let med_thresh = if health_norm < 0.70 { 0.15 } else { 0.18 };
         let med_eff = ((med_any - med_thresh).max(0.0) / (1.0 - med_thresh)).min(1.0);
-        let key_eff = ((ammo_key_any - 0.36).max(0.0) / 0.64).min(1.0);
+        let key_eff = ((ammo_key_any - 0.22).max(0.0) / 0.78).min(1.0);
         let pickup_eff = med_eff.max(0.90 * key_eff);
 
         // Foveated 5-column enemy detection:
@@ -362,13 +362,19 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         let interact_suppress = (1.0 - 0.68 * interact_eff).max(0.18);
         let scan_suppress = if open_arena_scan { 0.38 } else { 1.0 };
 
-        // 0: EXPLORE_FWD (threads open doorways smoothly via 5-col gap-seeking; strong open-hallway momentum!)
-        let open_corridor_bonus = if wall_blocked < 0.42 && stall_level < 0.15 { 0.22 } else { 0.0 };
+        // 0: EXPLORE_FWD (threads open doorways smoothly via 5-col gap-seeking; yields to Hippocampal
+        //    frontier turns whenever the spiking SSP visited map detects a revisited room!)
+        let in_revisited_area = hipp.novelty < 0.45;
+        let open_corridor_bonus = if wall_blocked < 0.42 && stall_level < 0.15 {
+            if in_revisited_area { 0.08 } else { 0.22 }
+        } else {
+            0.0
+        };
         let fwd_base = 0.70
             + open_corridor_bonus
             + 0.20 * (1.0 - wall_blocked)
             + 0.12 * pfc.explore.max(0.0)
-            + 0.12 * hipp.novelty;
+            + 0.16 * hipp.novelty;
         u[0] = fwd_base * wall_suppress * combat_suppress * item_suppress * interact_suppress * scan_suppress;
 
         // Strong turn commitment hysteresis while escaping dead-ends/walls prevents left/right ping-pong!
@@ -387,8 +393,14 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             0.0
         };
 
-        // Only pull hard into TURN_LEFT/TURN_RIGHT from Hippocampal frontier when corridor isn't wide open ahead
-        let frontier_turn_scale = if wall_blocked < 0.40 && stall_level < 0.15 { 0.14 } else { 0.28 };
+        // In novel corridors cruise straight; in revisited rooms follow the Hippocampal SSP unvisited frontier!
+        let frontier_turn_scale = if in_revisited_area {
+            0.52
+        } else if wall_blocked < 0.40 && stall_level < 0.15 {
+            0.14
+        } else {
+            0.30
+        };
 
         // 1: TURN_LEFT
         u[1] = 0.20

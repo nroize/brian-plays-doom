@@ -112,8 +112,11 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         match bg.selected_action {
             0 => {
                 // EXPLORE_FWD: cruise forward while threading open doorways via 5-col gap-seeking + SSP frontier!
+                // When the spiking Hippocampal visited map detects a revisited area (novelty < 0.45),
+                // steer strongly toward the unvisited SSP frontier to peel into side doorways!
+                let frontier_w = if hipp.novelty < 0.45 { 0.62 } else { 0.30 };
                 d[0] = 0.92;
-                d[2] = (0.72 * vis.gap_steer_hint() + 0.30 * hipp.explore_turn_hint).clamp(-0.82, 0.82);
+                d[2] = (0.72 * vis.gap_steer_hint() + frontier_w * hipp.explore_turn_hint).clamp(-0.85, 0.85);
                 d[4] = if vis.wall_center() > 0.56 || vis.door_fovea() > 0.38 {
                     0.90 * use_pulse
                 } else {
