@@ -99,9 +99,12 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         obs_forward_vel: f32,
         obs_turn_vel_deg: f32,
         stall_level: f32,
+        advance_phase: bool,
     ) -> Result<()> {
         // Channel mapping: [0: fwd, 1: strafe, 2: turn (+left/-right), 3: attack, 4: use]
-        self.use_pulse_phase = self.use_pulse_phase.wrapping_add(1);
+        if advance_phase {
+            self.use_pulse_phase = self.use_pulse_phase.wrapping_add(1);
+        }
         // DOOM's BT_USE is edge-triggered: pulsing ON/OFF ensures doors, switches & exits trigger cleanly!
         let use_pulse = if (self.use_pulse_phase % 4) < 2 { 1.0 } else { 0.0 };
 
@@ -140,13 +143,13 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
                 d[2] = (1.15 * vis.enemy_aim_err()).clamp(-0.80, 0.80);
             }
             5 => {
-                // ENGAGE_FIRE: precision foveated visual-oculomotor servoing + crosshair-locked firing!
+                // ENGAGE_FIRE: Superior Colliculus WTA saccade onto ±6° crosshair fovea + crosshair-locked shooting!
                 let aim_err = vis.enemy_aim_err();
-                let locked = vis.enemy_fovea() > 0.26
-                    || (vis.enemy_any() > 0.38 && aim_err.abs() < 0.20);
-                // Advance down open corridors unless already very close to target/wall
-                d[0] = if vis.wall_center() < 0.46 && vis.enemy_fovea() < 0.68 {
-                    0.52
+                // NEVER fire blindly into empty space between flanking enemies — require true fovea lock!
+                let locked = vis.enemy_fovea() > 0.20;
+                // Hold ground for 1-2 frames while snapping crosshair onto target; advance gently once locked
+                d[0] = if locked && vis.wall_center() < 0.44 && vis.enemy_fovea() < 0.68 {
+                    0.46
                 } else {
                     0.0
                 };
@@ -154,18 +157,22 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
                 let open_l = 1.0 - vis.wall_left();
                 let open_r = 1.0 - vis.wall_right();
                 let dodge_dir = if ((self.use_pulse_phase / 18) & 1) == 0 { 1.0 } else { -1.0 };
-                if locked && open_l.max(open_r) > 0.45 {
-                    d[1] = if dodge_dir > 0.0 && open_r > 0.45 {
-                        0.62
-                    } else if open_l > 0.45 {
-                        -0.62
+                if locked && open_l.max(open_r) > 0.35 {
+                    d[1] = if dodge_dir > 0.0 && open_r > 0.35 {
+                        0.70
+                    } else if open_l > 0.35 {
+                        -0.70
                     } else {
                         0.0
                     };
                 }
-                // Proportional analog foveated yaw straight onto the ±6° crosshair!
-                d[2] = (1.25 * aim_err).clamp(-1.0, 1.0);
-                // ONLY pull the trigger when crosshair is locked on the enemy!
+                // Crisp analog foveated saccade when acquiring, gentle micro-tracking when locked!
+                d[2] = if locked {
+                    (0.90 * aim_err).clamp(-0.55, 0.55)
+                } else {
+                    (1.15 * aim_err).clamp(-1.0, 1.0)
+                };
+                // ONLY pull the trigger when target is actually on the ±6° crosshair fovea!
                 d[3] = if locked { 1.0 } else { 0.0 };
             }
             6 => {
@@ -206,27 +213,29 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
             _ => {}
         }
 
-        // Stall-gated, homeostatically damped Cerebellar motor-tracking PES error:
-        // NEVER integrate forward tracking error during wall collision (prevents jamming into walls!)
-        let mut cereb_cur = [0.0_f32; NUM_MOTOR_CHANNELS];
-        backend.download_vec(&self.cereb_filt, &mut cereb_cur)?;
+        if advance_phase {
+            // Stall-gated, homeostatically damped Cerebellar motor-tracking PES error:
+            // NEVER integrate forward tracking error during wall collision (prevents jamming into walls!)
+            let mut cereb_cur = [0.0_f32; NUM_MOTOR_CHANNELS];
+            backend.download_vec(&self.cereb_filt, &mut cereb_cur)?;
 
-        let obs_fwd_norm = (obs_forward_vel / 14.0).clamp(-1.0, 1.0);
-        let obs_turn_norm = (obs_turn_vel_deg / MAX_TURN_DEG).clamp(-1.0, 1.0);
-        let mut err = [0.0_f32; NUM_MOTOR_CHANNELS];
-        if stall_level < 0.15 {
-            err[0] = (obs_fwd_norm - self.prev_desired[0] + 0.25 * cereb_cur[0]).clamp(-0.8, 0.8);
-            err[2] = (obs_turn_norm - self.prev_desired[2] + 0.25 * cereb_cur[2]).clamp(-0.8, 0.8);
-        } else {
-            // While stalled against a wall, gently decay cerebellar bias back to 0!
-            for ch in 0..NUM_MOTOR_CHANNELS {
-                err[ch] = (0.40 * cereb_cur[ch]).clamp(-0.8, 0.8);
+            let obs_fwd_norm = (obs_forward_vel / 14.0).clamp(-1.0, 1.0);
+            let obs_turn_norm = (obs_turn_vel_deg / MAX_TURN_DEG).clamp(-1.0, 1.0);
+            let mut err = [0.0_f32; NUM_MOTOR_CHANNELS];
+            if stall_level < 0.15 {
+                err[0] = (obs_fwd_norm - self.prev_desired[0] + 0.25 * cereb_cur[0]).clamp(-0.8, 0.8);
+                err[2] = (obs_turn_norm - self.prev_desired[2] + 0.25 * cereb_cur[2]).clamp(-0.8, 0.8);
+            } else {
+                // While stalled against a wall, gently decay cerebellar bias back to 0!
+                for ch in 0..NUM_MOTOR_CHANNELS {
+                    err[ch] = (0.40 * cereb_cur[ch]).clamp(-0.8, 0.8);
+                }
             }
+            backend.upload_vec(&mut self.cereb_err, &err)?;
         }
 
         self.prev_desired = d;
         backend.upload_vec(&mut self.desired_in, &d)?;
-        backend.upload_vec(&mut self.cereb_err, &err)?;
         Ok(())
     }
 

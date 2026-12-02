@@ -320,15 +320,20 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         let pickup_eff = med_eff.max(0.90 * key_eff);
 
         // Foveated 5-column enemy detection:
-        //   - Central cone [near_L, fovea, near_R] -> ENGAGE_FIRE servos crosshair onto ±6° fovea & fires!
-        //   - Far periphery [far_L, far_R] -> TURN_LEFT / TURN_RIGHT snaps fast toward flankers!
-        let enemy_fovea_eff = ((vis.enemy_fovea() - 0.24).max(0.0) / 0.50).min(1.0);
-        let enemy_near_l = ((vis.enemy[1] - 0.26).max(0.0) / 0.50).min(1.0);
-        let enemy_near_r = ((vis.enemy[3] - 0.26).max(0.0) / 0.50).min(1.0);
-        let enemy_far_l = ((vis.enemy[0] - 0.28).max(0.0) / 0.50).min(1.0);
-        let enemy_far_r = ((vis.enemy[4] - 0.28).max(0.0) / 0.50).min(1.0);
-        let enemy_cone_eff = enemy_fovea_eff.max(0.88 * enemy_near_l).max(0.88 * enemy_near_r);
-        let enemy_eff = enemy_cone_eff.max(enemy_far_l).max(enemy_far_r);
+        //   - ANY visible enemy (> 0.22) drives ENGAGE_FIRE directly! Inside ENGAGE_FIRE, Superior
+        //     Colliculus WTA snaps ±16°/frame straight onto the strongest enemy with ZERO action-switch lag,
+        //     holds fire until fovea-locked, then fires while dodge-strafing!
+        let enemy_fovea_eff = ((vis.enemy_fovea() - 0.19).max(0.0) / 0.48).min(1.0);
+        let enemy_near_l = ((vis.enemy[1] - 0.22).max(0.0) / 0.48).min(1.0);
+        let enemy_near_r = ((vis.enemy[3] - 0.22).max(0.0) / 0.48).min(1.0);
+        let enemy_far_l = ((vis.enemy[0] - 0.24).max(0.0) / 0.48).min(1.0);
+        let enemy_far_r = ((vis.enemy[4] - 0.24).max(0.0) / 0.48).min(1.0);
+        let enemy_cone_eff = enemy_fovea_eff
+            .max(0.92 * enemy_near_l)
+            .max(0.92 * enemy_near_r)
+            .max(0.84 * enemy_far_l)
+            .max(0.84 * enemy_far_r);
+        let enemy_eff = enemy_cone_eff;
 
         // Physical doors/switches ONLY when reasonably close (wall_blocked > 0.30) so open hallways never stall!
         let door_close_gate = if wall_blocked > 0.30 || vis.door_fovea() > 0.55 { 1.0 } else { 0.25 };
@@ -339,65 +344,66 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         let interact_eff = exit_eff.max(0.85 * door_eff);
 
         self.scan_phase = self.scan_phase.wrapping_add(1);
-        // In wide-open armed arenas (like defend_the_center) with no visible enemy, sweep 360° smoothly
+        // ONLY sweep 360° in truly open circular arenas (like defend_the_center) where ALL 5 columns
+        // are far from walls (< 0.18) — never interrupt hallway navigation in E1M1/MAP01!
+        let wall_max_all = vis.wall.iter().copied().fold(0.0_f32, f32::max);
         let open_arena_scan = has_ammo > 0.5
             && enemy_eff < 0.08
-            && wall_blocked < 0.26
+            && wall_max_all < 0.18
             && interact_eff < 0.15
-            && (self.scan_phase % 36) < 16;
-        let scan_boost = if open_arena_scan { 0.66 } else { 0.0 };
+            && (self.scan_phase % 32) < 18;
+        let scan_boost = if open_arena_scan { 0.72 } else { 0.0 };
 
         let mut u = [0.18_f32; NUM_ACTIONS];
 
-        let combat_suppress = (1.0 - 0.88 * enemy_eff * has_ammo).max(0.08);
-        let wall_suppress = (1.0 - 0.90 * wall_turn_drive).max(0.08);
+        let combat_suppress = (1.0 - 0.90 * enemy_eff * has_ammo).max(0.06);
+        let wall_suppress = (1.0 - 0.92 * wall_turn_drive).max(0.08);
         let item_suppress = (1.0 - 0.68 * pickup_eff).max(0.18);
         let interact_suppress = (1.0 - 0.68 * interact_eff).max(0.18);
-        let scan_suppress = if open_arena_scan { 0.42 } else { 1.0 };
+        let scan_suppress = if open_arena_scan { 0.38 } else { 1.0 };
 
-        // 0: EXPLORE_FWD (threads open doorways smoothly via 5-col gap-seeking; yields decisively to combat/walls)
-        let fwd_base = 0.68
+        // 0: EXPLORE_FWD (threads open doorways smoothly via 5-col gap-seeking; strong open-hallway momentum!)
+        let open_corridor_bonus = if wall_blocked < 0.42 && stall_level < 0.15 { 0.22 } else { 0.0 };
+        let fwd_base = 0.70
+            + open_corridor_bonus
             + 0.20 * (1.0 - wall_blocked)
             + 0.12 * pfc.explore.max(0.0)
             + 0.12 * hipp.novelty;
         u[0] = fwd_base * wall_suppress * combat_suppress * item_suppress * interact_suppress * scan_suppress;
 
         // Strong turn commitment hysteresis while escaping dead-ends/walls prevents left/right ping-pong!
-        let commit_l = if self.last_selected == 1 && wall_turn_drive > 0.08 {
-            0.40
+        let commit_l = if self.last_selected == 1 && (wall_turn_drive > 0.06 || wall_blocked > 0.44) {
+            0.46
         } else if turn_bias_sign > 0.0 {
             0.16 * wall_turn_drive
         } else {
             0.0
         };
-        let commit_r = if self.last_selected == 2 && wall_turn_drive > 0.08 {
-            0.40
+        let commit_r = if self.last_selected == 2 && (wall_turn_drive > 0.06 || wall_blocked > 0.44) {
+            0.46
         } else if turn_bias_sign <= 0.0 {
             0.16 * wall_turn_drive
         } else {
             0.0
         };
 
-        // Far-peripheral flanker snap turns (when enemy is >24° off-center and NOT yet in central cone)
-        let snap_left = (enemy_far_l - 0.80 * enemy_cone_eff).max(0.0);
-        let snap_right = (enemy_far_r - 0.80 * enemy_cone_eff).max(0.0);
+        // Only pull hard into TURN_LEFT/TURN_RIGHT from Hippocampal frontier when corridor isn't wide open ahead
+        let frontier_turn_scale = if wall_blocked < 0.40 && stall_level < 0.15 { 0.14 } else { 0.28 };
 
         // 1: TURN_LEFT
         u[1] = 0.20
-            + 0.92 * wall_turn_drive * (0.30 + 0.70 * open_left)
+            + 0.94 * wall_turn_drive * (0.30 + 0.70 * open_left)
             + commit_l
             + (if turn_bias_sign > 0.0 { scan_boost } else { 0.0 })
-            + 0.26 * hipp.explore_turn_hint.max(0.0)
-            + 1.15 * snap_left * has_ammo
+            + frontier_turn_scale * hipp.explore_turn_hint.max(0.0)
             + 0.35 * vis.medkit_aim_err().max(0.0) * med_eff;
 
         // 2: TURN_RIGHT
         u[2] = 0.20
-            + 0.92 * wall_turn_drive * (0.30 + 0.70 * open_right)
+            + 0.94 * wall_turn_drive * (0.30 + 0.70 * open_right)
             + commit_r
             + (if turn_bias_sign <= 0.0 { scan_boost } else { 0.0 })
-            + 0.26 * (-hipp.explore_turn_hint).max(0.0)
-            + 1.15 * snap_right * has_ammo
+            + frontier_turn_scale * (-hipp.explore_turn_hint).max(0.0)
             + 0.35 * (-vis.medkit_aim_err()).max(0.0) * med_eff;
 
         // 3: STRAFE_LEFT (used sparingly when enemy is flanking without ammo)
@@ -405,9 +411,9 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         // 4: STRAFE_RIGHT
         u[4] = 0.16 + 0.20 * enemy_eff * open_right * (1.0 - has_ammo) + 0.12 * vis.motion_left;
 
-        // 5: ENGAGE_FIRE (wins whenever an enemy is in the central cone [near_L, fovea, near_R] & ammo > 0;
-        //    Motor Cortex servos continuously onto ±6° fovea and pulls trigger ONLY when locked on!)
-        u[5] = 0.18 + (1.22 * enemy_cone_eff + 0.16 * pfc.engage.max(0.0) * enemy_eff) * has_ammo;
+        // 5: ENGAGE_FIRE (wins immediately for ANY detected enemy & ammo > 0; Superior Colliculus WTA
+        //    snaps ±16°/frame straight onto the strongest enemy and fires ONLY when fovea-locked!)
+        u[5] = 0.18 + (1.28 * enemy_cone_eff + 0.16 * pfc.engage.max(0.0) * enemy_eff) * has_ammo;
 
         // 6: SEEK_MEDKIT (pursues medkits, armor vests, keycards & ammo pickups!)
         let med_urgency = 1.0 + 0.45 * (1.0 - health_norm);

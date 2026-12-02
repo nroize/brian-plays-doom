@@ -599,13 +599,13 @@ class VizDoomEnv:
                     is_ammo_key = name in self.AMMO_KEY_NAMES
                     if not (is_enemy or is_med or is_ammo_key):
                         continue
-                    # Ignore tiny 1-2px distant specks that aren't visually distinguishable
+                    # Ignore tiny 1-3px sub-pixel specks; give visible distant enemies strong [0.70..1.0] supervision
                     if lb.width < 4 or lb.height < 5:
                         continue
                     u_c = (lb.x + 0.5 * lb.width) / max(float(w), 1.0)
                     u_lo = lb.x / max(float(w), 1.0)
                     u_hi = (lb.x + lb.width) / max(float(w), 1.0)
-                    strength = float(np.clip(0.45 + 0.55 * (lb.height / max(h * 0.36, 1.0)), 0.45, 1.0))
+                    strength = float(np.clip(0.70 + 0.30 * (lb.height / max(h * 0.32, 1.0)), 0.70, 1.0))
                     base = 0 if is_enemy else (5 if is_med else 10)
                     z_c = foveated_zone_from_u(u_c)
                     gt[base + z_c] = max(gt[base + z_c], strength)

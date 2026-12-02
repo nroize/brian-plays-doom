@@ -81,16 +81,19 @@ def build_dual_stream_model(c1: int, c2: int, c3: int, n_out: int = NUM_GT_SALIE
         @staticmethod
         def pool_foveated_complex(v, d):
             """Exact match to Rust `VisualCortex::readout_features` (`DSWGT004`):
-            applies Hubel & Wiesel 3x3 local receptive-field averaging before column MAX
-            (suppresses single-neuron LIF shot noise while preserving small sprites!),
+            applies Hubel & Wiesel 2x2 local receptive-field averaging before column MAX
+            (suppresses single-neuron LIF shot noise while preserving small 8x12 distant sprites!),
             crops y in [10%..84%], and concatenates [v_max(5*C), v_mean(5*C), d_max(5*C), d_mean(5*C)]."""
             import torch.nn.functional as F
 
             h, w = v.shape[-2], v.shape[-1]
             y0 = (h * 10) // 100
             y1 = min(h, max(y0 + 1, (h * 84) // 100))
-            v_rf = F.avg_pool2d(v, kernel_size=3, stride=1, padding=1, count_include_pad=False)
-            d_rf = F.avg_pool2d(d, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+            if h >= 2 and w >= 2:
+                v_rf = F.avg_pool2d(F.pad(v, (0, 1, 0, 1), mode="replicate"), kernel_size=2, stride=1)
+                d_rf = F.avg_pool2d(F.pad(d, (0, 1, 0, 1), mode="replicate"), kernel_size=2, stride=1)
+            else:
+                v_rf, d_rf = v, d
             vr_rf = v_rf[:, :, y0:y1, :]
             dr_rf = d_rf[:, :, y0:y1, :]
             vr = v[:, :, y0:y1, :]
@@ -234,16 +237,21 @@ def export_rate_matched_weights(
     f_tr, y_tr = f_lif[:-n_val], y_all[:-n_val]
     f_va, y_va = f_lif[-n_val:], y_all[-n_val:]
 
-    # Unbiased readout calibration (`pos_weight = 1.0`!) so negative walls predict ~0.01-0.04 instead of 0.35!
+    # Balanced readout calibration: gentle pos_weight (1.6) preserves distant small enemies & pickups
+    # while keeping background false positives < 0.05!
     n_out = y_all.shape[1]
+    ro_pos_w = torch.tensor(
+        [1.6] * 5 + [1.8] * 5 + [1.8] * 5 + [1.6] * 5 + [2.0] * 5 + [1.0] * 5,
+        device=device,
+    )
     readout = nn.Linear(f_lif.shape[1], n_out).to(device)
-    opt = torch.optim.AdamW(readout.parameters(), lr=2.5e-2, weight_decay=3e-3)
-    for _ in range(320):
+    opt = torch.optim.AdamW(readout.parameters(), lr=2.5e-2, weight_decay=2.5e-3)
+    for _ in range(360):
         opt.zero_grad()
         logits = readout(f_tr)
         loss = (
-            F.binary_cross_entropy_with_logits(logits, y_tr) * 0.55
-            + F.mse_loss(torch.sigmoid(logits), y_tr) * 1.50
+            F.binary_cross_entropy_with_logits(logits, y_tr, pos_weight=ro_pos_w) * 0.65
+            + F.mse_loss(torch.sigmoid(logits), y_tr) * 1.00
         )
         loss.backward()
         opt.step()

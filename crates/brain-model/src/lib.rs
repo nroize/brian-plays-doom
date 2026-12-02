@@ -400,7 +400,6 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             locked_door_suppress,
             has_landmark_memory,
         )?;
-        let active_motor_action = self.last_bg.selected_action;
         self.motor.update_frame_inputs(
             &self.backend,
             &self.last_bg,
@@ -409,13 +408,20 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             meta.forward_vel,
             meta.turn_vel_deg,
             self.stall_counter,
+            true,
         )?;
 
-        // 3. Run `ticks` inner dt = 1 ms spiking integration steps across all 5 regions
-        //    wrapped in ONE batched GPU frame (zero host-device sync inside the loop!).
+        // 3. Biologically realistic two-phase cortico-striatal-thalamo-cortical frame integration:
+        //    Phase A (~10-14 ms): Visual Cortex, Hippocampus, PFC, and Basal Ganglia WTA settle.
+        //    Mid-frame thalamic gate (~40-byte readout): immediately relays the newly settled BG
+        //    action to Motor Cortex & Cerebellum (eliminating the 1-frame action-motor lag!).
+        //    Phase B (~10-15 ms): Motor Cortex & Cerebellum execute the current frame's action!
+        let half_ticks = (ticks / 2).max(1);
+        let rem_ticks = ticks.saturating_sub(half_ticks);
+
         self.backend.begin_frame()?;
-        let loop_res = (|| -> Result<()> {
-            for _ in 0..ticks {
+        let phase_a_res = (|| -> Result<()> {
+            for _ in 0..half_ticks {
                 self.visual.step_tick(&self.backend, dt)?;
                 self.hippocampus.step_tick(&self.backend, dt)?;
                 self.pfc.step_tick(&self.backend, dt)?;
@@ -424,9 +430,39 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             }
             Ok(())
         })();
-        let flush_res = self.backend.flush_frame();
-        loop_res?;
-        flush_res?;
+        let flush_a_res = self.backend.flush_frame();
+        phase_a_res?;
+        flush_a_res?;
+
+        // Mid-frame thalamic action relay -> Motor Cortex executes THIS frame's selected action!
+        let mid_bg = self.basal_ganglia.readout_decision(&self.backend)?;
+        let active_motor_action = mid_bg.selected_action;
+        if rem_ticks > 0 {
+            self.motor.update_frame_inputs(
+                &self.backend,
+                &mid_bg,
+                &eff_vis,
+                &self.last_hipp,
+                meta.forward_vel,
+                meta.turn_vel_deg,
+                self.stall_counter,
+                false,
+            )?;
+            self.backend.begin_frame()?;
+            let phase_b_res = (|| -> Result<()> {
+                for _ in 0..rem_ticks {
+                    self.visual.step_tick(&self.backend, dt)?;
+                    self.hippocampus.step_tick(&self.backend, dt)?;
+                    self.pfc.step_tick(&self.backend, dt)?;
+                    self.basal_ganglia.step_tick(&self.backend, dt)?;
+                    self.motor.step_tick(&self.backend, dt)?;
+                }
+                Ok(())
+            })();
+            let flush_b_res = self.backend.flush_frame();
+            phase_b_res?;
+            flush_b_res?;
+        }
 
         // 4. Coarse 35 Hz telemetry & cortical readouts (single sync point per DOOM frame)
         let mut frame_spikes = 0u64;

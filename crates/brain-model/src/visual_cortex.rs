@@ -33,6 +33,38 @@ pub struct VisualFeatures {
     pub brightness: f32,
 }
 
+/// Superior Colliculus Winner-Take-All (WTA) saccadic target selection across 5 foveated columns.
+/// Unlike linear subtraction (`near_L - near_R`), WTA never cancels two symmetric flanking targets
+/// into the empty space between them: it locks onto the single strongest target and brings it straight
+/// onto the ±6° crosshair fovea (`+` = turn left, `-` = turn right).
+#[inline]
+fn foveated_wta_aim_err(v: &[f32; NUM_FOVEA_ZONES]) -> f32 {
+    const COL_POS: [f32; NUM_FOVEA_ZONES] = [1.0, 0.52, 0.0, -0.52, -1.0];
+    let max_v = v.iter().copied().fold(0.0_f32, f32::max);
+    if max_v < 0.10 {
+        return 0.0;
+    }
+    if v[2] >= 0.20 && v[2] >= 0.62 * max_v {
+        return (0.28 * (v[1] - v[3])).clamp(-0.35, 0.35);
+    }
+    let mut best_z = 2usize;
+    let mut best_score = -1.0_f32;
+    for (z, &val) in v.iter().enumerate() {
+        let center_bonus = match z {
+            2 => 0.05,
+            1 | 3 => 0.025,
+            _ => 0.0,
+        };
+        let score = val + center_bonus;
+        if score > best_score {
+            best_score = score;
+            best_z = z;
+        }
+    }
+    let gain = (max_v / 0.45).clamp(0.65, 1.0);
+    (COL_POS[best_z] * gain).clamp(-1.0, 1.0)
+}
+
 impl VisualFeatures {
     // Convenience coarse helpers for 3-zone consumers (Hippocampus / PFC / BG)
     #[inline]
@@ -51,13 +83,10 @@ impl VisualFeatures {
     pub fn enemy_any(&self) -> f32 {
         self.enemy.iter().copied().fold(0.0_f32, f32::max)
     }
-    /// Continuous foveated enemy aiming error in `[-1, 1]` (`+` = turn left, `-` = turn right).
+    /// Superior Colliculus WTA enemy aiming error in `[-1, 1]` (`+` = turn left, `-` = turn right).
     #[inline]
     pub fn enemy_aim_err(&self) -> f32 {
-        let far = self.enemy[0] - self.enemy[4];
-        let near = self.enemy[1] - self.enemy[3];
-        // When near_L or near_R dominates, produce a crisp fine saccade directly onto the ±6° fovea!
-        (1.0 * far + 0.55 * near).clamp(-1.0, 1.0)
+        foveated_wta_aim_err(&self.enemy)
     }
 
     #[inline]
@@ -78,7 +107,7 @@ impl VisualFeatures {
     }
     #[inline]
     pub fn medkit_aim_err(&self) -> f32 {
-        ((self.medkit[0] - self.medkit[4]) + 0.55 * (self.medkit[1] - self.medkit[3])).clamp(-1.0, 1.0)
+        foveated_wta_aim_err(&self.medkit)
     }
 
     #[inline]
@@ -95,8 +124,7 @@ impl VisualFeatures {
     }
     #[inline]
     pub fn ammo_key_aim_err(&self) -> f32 {
-        ((self.ammo_key[0] - self.ammo_key[4]) + 0.55 * (self.ammo_key[1] - self.ammo_key[3]))
-            .clamp(-1.0, 1.0)
+        foveated_wta_aim_err(&self.ammo_key)
     }
 
     #[inline]
@@ -117,9 +145,7 @@ impl VisualFeatures {
     }
     #[inline]
     pub fn door_aim_err(&self) -> f32 {
-        ((self.door_switch[0] - self.door_switch[4])
-            + 0.55 * (self.door_switch[1] - self.door_switch[3]))
-            .clamp(-1.0, 1.0)
+        foveated_wta_aim_err(&self.door_switch)
     }
 
     #[inline]
@@ -140,8 +166,7 @@ impl VisualFeatures {
     }
     #[inline]
     pub fn exit_aim_err(&self) -> f32 {
-        ((self.exit_goal[0] - self.exit_goal[4]) + 0.55 * (self.exit_goal[1] - self.exit_goal[3]))
-            .clamp(-1.0, 1.0)
+        foveated_wta_aim_err(&self.exit_goal)
     }
 
     #[inline]
@@ -581,27 +606,26 @@ impl<B: ComputeBackend> VisualCortex<B> {
                             let mut d_max = 0.0_f32;
                             for y in y0..y1 {
                                 let row = c_off + y * it_w;
-                                let ny0 = y.saturating_sub(1);
-                                let ny1 = (y + 2).min(it_h);
+                                let y_next = (y + 1).min(it_h - 1);
+                                let nrow = c_off + y_next * it_w;
                                 for x in x0..x1 {
-                                    v_sum += self.it_host[row + x];
-                                    d_sum += self.par_host[row + x];
-                                    // Hubel & Wiesel 3x3 local receptive field average (exact match to PyTorch
-                                    // `F.avg_pool2d(..., kernel_size=3, stride=1, padding=1, count_include_pad=False)`)
-                                    let nx0 = x.saturating_sub(1);
-                                    let nx1 = (x + 2).min(it_w);
-                                    let mut v_loc = 0.0_f32;
-                                    let mut d_loc = 0.0_f32;
-                                    let cnt = ((ny1 - ny0) * (nx1 - nx0)) as f32;
-                                    for ny in ny0..ny1 {
-                                        let nrow = c_off + ny * it_w;
-                                        for nx in nx0..nx1 {
-                                            v_loc += self.it_host[nrow + nx];
-                                            d_loc += self.par_host[nrow + nx];
-                                        }
-                                    }
-                                    v_loc /= cnt;
-                                    d_loc /= cnt;
+                                    let vv00 = self.it_host[row + x];
+                                    let dd00 = self.par_host[row + x];
+                                    v_sum += vv00;
+                                    d_sum += dd00;
+                                    // Hubel & Wiesel 2x2 local receptive field average (exact match to PyTorch
+                                    // `F.avg_pool2d(F.pad(..., (0,1,0,1), mode="replicate"), 2, 1)`)
+                                    let x_next = (x + 1).min(it_w - 1);
+                                    let v_loc = 0.25
+                                        * (vv00
+                                            + self.it_host[row + x_next]
+                                            + self.it_host[nrow + x]
+                                            + self.it_host[nrow + x_next]);
+                                    let d_loc = 0.25
+                                        * (dd00
+                                            + self.par_host[row + x_next]
+                                            + self.par_host[nrow + x]
+                                            + self.par_host[nrow + x_next]);
                                     if v_loc > v_max {
                                         v_max = v_loc;
                                     }
