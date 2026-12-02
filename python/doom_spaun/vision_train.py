@@ -472,4 +472,18 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    import os
+    import sys
+
     main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Work around Windows ROCm PyTorch DllMain teardown hang on process exit
+    if sys.platform == "win32":
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                os._exit(0)
+        except Exception:
+            pass

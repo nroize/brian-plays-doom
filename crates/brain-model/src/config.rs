@@ -514,7 +514,7 @@ impl ScaleConfig {
         }
 
         // Scale-invariant effective TD(lambda) learning rate across tiny -> dev -> realtime -> flex!
-        let critic_lr = 1.2e-4 * (self.bg_critic_groups_per_pair.max(1) as f32);
+        let critic_lr = 2.5e-5 * (self.bg_critic_groups_per_pair.max(1) as f32);
         out.push(SlabSpec {
             name: "bg_value_critic".into(),
             n_logical_dims: NUM_CRITIC_PAIRS,

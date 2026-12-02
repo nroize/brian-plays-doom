@@ -257,7 +257,7 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         // PES sign convention: delta_d = -lr * err * pre_filtered => err = -td_error gives +td_error * e_i(t)!
         let mut c_err = [0.0_f32; NUM_CRITIC_PAIRS];
         for k in 0..NUM_CRITIC_PAIRS {
-            c_err[k] = (-td_error + 0.02 * critic_cur[k]).clamp(-1.5, 1.5);
+            c_err[k] = (-td_error + 0.08 * critic_cur[k]).clamp(-1.5, 1.5);
         }
         backend.upload_vec(&mut self.critic_err, &c_err)?;
 

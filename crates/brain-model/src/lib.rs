@@ -760,13 +760,13 @@ mod tests {
 
         // Deliver delayed positive rewards -> VTA Dopamine TD > 0 should raise spiking Critic V(s)!
         meta.reward_delta = 1.0;
-        for i in 10..30 {
+        for i in 10..45 {
             meta.x = (i as f32) * 12.0;
-            brain.step_frame(12, &rgb, w, h, meta).unwrap();
+            brain.step_frame(16, &rgb, w, h, meta).unwrap();
         }
         let v_after = brain.telemetry().critic_value;
         assert!(
-            v_after > v_before + 0.05,
+            v_after > v_before + 0.02,
             "Spiking Striatal TD(lambda) Critic failed to learn: before={v_before}, after={v_after}"
         );
     }

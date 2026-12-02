@@ -173,11 +173,11 @@ if (-not $SkipPython) {
         if ($InstallPyTorchRocm) {
             Write-Host "Installing PyTorch for Windows ROCm (falling back to CPU wheel if unavailable)..." -ForegroundColor Yellow
             try {
-                uv pip install --python $PyBin `
-                    "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl" `
-                    torchvision
+                uv pip install --python $PyBin --reinstall `
+                    --find-links "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/" `
+                    "rocm[libraries]==7.2.1" "torch==2.9.1+rocm7.2.1"
             } catch {
-                Write-Warning "AMD ROCm wheel URL unreachable; installing standard PyTorch instead."
+                Write-Warning "AMD ROCm wheel index unreachable; installing standard PyTorch instead."
                 uv pip install --python $PyBin torch
             }
         } else {
