@@ -84,48 +84,48 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         let mut d = [0.0_f32; NUM_MOTOR_CHANNELS];
         match bg.selected_action {
             0 => {
-                // EXPLORE_FWD
-                d[0] = 0.85;
-                d[2] = (0.35 * (vis.wall_right - vis.wall_left) + 0.30 * hipp.explore_turn_hint)
-                    .clamp(-0.6, 0.6);
-                d[4] = if vis.wall_center > 0.72 { 0.8 } else { 0.0 };
+                // EXPLORE_FWD: cruise forward while smoothly steering toward open doorways & novel regions
+                d[0] = 0.90;
+                d[2] = (0.65 * (vis.wall_right - vis.wall_left) + 0.35 * hipp.explore_turn_hint)
+                    .clamp(-0.75, 0.75);
+                d[4] = if vis.wall_center > 0.78 { 0.85 } else { 0.0 };
             }
             1 => {
-                // TURN_LEFT
-                d[0] = 0.25;
-                d[2] = 0.80;
+                // TURN_LEFT: decisive pivot left (slow forward crawl only if path is somewhat open)
+                d[0] = if vis.wall_center > 0.45 { 0.0 } else { 0.25 };
+                d[2] = 0.92;
             }
             2 => {
-                // TURN_RIGHT
-                d[0] = 0.25;
-                d[2] = -0.80;
+                // TURN_RIGHT: decisive pivot right
+                d[0] = if vis.wall_center > 0.45 { 0.0 } else { 0.25 };
+                d[2] = -0.92;
             }
             3 => {
                 // STRAFE_LEFT
                 d[0] = 0.20;
                 d[1] = -0.85;
-                d[2] = (vis.enemy_left - vis.enemy_right).clamp(-0.5, 0.5);
+                d[2] = (1.1 * (vis.enemy_left - vis.enemy_right)).clamp(-0.7, 0.7);
             }
             4 => {
                 // STRAFE_RIGHT
                 d[0] = 0.20;
                 d[1] = 0.85;
-                d[2] = (vis.enemy_left - vis.enemy_right).clamp(-0.5, 0.5);
+                d[2] = (1.1 * (vis.enemy_left - vis.enemy_right)).clamp(-0.7, 0.7);
             }
             5 => {
-                // ENGAGE_FIRE
-                d[0] = 0.15;
-                d[2] = (vis.enemy_left - vis.enemy_right).clamp(-0.7, 0.7);
-                d[3] = 0.95;
+                // ENGAGE_FIRE: push briskly down open corridors while tracking target & firing continuously!
+                d[0] = if vis.wall_center < 0.56 { 0.72 } else { 0.0 };
+                d[2] = (1.55 * (vis.enemy_left - vis.enemy_right)).clamp(-0.90, 0.90);
+                d[3] = 1.0;
             }
             6 => {
-                // SEEK_MEDKIT
-                d[0] = 0.80;
-                let vis_steer = vis.medkit_left - vis.medkit_right;
+                // SEEK_MEDKIT / ARMOR VEST: drive directly toward sighted or memorized pickup!
+                d[0] = 0.92;
+                let vis_steer = 1.2 * (vis.medkit_left - vis.medkit_right);
                 d[2] = if vis_steer.abs() > 0.05 {
-                    vis_steer.clamp(-0.8, 0.8)
+                    vis_steer.clamp(-0.85, 0.85)
                 } else {
-                    hipp.medkit_turn_hint.clamp(-0.8, 0.8)
+                    hipp.medkit_turn_hint.clamp(-0.85, 0.85)
                 };
             }
             7 => {
@@ -150,18 +150,16 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         Ok(())
     }
 
-    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<u64> {
-        let mut spikes = 0u64;
-
+    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<()> {
         // Cerebellum adaptive forward/error compensation + live PES update
-        spikes += backend.encode_lif_and_decode(
+        backend.encode_lif_and_decode(
             &mut self.cerebellum,
             &self.desired_in,
             &mut self.cereb_dec,
             dt,
         )?;
         backend.lowpass_step(&mut self.cereb_filt, &self.cereb_dec, 0.015, dt)?;
-        self.last_pes_delta = backend.pes_update_inplace(
+        backend.pes_update_inplace(
             &mut self.cerebellum,
             &self.cereb_err,
             self.cereb_lr,
@@ -172,14 +170,22 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         backend.axpby_vec(&mut self.motor_in, 1.0, &self.desired_in, 0.0)?;
         backend.axpby_vec(&mut self.motor_in, 0.35, &self.cereb_filt, 1.0)?;
 
-        spikes += backend.encode_lif_and_decode(
+        backend.encode_lif_and_decode(
             &mut self.motor_cortex,
             &self.motor_in,
             &mut self.motor_dec,
             dt,
         )?;
         backend.lowpass_step(&mut self.motor_filt, &self.motor_dec, 0.01, dt)?;
-        Ok(spikes)
+        Ok(())
+    }
+
+    /// Collect and reset spikes and Cerebellar PES delta once per DOOM frame.
+    pub fn take_frame_telemetry(&mut self, backend: &B) -> Result<u64> {
+        let s1 = backend.take_slab_spikes(&mut self.cerebellum)?;
+        let s2 = backend.take_slab_spikes(&mut self.motor_cortex)?;
+        self.last_pes_delta = backend.take_slab_pes_delta(&mut self.cerebellum)?;
+        Ok(s1 + s2)
     }
 
     pub fn readout_cmd(&self, backend: &B, selected_action: usize) -> Result<MotorCmd> {

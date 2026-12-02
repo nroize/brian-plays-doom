@@ -67,6 +67,7 @@ pub struct BrainTelemetry {
     pub place_pes_delta: f32,
     pub cereb_pes_delta: f32,
     pub pfc_goals: [f32; 4], // [explore, seek_medkit, engage, retreat]
+    pub vis_features: [f32; 9], // [enemy L/C/R, medkit L/C/R, wall L/C/R]
     pub vram_info: DeviceMemInfo,
     pub estimated_vram_bytes: u64,
 }
@@ -126,6 +127,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             place_pes_delta: 0.0,
             cereb_pes_delta: 0.0,
             pfc_goals: [0.0; 4],
+            vis_features: [0.0; 9],
             vram_info: backend.mem_info(),
             estimated_vram_bytes: budget.estimated_total_vram_bytes,
         };
@@ -161,6 +163,20 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
     /// Load offline-trained PyTorch CNN weights (`.dsweights`) into the Visual Cortex.
     pub fn load_vision_weights(&mut self, path: &Path) -> Result<()> {
         self.visual.load_weights(&self.backend, path)
+    }
+
+    /// Reset transient episodic cognitive map & working memory between DOOM episodes
+    /// while preserving online-learned PES decoders and Voja encoders!
+    pub fn reset_episode(&mut self) -> Result<()> {
+        self.hippocampus.reset_episodic_map(&self.backend)?;
+        self.pfc.reset_working_memory(&self.backend)?;
+        self.basal_ganglia.reset_episode_synapses(&self.backend)?;
+        self.prev_health = 100.0;
+        self.stall_counter = 0.0;
+        self.last_vis = VisualFeatures::default();
+        self.last_hipp = HippocampusCues::default();
+        self.last_pfc = PfcGoalState::default();
+        Ok(())
     }
 
     /// Step the entire spiking brain for one DOOM frame (`n_brain_ticks` × `dt = 1 ms`).
@@ -234,6 +250,9 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             &self.last_pfc,
             meta.reward_delta,
             health_norm,
+            ammo_norm,
+            self.turn_bias_sign,
+            self.stall_counter,
         )?;
         self.motor.update_frame_inputs(
             &self.backend,
@@ -245,17 +264,30 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         )?;
 
         // 3. Run `ticks` inner dt = 1 ms spiking integration steps across all 5 regions
-        let mut frame_spikes = 0u64;
-        for _ in 0..ticks {
-            frame_spikes += self.visual.step_tick(&self.backend, dt)?;
-            frame_spikes += self.hippocampus.step_tick(&self.backend, dt)?;
-            frame_spikes += self.pfc.step_tick(&self.backend, dt)?;
-            frame_spikes += self.basal_ganglia.step_tick(&self.backend, dt)?;
-            frame_spikes += self.motor.step_tick(&self.backend, dt)?;
-        }
-        self.backend.synchronize()?;
+        //    wrapped in ONE batched GPU frame (zero host-device sync inside the loop!).
+        self.backend.begin_frame()?;
+        let loop_res = (|| -> Result<()> {
+            for _ in 0..ticks {
+                self.visual.step_tick(&self.backend, dt)?;
+                self.hippocampus.step_tick(&self.backend, dt)?;
+                self.pfc.step_tick(&self.backend, dt)?;
+                self.basal_ganglia.step_tick(&self.backend, dt)?;
+                self.motor.step_tick(&self.backend, dt)?;
+            }
+            Ok(())
+        })();
+        let flush_res = self.backend.flush_frame();
+        loop_res?;
+        flush_res?;
 
-        // 4. Coarse 35 Hz readouts
+        // 4. Coarse 35 Hz telemetry & cortical readouts (single sync point per DOOM frame)
+        let mut frame_spikes = 0u64;
+        frame_spikes += self.visual.take_frame_spikes(&self.backend)?;
+        frame_spikes += self.hippocampus.take_frame_telemetry(&self.backend)?;
+        frame_spikes += self.pfc.take_frame_spikes(&self.backend)?;
+        frame_spikes += self.basal_ganglia.take_frame_telemetry(&self.backend)?;
+        frame_spikes += self.motor.take_frame_telemetry(&self.backend)?;
+
         self.last_vis = self.visual.readout_features(&self.backend)?;
         self.last_hipp = self.hippocampus.readout_cues(&self.backend)?;
         self.last_pfc = self.pfc.readout_goals(&self.backend)?;
@@ -294,6 +326,17 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                 self.last_pfc.seek_medkit,
                 self.last_pfc.engage,
                 self.last_pfc.retreat,
+            ],
+            vis_features: [
+                self.last_vis.enemy_left,
+                self.last_vis.enemy_center,
+                self.last_vis.enemy_right,
+                self.last_vis.medkit_left,
+                self.last_vis.medkit_center,
+                self.last_vis.medkit_right,
+                self.last_vis.wall_left,
+                self.last_vis.wall_center,
+                self.last_vis.wall_right,
             ],
             vram_info: self.backend.mem_info(),
             estimated_vram_bytes: self.budget.estimated_total_vram_bytes,
@@ -466,6 +509,46 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
 
     pub fn telemetry(&self) -> &BrainTelemetry {
         &self.last_telemetry
+    }
+
+    /// Profile per-region wall time (ms per 1 ms brain tick) averaged over `ticks` steps.
+    /// Returns `[(region_name, ms_per_tick)]`.
+    pub fn profile_regions(&mut self, ticks: u32) -> Result<[(&'static str, f64); 5]> {
+        let ticks = ticks.max(1);
+        let dt = self.config.dt;
+        let inv = 1.0 / (ticks as f64);
+
+        let mut measure = |f: &mut dyn FnMut(&mut Self) -> Result<()>| -> Result<f64> {
+            self.backend.synchronize()?;
+            let t0 = Instant::now();
+            self.backend.begin_frame()?;
+            for _ in 0..ticks {
+                f(self)?;
+            }
+            self.backend.flush_frame()?;
+            Ok(t0.elapsed().as_secs_f64() * 1000.0 * inv)
+        };
+
+        let t_vis = measure(&mut |s| s.visual.step_tick(&s.backend, dt))?;
+        let t_hipp = measure(&mut |s| s.hippocampus.step_tick(&s.backend, dt))?;
+        let t_pfc = measure(&mut |s| s.pfc.step_tick(&s.backend, dt))?;
+        let t_bg = measure(&mut |s| s.basal_ganglia.step_tick(&s.backend, dt))?;
+        let t_mot = measure(&mut |s| s.motor.step_tick(&s.backend, dt))?;
+
+        // Drain accumulated counters so telemetry stays clean
+        let _ = self.visual.take_frame_spikes(&self.backend)?;
+        let _ = self.hippocampus.take_frame_telemetry(&self.backend)?;
+        let _ = self.pfc.take_frame_spikes(&self.backend)?;
+        let _ = self.basal_ganglia.take_frame_telemetry(&self.backend)?;
+        let _ = self.motor.take_frame_telemetry(&self.backend)?;
+
+        Ok([
+            ("Visual Cortex (Conv2D+LIF)", t_vis),
+            ("Hippocampus (SSP+Place)", t_hipp),
+            ("Prefrontal Cortex (WM)", t_pfc),
+            ("Basal Ganglia & Thalamus", t_bg),
+            ("Cerebellum & Motor", t_mot),
+        ])
     }
 }
 

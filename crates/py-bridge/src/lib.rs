@@ -8,6 +8,7 @@ use nef_core::{
     ComputeBackend, DecoderTarget, EncoderInit, LifParams, LowpassCoeffs, PlasticMode, SlabSpec,
 };
 use nef_cpu::CpuBackend;
+use nef_metal::MetalBackend;
 use nef_rocm::HipBackend;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 
 enum BrainInstance {
     Cpu(Box<DoomSpaunBrain<CpuBackend>>),
+    Metal(Box<DoomSpaunBrain<MetalBackend>>),
     Hip(Box<DoomSpaunBrain<HipBackend>>),
 }
 
@@ -43,23 +45,32 @@ impl PyDoomSpaunBrain {
         }
 
         let inner = match backend.to_ascii_lowercase().as_str() {
-            "rocm" | "hip" | "gpu" => {
+            "rocm" | "hip" => {
                 let gpu = HipBackend::try_new(device).map_err(to_py_err)?;
                 BrainInstance::Hip(Box::new(DoomSpaunBrain::new(gpu, cfg).map_err(to_py_err)?))
+            }
+            "metal" => {
+                let gpu = MetalBackend::try_new().map_err(to_py_err)?;
+                BrainInstance::Metal(Box::new(DoomSpaunBrain::new(gpu, cfg).map_err(to_py_err)?))
             }
             "cpu" => {
                 BrainInstance::Cpu(Box::new(
                     DoomSpaunBrain::new(CpuBackend::new(), cfg).map_err(to_py_err)?,
                 ))
             }
-            _ => match HipBackend::try_new(device) {
-                Ok(gpu) => {
+            _ => {
+                if let Ok(gpu) = HipBackend::try_new(device) {
                     BrainInstance::Hip(Box::new(DoomSpaunBrain::new(gpu, cfg).map_err(to_py_err)?))
+                } else if let Ok(gpu) = MetalBackend::try_new() {
+                    BrainInstance::Metal(Box::new(
+                        DoomSpaunBrain::new(gpu, cfg).map_err(to_py_err)?,
+                    ))
+                } else {
+                    BrainInstance::Cpu(Box::new(
+                        DoomSpaunBrain::new(CpuBackend::new(), cfg).map_err(to_py_err)?,
+                    ))
                 }
-                Err(_) => BrainInstance::Cpu(Box::new(
-                    DoomSpaunBrain::new(CpuBackend::new(), cfg).map_err(to_py_err)?,
-                )),
-            },
+            }
         };
         Ok(Self { inner })
     }
@@ -98,6 +109,7 @@ impl PyDoomSpaunBrain {
         };
         let cmd: MotorCmd = py.allow_threads(|| match &mut self.inner {
             BrainInstance::Cpu(b) => b.step_frame(n_brain_ticks, rgb_frame, src_w, src_h, meta),
+            BrainInstance::Metal(b) => b.step_frame(n_brain_ticks, rgb_frame, src_w, src_h, meta),
             BrainInstance::Hip(b) => b.step_frame(n_brain_ticks, rgb_frame, src_w, src_h, meta),
         }).map_err(to_py_err)?;
 
@@ -129,6 +141,7 @@ impl PyDoomSpaunBrain {
         let snap = py
             .allow_threads(|| match &mut self.inner {
                 BrainInstance::Cpu(b) => b.query_hippocampal_map(grid_res),
+                BrainInstance::Metal(b) => b.query_hippocampal_map(grid_res),
                 BrainInstance::Hip(b) => b.query_hippocampal_map(grid_res),
             })
             .map_err(to_py_err)?;
@@ -147,7 +160,17 @@ impl PyDoomSpaunBrain {
         let p = PathBuf::from(path);
         match &mut self.inner {
             BrainInstance::Cpu(b) => b.load_vision_weights(&p).map_err(to_py_err),
+            BrainInstance::Metal(b) => b.load_vision_weights(&p).map_err(to_py_err),
             BrainInstance::Hip(b) => b.load_vision_weights(&p).map_err(to_py_err),
+        }
+    }
+
+    /// Clear transient episodic map & working memory on episode reset (preserves online PES/Voja weights!).
+    fn reset_episode(&mut self) -> PyResult<()> {
+        match &mut self.inner {
+            BrainInstance::Cpu(b) => b.reset_episode().map_err(to_py_err),
+            BrainInstance::Metal(b) => b.reset_episode().map_err(to_py_err),
+            BrainInstance::Hip(b) => b.reset_episode().map_err(to_py_err),
         }
     }
 
@@ -156,6 +179,7 @@ impl PyDoomSpaunBrain {
         let p = PathBuf::from(path);
         py.allow_threads(|| match &self.inner {
             BrainInstance::Cpu(b) => b.save_checkpoint(&p),
+            BrainInstance::Metal(b) => b.save_checkpoint(&p),
             BrainInstance::Hip(b) => b.save_checkpoint(&p),
         })
         .map_err(to_py_err)
@@ -166,6 +190,7 @@ impl PyDoomSpaunBrain {
         let p = PathBuf::from(path);
         py.allow_threads(|| match &mut self.inner {
             BrainInstance::Cpu(b) => b.load_checkpoint(&p),
+            BrainInstance::Metal(b) => b.load_checkpoint(&p),
             BrainInstance::Hip(b) => b.load_checkpoint(&p),
         })
         .map_err(to_py_err)
@@ -175,6 +200,7 @@ impl PyDoomSpaunBrain {
     fn telemetry_json(&self) -> PyResult<String> {
         let tel = match &self.inner {
             BrainInstance::Cpu(b) => b.telemetry(),
+            BrainInstance::Metal(b) => b.telemetry(),
             BrainInstance::Hip(b) => b.telemetry(),
         };
         serde_json::to_string(tel).map_err(to_py_err)
@@ -184,6 +210,7 @@ impl PyDoomSpaunBrain {
     fn budget_table(&self) -> String {
         match &self.inner {
             BrainInstance::Cpu(b) => b.budget.format_table(),
+            BrainInstance::Metal(b) => b.budget.format_table(),
             BrainInstance::Hip(b) => b.budget.format_table(),
         }
     }
@@ -192,6 +219,7 @@ impl PyDoomSpaunBrain {
     fn img_size(&self) -> (usize, usize) {
         match &self.inner {
             BrainInstance::Cpu(b) => (b.config.img_w, b.config.img_h),
+            BrainInstance::Metal(b) => (b.config.img_w, b.config.img_h),
             BrainInstance::Hip(b) => (b.config.img_w, b.config.img_h),
         }
     }
@@ -200,6 +228,7 @@ impl PyDoomSpaunBrain {
     fn total_neurons(&self) -> u64 {
         match &self.inner {
             BrainInstance::Cpu(b) => b.budget.total_neurons,
+            BrainInstance::Metal(b) => b.budget.total_neurons,
             BrainInstance::Hip(b) => b.budget.total_neurons,
         }
     }
@@ -208,6 +237,7 @@ impl PyDoomSpaunBrain {
     fn backend_name(&self) -> String {
         match &self.inner {
             BrainInstance::Cpu(b) => format!("{} ({})", b.backend.name(), b.backend.device_name()),
+            BrainInstance::Metal(b) => format!("{} ({})", b.backend.name(), b.backend.device_name()),
             BrainInstance::Hip(b) => format!("{} ({})", b.backend.name(), b.backend.device_name()),
         }
     }

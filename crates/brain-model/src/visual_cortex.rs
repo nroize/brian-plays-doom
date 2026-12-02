@@ -8,7 +8,8 @@ use crate::config::ScaleConfig;
 use nef_core::{ComputeBackend, ConvLayerSpec, ConvMutableState, DeterministicRng, NefError, Result};
 use std::path::Path;
 
-pub const VISION_WEIGHTS_MAGIC: &[u8; 8] = b"DSWGT001";
+pub const VISION_WEIGHTS_MAGIC_V1: &[u8; 8] = b"DSWGT001";
+pub const VISION_WEIGHTS_MAGIC_V2: &[u8; 8] = b"DSWGT002";
 
 /// Compact semantic visual summary extracted from spiking IT & Parietal feature maps.
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,6 +70,11 @@ pub struct VisualCortex<B: ComputeBackend> {
     it_host: Vec<f32>,
     par_host: Vec<f32>,
     last_rgb_features: VisualFeatures,
+
+    // Optional offline-trained IT/Parietal -> 9-dim semantic linear readout (`DSWGT002`)
+    // Maps pooled [V_L, V_C, V_R, D_L, D_C, D_R] (6 * out_c3) -> sigmoid([enemy L/C/R, medkit L/C/R, wall L/C/R])
+    readout_w: Option<Vec<f32>>,
+    readout_b: Option<Vec<f32>>,
 }
 
 impl<B: ComputeBackend> VisualCortex<B> {
@@ -109,23 +115,36 @@ impl<B: ComputeBackend> VisualCortex<B> {
             cur_rgb: vec![0.0; 3 * hw],
             dorsal_host: vec![0.0; 6 * hw],
             last_rgb_features: VisualFeatures::default(),
+            readout_w: None,
+            readout_b: None,
         })
     }
 
     /// Load offline-trained PyTorch CNN weights exported by `python/doom_spaun/vision_train.py`.
     ///
     /// Binary layout:
-    /// - 8-byte magic `"DSWGT001"`
+    /// - 8-byte magic `"DSWGT001"` (conv layers only) or `"DSWGT002"` (conv + 9x(6*C3) linear readout)
     /// - `u32` layer_count (must equal 6)
     /// - For each layer: `u32 w_len`, `f32[w_len]`, `u32 b_len`, `f32[b_len]`
+    /// - If `DSWGT002`: `u32 rw_len`, `f32[rw_len]`, `u32 rb_len`, `f32[rb_len]`
     pub fn load_weights(&mut self, backend: &B, path: &Path) -> Result<()> {
         let bytes = std::fs::read(path)?;
-        if bytes.len() < 12 || &bytes[0..8] != VISION_WEIGHTS_MAGIC {
+        if bytes.len() < 12 {
             return Err(NefError::Serialization(format!(
                 "invalid vision weights header in {}",
                 path.display()
             )));
         }
+        let is_v2 = if &bytes[0..8] == VISION_WEIGHTS_MAGIC_V2 {
+            true
+        } else if &bytes[0..8] == VISION_WEIGHTS_MAGIC_V1 {
+            false
+        } else {
+            return Err(NefError::Serialization(format!(
+                "invalid vision weights header in {}",
+                path.display()
+            )));
+        };
         let mut cursor = 8usize;
         let read_u32 = |buf: &[u8], pos: &mut usize| -> Result<u32> {
             if *pos + 4 > buf.len() {
@@ -162,6 +181,26 @@ impl<B: ComputeBackend> VisualCortex<B> {
             let b_len = read_u32(&bytes, &mut cursor)? as usize;
             let b = read_f32s(&bytes, &mut cursor, b_len)?;
             self.layers[i] = backend.create_conv_layer(&self.specs[i], &w, &b)?;
+        }
+
+        if is_v2 && cursor < bytes.len() {
+            let c3 = self.specs[2].out_c_base;
+            let expected_in = 6 * c3;
+            let rw_len = read_u32(&bytes, &mut cursor)? as usize;
+            let rw = read_f32s(&bytes, &mut cursor, rw_len)?;
+            let rb_len = read_u32(&bytes, &mut cursor)? as usize;
+            let rb = read_f32s(&bytes, &mut cursor, rb_len)?;
+            if rw_len != 9 * expected_in || rb_len != 9 {
+                return Err(NefError::DimensionMismatch {
+                    expected: 9 * expected_in,
+                    got: rw_len,
+                });
+            }
+            self.readout_w = Some(rw);
+            self.readout_b = Some(rb);
+        } else {
+            self.readout_w = None;
+            self.readout_b = None;
         }
         Ok(())
     }
@@ -284,35 +323,96 @@ impl<B: ComputeBackend> VisualCortex<B> {
         Ok(())
     }
 
-    /// Execute one `dt = 1 ms` spiking step across all 6 Visual Cortex layers.
-    /// Returns total spikes emitted across V1-IT & V1-MT-Parietal.
-    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<u64> {
-        let mut spikes = 0u64;
+    /// Execute one `dt = 1 ms` spiking step across all 6 Visual Cortex layers (zero host sync).
+    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<()> {
         // Ventral stream: RGB -> V1 -> V2 -> IT
-        spikes += backend.spiking_conv2d_step(&mut self.layers[0], &self.ventral_in, &mut self.v1_out, dt)?;
-        spikes += backend.spiking_conv2d_step(&mut self.layers[1], &self.v1_out, &mut self.v2_out, dt)?;
-        spikes += backend.spiking_conv2d_step(&mut self.layers[2], &self.v2_out, &mut self.it_out, dt)?;
+        backend.spiking_conv2d_step(&mut self.layers[0], &self.ventral_in, &mut self.v1_out, dt)?;
+        backend.spiking_conv2d_step(&mut self.layers[1], &self.v1_out, &mut self.v2_out, dt)?;
+        backend.spiking_conv2d_step(&mut self.layers[2], &self.v2_out, &mut self.it_out, dt)?;
 
         // Dorsal stream: [RGB, dRGB] -> V1 -> MT -> Parietal
-        spikes += backend.spiking_conv2d_step(&mut self.layers[3], &self.dorsal_in, &mut self.d1_out, dt)?;
-        spikes += backend.spiking_conv2d_step(&mut self.layers[4], &self.d1_out, &mut self.mt_out, dt)?;
-        spikes += backend.spiking_conv2d_step(&mut self.layers[5], &self.mt_out, &mut self.par_out, dt)?;
+        backend.spiking_conv2d_step(&mut self.layers[3], &self.dorsal_in, &mut self.d1_out, dt)?;
+        backend.spiking_conv2d_step(&mut self.layers[4], &self.d1_out, &mut self.mt_out, dt)?;
+        backend.spiking_conv2d_step(&mut self.layers[5], &self.mt_out, &mut self.par_out, dt)?;
+        Ok(())
+    }
+
+    /// Collect and reset spikes accumulated across all 6 Visual Cortex layers since the last frame.
+    pub fn take_frame_spikes(&mut self, backend: &B) -> Result<u64> {
+        let mut spikes = 0u64;
+        for layer in &mut self.layers {
+            spikes += backend.take_conv_spikes(layer)?;
+        }
         Ok(spikes)
     }
 
     /// Read out spiking IT & Parietal feature maps (called once per DOOM frame at 35 Hz)
-    /// and fuse with retinal color-opponent cues into `VisualFeatures`.
+    /// into `VisualFeatures`. When offline-trained `DSWGT002` readout weights are loaded,
+    /// semantic detections come directly from the spiking IT & Parietal populations!
     pub fn readout_features(&mut self, backend: &B) -> Result<VisualFeatures> {
         backend.download_vec(&self.it_out, &mut self.it_host)?;
         backend.download_vec(&self.par_out, &mut self.par_host)?;
 
-        // Pool spiking IT & Parietal feature maps across left / center / right columns
         let it_spec = &self.specs[2];
         let it_h = it_spec.out_h();
         let it_w = it_spec.out_w();
         let it_c = it_spec.out_c_base;
         let hw = it_h * it_w;
 
+        if let (Some(rw), Some(rb)) = (&self.readout_w, &self.readout_b) {
+            // Exact L/C/R zone-mean pooling matching `DualStreamVisionNet.forward`
+            let t1 = (it_w / 3).max(1).min(it_w);
+            let t2 = ((2 * it_w) / 3).max(t1.min(it_w)).min(it_w);
+            let zone_ranges = [(0usize, t1), (t1, t2), (t2, it_w)];
+
+            let feat_dim = 6 * it_c;
+            let mut feat = vec![0.0_f32; feat_dim];
+
+            for (z, &(x0, x1)) in zone_ranges.iter().enumerate() {
+                let area = ((x1.saturating_sub(x0)) * it_h).max(1) as f32;
+                let inv_area = 1.0 / area;
+                for c in 0..it_c {
+                    let c_off = c * hw;
+                    let mut v_sum = 0.0_f32;
+                    let mut d_sum = 0.0_f32;
+                    for y in 0..it_h {
+                        let row = c_off + y * it_w;
+                        for x in x0..x1 {
+                            v_sum += self.it_host[row + x];
+                            d_sum += self.par_host[row + x];
+                        }
+                    }
+                    feat[z * it_c + c] = v_sum * inv_area;
+                    feat[(3 + z) * it_c + c] = d_sum * inv_area;
+                }
+            }
+
+            let mut pred = [0.0_f32; 9];
+            for (k, p_out) in pred.iter_mut().enumerate() {
+                let row = &rw[k * feat_dim..(k + 1) * feat_dim];
+                let mut z = rb[k];
+                for (w_i, f_i) in row.iter().zip(feat.iter()) {
+                    z += w_i * f_i;
+                }
+                *p_out = 1.0 / (1.0 + (-z.clamp(-16.0, 16.0)).exp());
+            }
+
+            let mut f = self.last_rgb_features;
+            // Drive semantic features directly from spiking IT/Parietal readout
+            // (with a tiny 10% retinal reflex blend for bright immediate flashes)
+            f.enemy_left = (0.90 * pred[0] + 0.10 * f.enemy_left).clamp(0.0, 1.0);
+            f.enemy_center = (0.90 * pred[1] + 0.10 * f.enemy_center).clamp(0.0, 1.0);
+            f.enemy_right = (0.90 * pred[2] + 0.10 * f.enemy_right).clamp(0.0, 1.0);
+            f.medkit_left = (0.90 * pred[3] + 0.10 * f.medkit_left).clamp(0.0, 1.0);
+            f.medkit_center = (0.90 * pred[4] + 0.10 * f.medkit_center).clamp(0.0, 1.0);
+            f.medkit_right = (0.90 * pred[5] + 0.10 * f.medkit_right).clamp(0.0, 1.0);
+            f.wall_left = pred[6].clamp(0.0, 1.0);
+            f.wall_center = pred[7].clamp(0.0, 1.0);
+            f.wall_right = pred[8].clamp(0.0, 1.0);
+            return Ok(f);
+        }
+
+        // Fallback when no offline readout head is loaded: modulate retinal cues by IT/Parietal activity
         let mut it_zones = [0.0_f32; 3];
         let mut par_zones = [0.0_f32; 3];
         let mut counts = [0.0_f32; 3];
@@ -338,7 +438,6 @@ impl<B: ComputeBackend> VisualCortex<B> {
             par_zones[z] = (par_zones[z] / d).clamp(0.0, 1.0);
         }
 
-        // Modulate retinal semantic detections by live spiking IT/Parietal activity
         let mut f = self.last_rgb_features;
         let it_gain = |z: usize| 0.65 + 0.35 * it_zones[z];
         let par_gain = |z: usize| 0.65 + 0.35 * par_zones[z];

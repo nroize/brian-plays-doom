@@ -137,7 +137,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~1.05M LIF neurons — Apple M3 multi-threaded Rayon dev benchmark.
+    /// ~1.33M LIF neurons — Apple Silicon Metal (~35 FPS) & multi-core CPU dev preset.
     pub fn dev() -> Self {
         Self {
             preset: ScalePreset::Dev,
@@ -333,16 +333,24 @@ impl ScaleConfig {
         ]
     }
 
+    /// Optimal Nengo SPA 1-D sub-ensemble radius for unit-norm `D`-dimensional Semantic Pointers.
+    /// Each element of a unit-norm D-dim vector has RMS `1/sqrt(D)`, so scaling radius as
+    /// `~4.5 / sqrt(D)` keeps every LIF neuron in its peak-SNR dynamic range from D=64 up to D=65,536!
+    pub fn ssp_element_radius(&self) -> f32 {
+        (4.5 / (self.ssp_dim as f32).sqrt()).clamp(0.02, 1.0)
+    }
+
     pub fn hippocampus_ssp_specs(&self) -> Vec<SlabSpec> {
+        let r = self.ssp_element_radius();
         let names = [
-            ("hipp_pos_ssp", DecoderTarget::Identity, 1.0_f32),
-            ("hipp_map_walls", DecoderTarget::Identity, 1.0_f32),
-            ("hipp_map_items", DecoderTarget::Identity, 1.0_f32),
-            ("hipp_map_enemies", DecoderTarget::Identity, 1.0_f32),
-            ("hipp_map_visited", DecoderTarget::Identity, 1.0_f32),
-            ("hipp_bind_sq1", DecoderTarget::Square, std::f32::consts::SQRT_2),
-            ("hipp_bind_sq2", DecoderTarget::Square, std::f32::consts::SQRT_2),
-            ("hipp_query_out", DecoderTarget::Identity, 1.0_f32),
+            ("hipp_pos_ssp", DecoderTarget::Identity, r),
+            ("hipp_map_walls", DecoderTarget::Identity, r),
+            ("hipp_map_items", DecoderTarget::Identity, r),
+            ("hipp_map_enemies", DecoderTarget::Identity, r),
+            ("hipp_map_visited", DecoderTarget::Identity, r),
+            ("hipp_bind_sq1", DecoderTarget::Square, std::f32::consts::SQRT_2 * r),
+            ("hipp_bind_sq2", DecoderTarget::Square, std::f32::consts::SQRT_2 * r),
+            ("hipp_query_out", DecoderTarget::Identity, r),
         ];
         names
             .iter()
@@ -392,13 +400,14 @@ impl ScaleConfig {
     }
 
     pub fn pfc_specs(&self) -> Vec<SlabSpec> {
+        let r = self.ssp_element_radius();
         let names = [
-            ("pfc_goal", DecoderTarget::Identity, 1.0_f32),
-            ("pfc_visual_wm", DecoderTarget::Identity, 1.0_f32),
-            ("pfc_spatial_target", DecoderTarget::Identity, 1.0_f32),
-            ("pfc_rule_state", DecoderTarget::Identity, 1.0_f32),
-            ("pfc_bind_sq1", DecoderTarget::Square, std::f32::consts::SQRT_2),
-            ("pfc_bind_sq2", DecoderTarget::Square, std::f32::consts::SQRT_2),
+            ("pfc_goal", DecoderTarget::Identity, r),
+            ("pfc_visual_wm", DecoderTarget::Identity, r),
+            ("pfc_spatial_target", DecoderTarget::Identity, r),
+            ("pfc_rule_state", DecoderTarget::Identity, r),
+            ("pfc_bind_sq1", DecoderTarget::Square, std::f32::consts::SQRT_2 * r),
+            ("pfc_bind_sq2", DecoderTarget::Square, std::f32::consts::SQRT_2 * r),
         ];
         names
             .iter()
@@ -439,7 +448,7 @@ impl ScaleConfig {
             decoder_target: DecoderTarget::Identity,
             lif: LifParams::default(),
             plastic: PlasticMode::Pes {
-                learning_rate: 8e-4,
+                learning_rate: 2.5e-4,
                 pre_tau: 0.01,
             },
             reg: 0.1,

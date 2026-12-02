@@ -10,16 +10,7 @@ use crate::pfc::PfcGoalState;
 use crate::visual_cortex::VisualFeatures;
 use nef_core::{ComputeBackend, Result, SlabMutableState};
 
-// Exact Gurney, Prescott & Redgrave (2001) / Nengo BasalGanglia connection weights
-const BG_WS: f32 = 1.0;
-const BG_WT: f32 = 1.0;
-const BG_WM: f32 = 1.0;
-const BG_WG: f32 = 1.0;
-const BG_WP: f32 = 0.9;
-const BG_WE: f32 = 0.3;
-const BG_LE: f32 = 0.2;
-const BG_LG: f32 = 0.2;
-const BG_OUTPUT_WEIGHT: f32 = -3.0;
+// Exact Gurney, Prescott & Redgrave (2001) / Nengo BasalGanglia synaptic time constants
 const TAU_AMPA: f32 = 0.002;
 const TAU_GABA: f32 = 0.008;
 const TAU_THAL: f32 = 0.005;
@@ -69,6 +60,8 @@ pub struct BasalGangliaThalamus<B: ComputeBackend> {
     last_selected: usize,
     last_utilities: [f32; NUM_ACTIONS],
     last_thal: [f32; NUM_ACTIONS],
+    reward_baseline: f32,
+    scan_phase: u32,
     pub last_pes_delta: f32,
 }
 
@@ -112,12 +105,29 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             last_selected: 0,
             last_utilities: [0.0; NUM_ACTIONS],
             last_thal: [0.0; NUM_ACTIONS],
+            reward_baseline: 0.0,
+            scan_phase: 0,
             last_pes_delta: 0.0,
         })
     }
 
+    /// Reset transient synaptic buffers between episodes while preserving learned PES decoders.
+    pub fn reset_episode_synapses(&mut self, backend: &B) -> Result<()> {
+        backend.zero_vec(&mut self.util_filt)?;
+        backend.zero_vec(&mut self.str_d1_gaba)?;
+        backend.zero_vec(&mut self.str_d2_gaba)?;
+        backend.zero_vec(&mut self.stn_ampa)?;
+        backend.zero_vec(&mut self.gpe_gaba)?;
+        backend.zero_vec(&mut self.thal_filt)?;
+        self.reward_baseline = 0.0;
+        self.scan_phase = 0;
+        self.last_selected = 0;
+        Ok(())
+    }
+
     /// Compute action utility inputs from PFC + Hippocampus + Vision and compute
-    /// online TD-like reward-prediction error for the plastic `bg_action_utility_pes` slab.
+    /// homeostatic advantage-centered PES error for the plastic `bg_action_utility_pes` slab.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_frame_inputs(
         &mut self,
         backend: &B,
@@ -126,146 +136,191 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         pfc: &PfcGoalState,
         reward_delta: f32,
         health_norm: f32,
+        ammo_norm: f32,
+        turn_bias_sign: f32,
+        stall_level: f32,
     ) -> Result<()> {
         let wall_blocked = vis.wall_center;
         let open_left = (1.0 - vis.wall_left).max(0.0);
         let open_right = (1.0 - vis.wall_right).max(0.0);
         let enemy_any = vis.enemy_center.max(vis.enemy_left).max(vis.enemy_right);
         let med_any = vis.medkit_center.max(vis.medkit_left).max(vis.medkit_right);
+        let has_ammo = if ammo_norm > 0.02 { 1.0_f32 } else { 0.0_f32 };
 
-        // Baseline utilities in [0.25, 1.35] (optimal Basal Ganglia operating regime!)
-        let mut u = [0.35_f32; NUM_ACTIONS];
+        // Doorways & hallways sit around wall_center = 0.35..0.54; true close walls are >= 0.56
+        let wall_turn_drive = ((wall_blocked - 0.54).max(0.0) / 0.46).min(1.0).max(stall_level);
+        // Require stronger medkit/vest confidence so textured walls don't falsely trigger SEEK_MEDKIT
+        let med_thresh = if health_norm < 0.70 { 0.36 } else { 0.54 };
+        let med_eff = ((med_any - med_thresh).max(0.0) / (1.0 - med_thresh)).min(1.0);
+        // Calibrated enemy sensitivity: real ViZDoom enemy detections ramp strongly over [0.10, 0.45]
+        let enemy_c_eff = ((vis.enemy_center - 0.10).max(0.0) / 0.35).min(1.0);
+        let enemy_l_eff = ((vis.enemy_left - 0.10).max(0.0) / 0.35).min(1.0);
+        let enemy_r_eff = ((vis.enemy_right - 0.10).max(0.0) / 0.35).min(1.0);
+        let enemy_eff = enemy_c_eff.max(enemy_l_eff).max(enemy_r_eff);
 
-        // 0: EXPLORE_FWD (strongly suppressed when blocked by a wall directly ahead)
-        let fwd_base = 0.60 + 0.35 * (1.0 - wall_blocked) + 0.25 * pfc.explore + 0.20 * hipp.novelty;
-        u[0] = fwd_base * (1.0 - 0.68 * wall_blocked);
+        self.scan_phase = self.scan_phase.wrapping_add(1);
+        // In wide-open armed arenas with no visible enemy, periodically sweep view to acquire targets 360°
+        let open_arena_scan = has_ammo > 0.5
+            && enemy_eff < 0.08
+            && wall_blocked < 0.28
+            && (self.scan_phase % 32) < 14;
+        let scan_boost = if open_arena_scan { 0.62 } else { 0.0 };
+
+        let mut u = [0.20_f32; NUM_ACTIONS];
+
+        let combat_suppress = (1.0 - 0.82 * enemy_eff * has_ammo).max(0.12);
+        let wall_suppress = (1.0 - 0.88 * wall_turn_drive).max(0.10);
+        let item_suppress = (1.0 - 0.65 * med_eff).max(0.20);
+        let scan_suppress = if open_arena_scan { 0.45 } else { 1.0 };
+
+        // 0: EXPLORE_FWD (cruises cleanly through doorways & corridors; yields to walls, enemies, scans, and vests)
+        let fwd_base = 0.66 + 0.18 * (1.0 - wall_blocked) + 0.12 * pfc.explore.max(0.0) + 0.10 * hipp.novelty;
+        u[0] = fwd_base * wall_suppress * combat_suppress * item_suppress * scan_suppress;
+
+        // Hysteresis + Basal Ganglia turn-commitment momentum prevents left/right ping-pong in dead-end corners!
+        let commit_l = if self.last_selected == 1 && wall_turn_drive > 0.10 {
+            0.34
+        } else if turn_bias_sign > 0.0 {
+            0.16 * wall_turn_drive
+        } else {
+            0.0
+        };
+        let commit_r = if self.last_selected == 2 && wall_turn_drive > 0.10 {
+            0.34
+        } else if turn_bias_sign <= 0.0 {
+            0.16 * wall_turn_drive
+        } else {
+            0.0
+        };
+
+        // Peripheral enemy aiming drive (turns decisively toward side enemies before firing)
+        let aim_left = (enemy_l_eff - 0.70 * enemy_c_eff).max(0.0);
+        let aim_right = (enemy_r_eff - 0.70 * enemy_c_eff).max(0.0);
+
         // 1: TURN_LEFT
-        u[1] = 0.35
-            + 0.75 * wall_blocked * open_left.max(0.25)
-            + 0.30 * hipp.explore_turn_hint.max(0.0)
-            + 0.35 * vis.enemy_left
-            + 0.35 * vis.medkit_left;
+        u[1] = 0.22
+            + 0.86 * wall_turn_drive * (0.35 + 0.65 * open_left)
+            + commit_l
+            + (if turn_bias_sign > 0.0 { scan_boost } else { 0.0 })
+            + 0.24 * hipp.explore_turn_hint.max(0.0)
+            + 1.05 * aim_left * has_ammo
+            + 0.38 * (vis.medkit_left - vis.medkit_right).max(0.0) * med_eff;
+
         // 2: TURN_RIGHT
-        u[2] = 0.35
-            + 0.75 * wall_blocked * open_right.max(0.25)
-            + 0.30 * (-hipp.explore_turn_hint).max(0.0)
-            + 0.35 * vis.enemy_right
-            + 0.35 * vis.medkit_right;
+        u[2] = 0.22
+            + 0.86 * wall_turn_drive * (0.35 + 0.65 * open_right)
+            + commit_r
+            + (if turn_bias_sign <= 0.0 { scan_boost } else { 0.0 })
+            + 0.24 * (-hipp.explore_turn_hint).max(0.0)
+            + 1.05 * aim_right * has_ammo
+            + 0.38 * (vis.medkit_right - vis.medkit_left).max(0.0) * med_eff;
+
         // 3: STRAFE_LEFT
-        u[3] = 0.28 + 0.35 * enemy_any * open_left + 0.25 * vis.motion_right;
+        u[3] = 0.18 + 0.24 * enemy_eff * open_left * (1.0 - enemy_c_eff) + 0.15 * vis.motion_right;
         // 4: STRAFE_RIGHT
-        u[4] = 0.28 + 0.35 * enemy_any * open_right + 0.25 * vis.motion_left;
-        // 5: ENGAGE_FIRE
-        u[5] = 0.25 + 0.85 * vis.enemy_center + 0.35 * pfc.engage;
-        // 6: SEEK_MEDKIT
-        u[6] = 0.25
-            + (0.75 * med_any + 0.45 * hipp.medkit_memory_strength + 0.35 * pfc.seek_medkit)
-                * (1.2 - 0.7 * health_norm);
+        u[4] = 0.18 + 0.24 * enemy_eff * open_right * (1.0 - enemy_c_eff) + 0.15 * vis.motion_left;
+
+        // 5: ENGAGE_FIRE (wins decisively whenever an enemy is in center view and ammo > 0!)
+        let fire_drive = enemy_c_eff.max(0.55 * enemy_eff);
+        u[5] = 0.20 + (1.16 * fire_drive + 0.22 * pfc.engage.max(0.0)) * has_ammo;
+
+        // 6: SEEK_MEDKIT (pursues green armor vests & medkits decisively once clearly sighted!)
+        let med_urgency = 1.0 + 0.45 * (1.0 - health_norm);
+        u[6] = 0.18
+            + (1.05 * med_eff + 0.28 * hipp.medkit_memory_strength + 0.20 * pfc.seek_medkit.max(0.0))
+                * med_urgency;
+
         // 7: RETREAT_DODGE
-        u[7] = 0.22
-            + 0.55 * pfc.retreat
-            + 0.35 * (-hipp.place_safety).max(0.0)
-            + 0.35 * (1.0 - health_norm) * enemy_any;
+        u[7] = 0.16
+            + 0.45 * pfc.retreat.max(0.0)
+            + 0.25 * (-hipp.place_safety).max(0.0)
+            + 0.45 * (1.0 - health_norm) * enemy_any * (1.0 - 0.5 * has_ammo);
 
         for val in &mut u {
-            *val = val.clamp(0.15, 1.40);
+            *val = val.clamp(0.15, 1.38);
         }
         backend.upload_vec(&mut self.raw_util_in, &u)?;
 
-        // Online reward-modulated PES error on the previously selected action:
-        // Positive reward -> negative PES error (increases utility of selected action!)
-        // Negative reward -> positive PES error (suppresses utility of selected action!)
+        // Homeostatic advantage-centered PES error (prevents runaway single-action saturation!):
+        // - Selected action target = raw_u + 0.32 * advantage (bounded in [0.15, 1.38])
+        // - Unselected actions gently regularize back toward raw_u (synaptic homeostasis)
+        let r_clipped = reward_delta.clamp(-1.0, 1.0);
+        let adv = (r_clipped - self.reward_baseline - 0.35 * stall_level).clamp(-0.8, 0.8);
+        self.reward_baseline = 0.96 * self.reward_baseline + 0.04 * r_clipped;
+
+        let mut cur_u = [0.0_f32; NUM_ACTIONS];
+        backend.download_vec(&self.util_filt, &mut cur_u)?;
         let mut err = [0.0_f32; NUM_ACTIONS];
-        let td_target = (reward_delta + 0.15 * hipp.novelty + 0.2 * hipp.place_reward).clamp(-1.0, 1.0);
-        err[self.last_selected] = -td_target;
+        for i in 0..NUM_ACTIONS {
+            if i == self.last_selected {
+                let target_i = (u[i] + 0.32 * adv).clamp(0.15, 1.38);
+                err[i] = (cur_u[i] - target_i).clamp(-0.6, 0.6);
+            } else {
+                err[i] = (0.20 * (cur_u[i] - u[i])).clamp(-0.3, 0.3);
+            }
+        }
         backend.upload_vec(&mut self.pes_error, &err)?;
         Ok(())
     }
 
     /// Execute one `dt = 1 ms` spiking step through PES utility -> BG nuclei -> Thalamus WTA.
-    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<u64> {
-        let mut spikes = 0u64;
-
+    /// Completely device-resident with ZERO host-device synchronization!
+    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<()> {
         // 0: Plastic action-utility slab + online reward PES
-        spikes += backend.encode_lif_and_decode(
+        backend.encode_lif_and_decode(
             &mut self.slabs[0],
             &self.raw_util_in,
             &mut self.util_dec,
             dt,
         )?;
         backend.lowpass_step(&mut self.util_filt, &self.util_dec, 0.01, dt)?;
-        self.last_pes_delta =
-            backend.pes_update_inplace(&mut self.slabs[0], &self.pes_error, self.pes_lr, dt)?;
+        backend.pes_update_inplace(&mut self.slabs[0], &self.pes_error, self.pes_lr, dt)?;
 
-        // Read tiny 8-element filtered signals to route exact Gurney-Prescott-Redgrave matrix connections
-        // (8 floats = 32 bytes — negligible overhead even on GPU!)
-        let mut util = [0.0_f32; NUM_ACTIONS];
-        let mut d1_g = [0.0_f32; NUM_ACTIONS];
-        let mut d2_g = [0.0_f32; NUM_ACTIONS];
-        let mut stn_a = [0.0_f32; NUM_ACTIONS];
-        let mut gpe_g = [0.0_f32; NUM_ACTIONS];
-        let mut thal_cur = [0.0_f32; NUM_ACTIONS];
-
-        backend.download_vec(&self.util_filt, &mut util)?;
-        backend.download_vec(&self.str_d1_gaba, &mut d1_g)?;
-        backend.download_vec(&self.str_d2_gaba, &mut d2_g)?;
-        backend.download_vec(&self.stn_ampa, &mut stn_a)?;
-        backend.download_vec(&self.gpe_gaba, &mut gpe_g)?;
-        backend.download_vec(&self.thal_filt, &mut thal_cur)?;
-
-        let stn_sum: f32 = stn_a.iter().sum();
-        let thal_sum: f32 = thal_cur.iter().sum();
-
-        let mut str_d1_in = [0.0_f32; NUM_ACTIONS];
-        let mut str_d2_in = [0.0_f32; NUM_ACTIONS];
-        let mut stn_in = [0.0_f32; NUM_ACTIONS];
-        let mut gpi_in = [0.0_f32; NUM_ACTIONS];
-        let mut gpe_in = [0.0_f32; NUM_ACTIONS];
-
-        for i in 0..NUM_ACTIONS {
-            let ui = util[i].clamp(0.0, 1.5);
-            str_d1_in[i] = BG_WS * (1.0 + BG_LG) * ui;
-            str_d2_in[i] = BG_WS * (1.0 - BG_LE) * ui;
-            stn_in[i] = BG_WT * ui - BG_WG * gpe_g[i];
-            gpi_in[i] = -BG_WM * d1_g[i] + BG_WP * stn_sum - BG_WE * gpe_g[i];
-            gpe_in[i] = -BG_WM * d2_g[i] + BG_WP * stn_sum;
-        }
-
-        backend.upload_vec(&mut self.str_d1_in, &str_d1_in)?;
-        backend.upload_vec(&mut self.str_d2_in, &str_d2_in)?;
-        backend.upload_vec(&mut self.stn_in, &stn_in)?;
-        backend.upload_vec(&mut self.gpi_in, &gpi_in)?;
-        backend.upload_vec(&mut self.gpe_in, &gpe_in)?;
+        // Device-side Gurney-Prescott-Redgrave matrix routing (zero host sync!)
+        backend.bg_prepare_nuclei_inputs(
+            &self.util_filt,
+            &self.str_d1_gaba,
+            &self.str_d2_gaba,
+            &self.stn_ampa,
+            &self.gpe_gaba,
+            &mut self.str_d1_in,
+            &mut self.str_d2_in,
+            &mut self.stn_in,
+            &mut self.gpi_in,
+            &mut self.gpe_in,
+        )?;
 
         // Step the 5 Basal Ganglia nuclei
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[1], &self.str_d1_in, &mut self.str_d1_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[1], &self.str_d1_in, &mut self.str_d1_dec, dt)?;
         backend.lowpass_step(&mut self.str_d1_gaba, &self.str_d1_dec, TAU_GABA, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[2], &self.str_d2_in, &mut self.str_d2_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[2], &self.str_d2_in, &mut self.str_d2_dec, dt)?;
         backend.lowpass_step(&mut self.str_d2_gaba, &self.str_d2_dec, TAU_GABA, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[3], &self.stn_in, &mut self.stn_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[3], &self.stn_in, &mut self.stn_dec, dt)?;
         backend.lowpass_step(&mut self.stn_ampa, &self.stn_dec, TAU_AMPA, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[4], &self.gpi_in, &mut self.gpi_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[4], &self.gpi_in, &mut self.gpi_dec, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[5], &self.gpe_in, &mut self.gpe_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[5], &self.gpe_in, &mut self.gpe_dec, dt)?;
         backend.lowpass_step(&mut self.gpe_gaba, &self.gpe_dec, TAU_GABA, dt)?;
 
-        // Thalamus input = 1.0 (tonic bias) + output_weight * GPi - mutual_inhib * sum_{j!=i} thal[j]
-        let mut gpi_out = [0.0_f32; NUM_ACTIONS];
-        backend.download_vec(&self.gpi_dec, &mut gpi_out)?;
-        let mut thal_in = [0.0_f32; NUM_ACTIONS];
-        for i in 0..NUM_ACTIONS {
-            let inhib_others = thal_sum - thal_cur[i];
-            thal_in[i] = (1.0 + BG_OUTPUT_WEIGHT * gpi_out[i] - inhib_others).clamp(-2.0, 1.5);
-        }
-        backend.upload_vec(&mut self.thal_in, &thal_in)?;
+        // Device-side Thalamus mutually-inhibitory WTA input routing
+        backend.bg_prepare_thalamus_input(&self.gpi_dec, &self.thal_filt, &mut self.thal_in)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[6], &self.thal_in, &mut self.thal_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[6], &self.thal_in, &mut self.thal_dec, dt)?;
         backend.lowpass_step(&mut self.thal_filt, &self.thal_dec, TAU_THAL, dt)?;
 
-        self.last_utilities = util;
+        Ok(())
+    }
+
+    /// Collect and reset spikes and PES telemetry across all 7 BG/Thalamus slabs once per DOOM frame.
+    pub fn take_frame_telemetry(&mut self, backend: &B) -> Result<u64> {
+        let mut spikes = 0u64;
+        for slab in &mut self.slabs {
+            spikes += backend.take_slab_spikes(slab)?;
+        }
+        self.last_pes_delta = backend.take_slab_pes_delta(&mut self.slabs[0])?;
         Ok(spikes)
     }
 
@@ -322,6 +377,10 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             backend.download_vec(buf, &mut v)?;
             out.push((name.to_string(), v));
         }
+        out.push((
+            "bg.reward_baseline".to_string(),
+            vec![self.reward_baseline, self.scan_phase as f32],
+        ));
         Ok(out)
     }
 
@@ -330,6 +389,14 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         backend: &B,
         mems: &std::collections::HashMap<String, Vec<f32>>,
     ) -> Result<()> {
+        if let Some(v) = mems.get("bg.reward_baseline") {
+            if let Some(&b) = v.first() {
+                self.reward_baseline = b;
+            }
+            if let Some(&p) = v.get(1) {
+                self.scan_phase = p.max(0.0) as u32;
+            }
+        }
         if let Some(v) = mems.get("bg.syn.util") {
             backend.upload_vec(&mut self.util_filt, v)?;
         }

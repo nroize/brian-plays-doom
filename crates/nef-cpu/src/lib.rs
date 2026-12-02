@@ -27,6 +27,11 @@ pub struct LifSlabCpu {
     pub active_ids: Vec<u32>,
     /// Number of active spikes in current step (may exceed `active_ids.len()` on rare burst -> bitscan fallback)
     pub active_count: usize,
+    /// Accumulated spike count since last `take_slab_spikes`
+    pub frame_spikes: u64,
+    /// Accumulated mean |delta| since last `take_slab_pes_delta`
+    pub frame_pes_sum: f64,
+    pub frame_pes_steps: u32,
     /// Optional lowpass-filtered spike trace for PES / Voja learning
     pub pre_filtered: Option<Vec<f32>>,
     /// Optional `gain / radius` per neuron for exact Nengo Voja encoder scaling
@@ -49,6 +54,8 @@ pub struct ConvLayerCpu {
     pub spikes_bits: Vec<u32>,
     /// Lowpass-filtered population-averaged output `[out_c_base * out_h * out_w]`
     pub lowpass_out: Vec<f32>,
+    /// Accumulated spikes since last `take_conv_spikes`
+    pub frame_spikes: u64,
 }
 
 pub struct CpuVecBuf {
@@ -102,6 +109,9 @@ impl ComputeBackend for CpuBackend {
             spikes_bits: vec![0u32; spec.spike_words()],
             active_ids: Vec::with_capacity(active_cap),
             active_count: 0,
+            frame_spikes: 0,
+            frame_pes_sum: 0.0,
+            frame_pes_steps: 0,
             pre_filtered: if spec.plastic.has_pre_filtered() {
                 Some(vec![0.0; n])
             } else {
@@ -185,6 +195,9 @@ impl ComputeBackend for CpuBackend {
             spikes_bits: vec![0u32; spec.spike_words()],
             active_ids: Vec::with_capacity(active_cap),
             active_count: 0,
+            frame_spikes: 0,
+            frame_pes_sum: 0.0,
+            frame_pes_steps: 0,
             pre_filtered: if spec.plastic.has_pre_filtered() {
                 Some(vec![0.0; n])
             } else {
@@ -243,6 +256,7 @@ impl ComputeBackend for CpuBackend {
             refractory_time: vec![0.0; n],
             spikes_bits: vec![0u32; spec.spike_words()],
             lowpass_out: vec![0.0; spec.output_vec_len()],
+            frame_spikes: 0,
         })
     }
 
@@ -330,7 +344,7 @@ impl ComputeBackend for CpuBackend {
         slab: &mut Self::SlabHandle,
         x_in: &Self::VecBuf,
         dt: f32,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let expected_in = slab.spec.input_vec_len();
         if x_in.data.len() != expected_in {
             return Err(NefError::DimensionMismatch {
@@ -439,7 +453,14 @@ impl ComputeBackend for CpuBackend {
                 }
             }
         }
-        Ok(total_spikes)
+        slab.frame_spikes += total_spikes;
+        Ok(())
+    }
+
+    fn take_slab_spikes(&self, slab: &mut Self::SlabHandle) -> Result<u64> {
+        let s = slab.frame_spikes;
+        slab.frame_spikes = 0;
+        Ok(s)
     }
 
     /// Kernel 2: Sparse `Decode` over compacted `active_ids` (or bitmask fallback).
@@ -578,7 +599,7 @@ impl ComputeBackend for CpuBackend {
         error: &Self::VecBuf,
         learning_rate: f32,
         dt: f32,
-    ) -> Result<f32> {
+    ) -> Result<()> {
         let expected_err = slab.spec.output_vec_len();
         if error.data.len() != expected_err {
             return Err(NefError::DimensionMismatch {
@@ -622,7 +643,20 @@ impl ComputeBackend for CpuBackend {
             .sum();
 
         let denom = (slab.decoders.len().max(1)) as f64;
-        Ok((sum_abs_delta / denom) as f32)
+        slab.frame_pes_sum += sum_abs_delta / denom;
+        slab.frame_pes_steps += 1;
+        Ok(())
+    }
+
+    fn take_slab_pes_delta(&self, slab: &mut Self::SlabHandle) -> Result<f32> {
+        let avg = if slab.frame_pes_steps > 0 {
+            (slab.frame_pes_sum / slab.frame_pes_steps as f64) as f32
+        } else {
+            0.0
+        };
+        slab.frame_pes_sum = 0.0;
+        slab.frame_pes_steps = 0;
+        Ok(avg)
     }
 
     /// Kernel 5b: In-place Voja encoder rotation (zero delta buffer).
@@ -684,7 +718,7 @@ impl ComputeBackend for CpuBackend {
         input: &Self::VecBuf,
         output: &mut Self::VecBuf,
         dt: f32,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let spec = &layer.spec;
         let expected_in = spec.in_c * spec.in_h * spec.in_w;
         let expected_out = spec.output_vec_len();
@@ -772,7 +806,55 @@ impl ComputeBackend for CpuBackend {
             .sum();
 
         output.data.copy_from_slice(&layer.lowpass_out);
-        Ok(total_spikes)
+        layer.frame_spikes += total_spikes;
+        Ok(())
+    }
+
+    fn take_conv_spikes(&self, layer: &mut Self::ConvHandle) -> Result<u64> {
+        let s = layer.frame_spikes;
+        layer.frame_spikes = 0;
+        Ok(s)
+    }
+
+    fn bg_prepare_nuclei_inputs(
+        &self,
+        util: &Self::VecBuf,
+        str_d1_gaba: &Self::VecBuf,
+        str_d2_gaba: &Self::VecBuf,
+        stn_ampa: &Self::VecBuf,
+        gpe_gaba: &Self::VecBuf,
+        str_d1_in: &mut Self::VecBuf,
+        str_d2_in: &mut Self::VecBuf,
+        stn_in: &mut Self::VecBuf,
+        gpi_in: &mut Self::VecBuf,
+        gpe_in: &mut Self::VecBuf,
+    ) -> Result<()> {
+        let k = util.data.len();
+        let stn_sum: f32 = stn_ampa.data.iter().sum();
+        for i in 0..k {
+            let ui = util.data[i].clamp(0.0, 1.5);
+            str_d1_in.data[i] = 1.2 * ui;
+            str_d2_in.data[i] = 0.8 * ui;
+            stn_in.data[i] = ui - gpe_gaba.data[i];
+            gpi_in.data[i] = -str_d1_gaba.data[i] + 0.9 * stn_sum - 0.3 * gpe_gaba.data[i];
+            gpe_in.data[i] = -str_d2_gaba.data[i] + 0.9 * stn_sum;
+        }
+        Ok(())
+    }
+
+    fn bg_prepare_thalamus_input(
+        &self,
+        gpi_dec: &Self::VecBuf,
+        thal_filt: &Self::VecBuf,
+        thal_in: &mut Self::VecBuf,
+    ) -> Result<()> {
+        let k = gpi_dec.data.len();
+        let thal_sum: f32 = thal_filt.data.iter().sum();
+        for i in 0..k {
+            let inhib_others = thal_sum - thal_filt.data[i];
+            thal_in.data[i] = (1.0 - 3.0 * gpi_dec.data[i] - inhib_others).clamp(-2.0, 1.5);
+        }
+        Ok(())
     }
 
     fn dump_slab_state(&self, slab: &Self::SlabHandle) -> Result<SlabMutableState> {

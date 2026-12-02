@@ -49,7 +49,7 @@ struct dim3 {
     dim3(uint32_t x_ = 1, uint32_t y_ = 1, uint32_t z_ = 1) : x(x_), y(y_), z(z_) {}
 };
 struct uint3 { uint32_t x, y, z; };
-extern uint3 blockIdx, blockDim, threadIdx;
+extern uint3 blockIdx, blockDim, threadIdx, gridDim;
 static constexpr int warpSize = 32;
 
 inline void __syncthreads() {}
@@ -78,7 +78,9 @@ inline hipError_t hipMemGetInfo(size_t*, size_t*) { return 0; }
 inline hipError_t hipMalloc(void**, size_t) { return 0; }
 template <typename T> inline hipError_t hipMalloc(T** p, size_t s) { return hipMalloc(reinterpret_cast<void**>(p), s); }
 inline hipError_t hipFree(void*) { return 0; }
+typedef void* hipStream_t;
 inline hipError_t hipMemset(void*, int, size_t) { return 0; }
+inline hipError_t hipMemsetAsync(void*, int, size_t, hipStream_t = nullptr) { return 0; }
 inline hipError_t hipMemcpy(void*, const void*, size_t, hipMemcpyKind) { return 0; }
 inline hipError_t hipDeviceSynchronize() { return 0; }
 inline hipError_t hipGetLastError() { return 0; }

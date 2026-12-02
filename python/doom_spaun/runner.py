@@ -30,7 +30,7 @@ from doom_spaun.render_dashboard import DashboardRecorder
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run closed-loop DOOM-SPAUN spiking cognitive architecture")
     parser.add_argument("--scale", choices=["tiny", "dev", "realtime", "flex"], default="tiny")
-    parser.add_argument("--backend", choices=["auto", "cpu", "rocm"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "cpu", "metal", "rocm"], default="auto")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--scenario", default="synthetic", help="synthetic | my_way_home | deadly_corridor | basic | defend_the_center")
     parser.add_argument("--wad", type=str, default=None, help="Optional custom WAD path (e.g. DOOM1.WAD)")
@@ -107,6 +107,7 @@ def main() -> None:
 
             if st.done:
                 st = env.reset()
+                brain.reset_episode()
 
             rgb_h, rgb_w, _ = st.rgb.shape
             cmd = brain.step_frame(

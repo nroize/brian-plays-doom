@@ -209,6 +209,7 @@ dependencies = [
  "clap",
  "nef-core",
  "nef-cpu",
+ "nef-metal",
  "nef-rocm",
  "serde_json",
 ]
@@ -302,6 +303,14 @@ dependencies = [
  "nef-core",
  "rayon",
  "rustfft",
+]
+
+[[package]]
+name = "nef-metal"
+version = "0.1.0"
+dependencies = [
+ "nef-core",
+ "nef-cpu",
 ]
 
 [[package]]
@@ -410,6 +419,7 @@ dependencies = [
  "brain-model",
  "nef-core",
  "nef-cpu",
+ "nef-metal",
  "nef-rocm",
  "pyo3",
  "serde_json",

@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 brain-model = { path = "../brain-model" }
 nef-core = { path = "../nef-core" }
 nef-cpu = { path = "../nef-cpu" }
+nef-metal = { path = "../nef-metal" }
 nef-rocm = { path = "../nef-rocm" }
 pyo3 = { version = "0.23", features = ["extension-module"] }
 serde_json.workspace = true

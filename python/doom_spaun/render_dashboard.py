@@ -249,7 +249,7 @@ class DashboardRecorder:
             font=self.font_sm,
         )
         if len(self.pes_history) > 1:
-            mx_p = max(max(self.pes_history), 1e-8)
+            mx_p = max(max(self.pes_history) * 1.15, 1e-14)
             pts = []
             for idx, val in enumerate(self.pes_history):
                 px_s = pad + 6 + int(idx * (pw - 2 * pad - 12) / max(len(self.pes_history) - 1, 1))

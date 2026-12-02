@@ -125,11 +125,11 @@ impl<T> Drop for DeviceBuf<T> {
     }
 }
 
-/// Contiguous pure-f32 GPU LIF slab matching the SoA specification in `doom_spaun_scope.md`.
+/// Contiguous pure-f32 GPU LIF slab matching the SoA layout.
 pub struct LifSlabGpu {
     pub spec: SlabSpec,
     pub active_cap: u32,
-    pub last_spike_count: u64,
+    pub frame_pes_steps: u32,
 
     pub voltage: DeviceBuf<f32>,
     pub refractory_time: DeviceBuf<f32>,
@@ -139,6 +139,8 @@ pub struct LifSlabGpu {
     pub spikes_bits: DeviceBuf<u32>,
     pub active_ids: DeviceBuf<u32>,
     pub active_count: DeviceBuf<u32>,
+    pub frame_spikes: DeviceBuf<u64>,
+    pub frame_pes_sum: DeviceBuf<f32>,
     pub pre_filtered: Option<DeviceBuf<f32>>,
     pub encoder_scale: Option<DeviceBuf<f32>>,
 }
@@ -167,6 +169,8 @@ impl LifSlabGpu {
             spikes_bits: self.spikes_bits.ptr,
             active_ids: self.active_ids.ptr,
             active_count: self.active_count.ptr,
+            frame_spikes: self.frame_spikes.ptr,
+            frame_pes_sum: self.frame_pes_sum.ptr,
             pre_filtered: self
                 .pre_filtered
                 .as_ref()
@@ -420,6 +424,8 @@ impl ComputeBackend for HipBackend {
         let spikes_bits = DeviceBuf::alloc_zeroed(self.api.clone(), spec.spike_words())?;
         let active_ids = DeviceBuf::alloc(self.api.clone(), active_cap as usize)?;
         let active_count = DeviceBuf::alloc_zeroed(self.api.clone(), 1)?;
+        let frame_spikes = DeviceBuf::alloc_zeroed(self.api.clone(), 1)?;
+        let frame_pes_sum = DeviceBuf::alloc_zeroed(self.api.clone(), 1)?;
         let pre_filtered = if spec.plastic.has_pre_filtered() {
             Some(DeviceBuf::alloc_zeroed(self.api.clone(), n)?)
         } else {
@@ -450,7 +456,7 @@ impl ComputeBackend for HipBackend {
         Ok(LifSlabGpu {
             spec: spec.clone(),
             active_cap,
-            last_spike_count: 0,
+            frame_pes_steps: 0,
             voltage,
             refractory_time,
             bias,
@@ -459,6 +465,8 @@ impl ComputeBackend for HipBackend {
             spikes_bits,
             active_ids,
             active_count,
+            frame_spikes,
+            frame_pes_sum,
             pre_filtered,
             encoder_scale,
         })
@@ -488,6 +496,8 @@ impl ComputeBackend for HipBackend {
         let spikes_bits = DeviceBuf::alloc_zeroed(self.api.clone(), spec.spike_words())?;
         let active_ids = DeviceBuf::alloc(self.api.clone(), active_cap as usize)?;
         let active_count = DeviceBuf::alloc_zeroed(self.api.clone(), 1)?;
+        let frame_spikes = DeviceBuf::alloc_zeroed(self.api.clone(), 1)?;
+        let frame_pes_sum = DeviceBuf::alloc_zeroed(self.api.clone(), 1)?;
         let pre_filtered = if spec.plastic.has_pre_filtered() {
             Some(DeviceBuf::alloc_zeroed(self.api.clone(), n)?)
         } else {
@@ -519,7 +529,7 @@ impl ComputeBackend for HipBackend {
         Ok(LifSlabGpu {
             spec: spec.clone(),
             active_cap,
-            last_spike_count: 0,
+            frame_pes_steps: 0,
             voltage,
             refractory_time,
             bias,
@@ -528,6 +538,8 @@ impl ComputeBackend for HipBackend {
             spikes_bits,
             active_ids,
             active_count,
+            frame_spikes,
+            frame_pes_sum,
             pre_filtered,
             encoder_scale,
         })
@@ -644,7 +656,7 @@ impl ComputeBackend for HipBackend {
         slab: &mut Self::SlabHandle,
         x_in: &Self::VecBuf,
         dt: f32,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         if x_in.len() != slab.spec.input_vec_len() {
             return Err(NefError::DimensionMismatch {
                 expected: slab.spec.input_vec_len(),
@@ -652,12 +664,8 @@ impl ComputeBackend for HipBackend {
             });
         }
         let desc = slab.desc();
-        let mut spikes = 0u64;
-        let code =
-            unsafe { (self.api.encode_and_lif_step)(&desc, x_in.as_ptr(), dt, &mut spikes) };
-        self.api.check(code, "nef_hip_encode_and_lif_step")?;
-        slab.last_spike_count = spikes;
-        Ok(spikes)
+        let code = unsafe { (self.api.encode_and_lif_step)(&desc, x_in.as_ptr(), dt) };
+        self.api.check(code, "nef_hip_encode_and_lif_step")
     }
 
     fn sparse_decode(
@@ -673,10 +681,15 @@ impl ComputeBackend for HipBackend {
             });
         }
         let desc = slab.desc();
-        let code = unsafe {
-            (self.api.sparse_decode)(&desc, x_out.as_mut_ptr(), dt, slab.last_spike_count)
-        };
+        let code = unsafe { (self.api.sparse_decode)(&desc, x_out.as_mut_ptr(), dt) };
         self.api.check(code, "nef_hip_sparse_decode")
+    }
+
+    fn take_slab_spikes(&self, slab: &mut Self::SlabHandle) -> Result<u64> {
+        let mut h = [0u64; 1];
+        slab.frame_spikes.copy_to_slice(&mut h)?;
+        slab.frame_spikes.zero()?;
+        Ok(h[0])
     }
 
     fn lowpass_step(
@@ -739,7 +752,7 @@ impl ComputeBackend for HipBackend {
         error: &Self::VecBuf,
         learning_rate: f32,
         dt: f32,
-    ) -> Result<f32> {
+    ) -> Result<()> {
         if error.len() != slab.spec.output_vec_len() {
             return Err(NefError::DimensionMismatch {
                 expected: slab.spec.output_vec_len(),
@@ -747,12 +760,20 @@ impl ComputeBackend for HipBackend {
             });
         }
         let desc = slab.desc();
-        let mut mean_abs = 0.0_f32;
-        let code = unsafe {
-            (self.api.pes_update_inplace)(&desc, error.as_ptr(), learning_rate, dt, &mut mean_abs)
-        };
+        let code = unsafe { (self.api.pes_update_inplace)(&desc, error.as_ptr(), learning_rate, dt) };
         self.api.check(code, "nef_hip_pes_update_inplace")?;
-        Ok(mean_abs)
+        slab.frame_pes_steps += 1;
+        Ok(())
+    }
+
+    fn take_slab_pes_delta(&self, slab: &mut Self::SlabHandle) -> Result<f32> {
+        let mut h = [0.0_f32; 1];
+        slab.frame_pes_sum.copy_to_slice(&mut h)?;
+        slab.frame_pes_sum.zero()?;
+        let steps = slab.frame_pes_steps.max(1) as f32;
+        slab.frame_pes_steps = 0;
+        let total_dec = (slab.spec.n_neurons() * slab.spec.out_dim as usize).max(1) as f32;
+        Ok(h[0] / (total_dec * steps))
     }
 
     fn voja_update_inplace(
@@ -788,20 +809,66 @@ impl ComputeBackend for HipBackend {
         input: &Self::VecBuf,
         output: &mut Self::VecBuf,
         dt: f32,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let desc = layer.desc();
-        let mut spikes = 0u64;
+        let code =
+            unsafe { (self.api.spiking_conv2d_step)(&desc, input.as_ptr(), output.as_mut_ptr(), dt) };
+        self.api.check(code, "nef_hip_spiking_conv2d_step")
+    }
+
+    fn take_conv_spikes(&self, layer: &mut Self::ConvHandle) -> Result<u64> {
+        let mut h = [0u64; 1];
+        layer.spike_counter.copy_to_slice(&mut h)?;
+        layer.spike_counter.zero()?;
+        Ok(h[0])
+    }
+
+    fn bg_prepare_nuclei_inputs(
+        &self,
+        util: &Self::VecBuf,
+        str_d1_gaba: &Self::VecBuf,
+        str_d2_gaba: &Self::VecBuf,
+        stn_ampa: &Self::VecBuf,
+        gpe_gaba: &Self::VecBuf,
+        str_d1_in: &mut Self::VecBuf,
+        str_d2_in: &mut Self::VecBuf,
+        stn_in: &mut Self::VecBuf,
+        gpi_in: &mut Self::VecBuf,
+        gpe_in: &mut Self::VecBuf,
+    ) -> Result<()> {
         let code = unsafe {
-            (self.api.spiking_conv2d_step)(
-                &desc,
-                input.as_ptr(),
-                output.as_mut_ptr(),
-                dt,
-                &mut spikes,
+            (self.api.bg_prepare_nuclei_inputs)(
+                util.as_ptr(),
+                str_d1_gaba.as_ptr(),
+                str_d2_gaba.as_ptr(),
+                stn_ampa.as_ptr(),
+                gpe_gaba.as_ptr(),
+                str_d1_in.as_mut_ptr(),
+                str_d2_in.as_mut_ptr(),
+                stn_in.as_mut_ptr(),
+                gpi_in.as_mut_ptr(),
+                gpe_in.as_mut_ptr(),
+                util.len() as u32,
             )
         };
-        self.api.check(code, "nef_hip_spiking_conv2d_step")?;
-        Ok(spikes)
+        self.api.check(code, "nef_hip_bg_prepare_nuclei_inputs")
+    }
+
+    fn bg_prepare_thalamus_input(
+        &self,
+        gpi_dec: &Self::VecBuf,
+        thal_filt: &Self::VecBuf,
+        thal_in: &mut Self::VecBuf,
+    ) -> Result<()> {
+        let code = unsafe {
+            (self.api.bg_prepare_thalamus_input)(
+                gpi_dec.as_ptr(),
+                thal_filt.as_ptr(),
+                thal_in.as_mut_ptr(),
+                gpi_dec.len() as u32,
+            )
+        };
+        self.api.check(code, "nef_hip_bg_prepare_thalamus_input")
     }
 
     fn dump_slab_state(&self, slab: &Self::SlabHandle) -> Result<SlabMutableState> {

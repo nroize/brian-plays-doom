@@ -107,18 +107,27 @@ fn parity_build_lif_decode_pes_voja() {
     let mut gfilt = gpu.alloc_vec(16).unwrap();
 
     let dt = 0.001;
-    for step in 0..40 {
-        let cs = cpu.encode_lif_and_decode(&mut cpu_slab, &cx, &mut cout, dt).unwrap();
-        let gs = gpu.encode_lif_and_decode(&mut gpu_slab, &gx, &mut gout, dt).unwrap();
-        assert_eq!(cs, gs, "spike count mismatch at step {step}");
+    cpu.begin_frame().unwrap();
+    gpu.begin_frame().unwrap();
+    for _step in 0..40 {
+        cpu.encode_lif_and_decode(&mut cpu_slab, &cx, &mut cout, dt).unwrap();
+        gpu.encode_lif_and_decode(&mut gpu_slab, &gx, &mut gout, dt).unwrap();
 
         cpu.lowpass_step(&mut cfilt, &cout, 0.01, dt).unwrap();
         gpu.lowpass_step(&mut gfilt, &gout, 0.01, dt).unwrap();
 
-        let cd = cpu.pes_update_inplace(&mut cpu_slab, &ce, 2e-4, dt).unwrap();
-        let gd = gpu.pes_update_inplace(&mut gpu_slab, &ge, 2e-4, dt).unwrap();
-        assert!((cd - gd).abs() < 1e-6, "pes delta mismatch {cd} vs {gd}");
+        cpu.pes_update_inplace(&mut cpu_slab, &ce, 2e-4, dt).unwrap();
+        gpu.pes_update_inplace(&mut gpu_slab, &ge, 2e-4, dt).unwrap();
     }
+    cpu.flush_frame().unwrap();
+    gpu.flush_frame().unwrap();
+
+    let cs = cpu.take_slab_spikes(&mut cpu_slab).unwrap();
+    let gs = gpu.take_slab_spikes(&mut gpu_slab).unwrap();
+    assert_eq!(cs, gs, "accumulated spike count mismatch");
+    let cd = cpu.take_slab_pes_delta(&mut cpu_slab).unwrap();
+    let gd = gpu.take_slab_pes_delta(&mut gpu_slab).unwrap();
+    assert!((cd - gd).abs() < 1e-6, "pes delta mismatch {cd} vs {gd}");
 
     let mut cf = vec![0.0; 16];
     let mut gf = vec![0.0; 16];
@@ -240,15 +249,75 @@ fn parity_circconv_and_spiking_conv2d() {
     let mut cout = cpu.alloc_vec(conv_spec.output_vec_len()).unwrap();
     let mut gout = gpu.alloc_vec(conv_spec.output_vec_len()).unwrap();
 
+    cpu.begin_frame().unwrap();
+    gpu.begin_frame().unwrap();
     for _ in 0..20 {
-        let cs = cpu.spiking_conv2d_step(&mut cconv, &cin, &mut cout, 0.001).unwrap();
-        let gs = gpu.spiking_conv2d_step(&mut gconv, &gin, &mut gout, 0.001).unwrap();
-        assert_eq!(cs, gs);
+        cpu.spiking_conv2d_step(&mut cconv, &cin, &mut cout, 0.001).unwrap();
+        gpu.spiking_conv2d_step(&mut gconv, &gin, &mut gout, 0.001).unwrap();
     }
+    cpu.flush_frame().unwrap();
+    gpu.flush_frame().unwrap();
+    let cs = cpu.take_conv_spikes(&mut cconv).unwrap();
+    let gs = gpu.take_conv_spikes(&mut gconv).unwrap();
+    assert_eq!(cs, gs, "spiking_conv2d spike count mismatch");
     let mut ch = vec![0.0; conv_spec.output_vec_len()];
     let mut gh = vec![0.0; conv_spec.output_vec_len()];
     cpu.download_vec(&cout, &mut ch).unwrap();
     gpu.download_vec(&gout, &mut gh).unwrap();
     let diff = max_abs_diff(&ch, &gh);
     assert!(diff < 1e-5, "spiking_conv2d diff {diff}");
+
+    // Device-side BG routing parity
+    let util_v = [0.85_f32, 0.4, 0.55, 0.3, 0.25, 1.1, 0.6, 0.2];
+    let d1_v = [0.3_f32, 0.1, 0.2, 0.05, 0.05, 0.5, 0.2, 0.01];
+    let d2_v = [0.2_f32, 0.15, 0.1, 0.05, 0.1, 0.3, 0.1, 0.05];
+    let stn_v = [0.6_f32, 0.3, 0.4, 0.2, 0.2, 0.8, 0.4, 0.1];
+    let gpe_v = [0.1_f32, 0.2, 0.15, 0.1, 0.1, 0.25, 0.1, 0.05];
+    let gpi_v = [0.05_f32, 0.4, 0.3, 0.5, 0.6, 0.02, 0.25, 0.7];
+    let thal_v = [0.7_f32, 0.0, 0.1, 0.0, 0.0, 0.85, 0.1, 0.0];
+
+    let mk_c = |v: &[f32]| {
+        let mut b = cpu.alloc_vec(8).unwrap();
+        cpu.upload_vec(&mut b, v).unwrap();
+        b
+    };
+    let mk_g = |v: &[f32]| {
+        let mut b = gpu.alloc_vec(8).unwrap();
+        gpu.upload_vec(&mut b, v).unwrap();
+        b
+    };
+    let (cu, cd1, cd2, cstn, cgpe, cgpi, cth) = (
+        mk_c(&util_v), mk_c(&d1_v), mk_c(&d2_v), mk_c(&stn_v), mk_c(&gpe_v), mk_c(&gpi_v), mk_c(&thal_v),
+    );
+    let (gu, gd1, gd2, gstn, ggpe, ggpi, gth) = (
+        mk_g(&util_v), mk_g(&d1_v), mk_g(&d2_v), mk_g(&stn_v), mk_g(&gpe_v), mk_g(&gpi_v), mk_g(&thal_v),
+    );
+    let (mut c_d1i, mut c_d2i, mut c_stni, mut c_gpii, mut c_gpei, mut c_thi) = (
+        cpu.alloc_vec(8).unwrap(), cpu.alloc_vec(8).unwrap(), cpu.alloc_vec(8).unwrap(),
+        cpu.alloc_vec(8).unwrap(), cpu.alloc_vec(8).unwrap(), cpu.alloc_vec(8).unwrap(),
+    );
+    let (mut g_d1i, mut g_d2i, mut g_stni, mut g_gpii, mut g_gpei, mut g_thi) = (
+        gpu.alloc_vec(8).unwrap(), gpu.alloc_vec(8).unwrap(), gpu.alloc_vec(8).unwrap(),
+        gpu.alloc_vec(8).unwrap(), gpu.alloc_vec(8).unwrap(), gpu.alloc_vec(8).unwrap(),
+    );
+    cpu.bg_prepare_nuclei_inputs(&cu, &cd1, &cd2, &cstn, &cgpe, &mut c_d1i, &mut c_d2i, &mut c_stni, &mut c_gpii, &mut c_gpei).unwrap();
+    gpu.bg_prepare_nuclei_inputs(&gu, &gd1, &gd2, &gstn, &ggpe, &mut g_d1i, &mut g_d2i, &mut g_stni, &mut g_gpii, &mut g_gpei).unwrap();
+    cpu.bg_prepare_thalamus_input(&cgpi, &cth, &mut c_thi).unwrap();
+    gpu.bg_prepare_thalamus_input(&ggpi, &gth, &mut g_thi).unwrap();
+
+    for (cbuf, gbuf, label) in [
+        (&c_d1i, &g_d1i, "str_d1_in"),
+        (&c_d2i, &g_d2i, "str_d2_in"),
+        (&c_stni, &g_stni, "stn_in"),
+        (&c_gpii, &g_gpii, "gpi_in"),
+        (&c_gpei, &g_gpei, "gpe_in"),
+        (&c_thi, &g_thi, "thal_in"),
+    ] {
+        let mut ch = vec![0.0; 8];
+        let mut gh = vec![0.0; 8];
+        cpu.download_vec(cbuf, &mut ch).unwrap();
+        gpu.download_vec(gbuf, &mut gh).unwrap();
+        let d = max_abs_diff(&ch, &gh);
+        assert!(d < 1e-6, "bg routing {label} diff {d}");
+    }
 }

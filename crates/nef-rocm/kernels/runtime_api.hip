@@ -18,9 +18,6 @@
 #include <vector>
 
 static thread_local char g_last_error[512] = "ok";
-#ifndef NEF_HIP_CPU_SIM
-static float* g_pes_sum_scratch = nullptr;
-#endif
 
 static void set_error(const char* msg) {
     if (msg != nullptr) {
@@ -277,10 +274,9 @@ NEF_API int32_t nef_hip_build_slab(
 NEF_API int32_t nef_hip_encode_and_lif_step(
     const NefLifSlabDesc* slab,
     const float* d_x_in,
-    float dt,
-    uint64_t* out_spike_count
+    float dt
 ) {
-    if (!slab || !d_x_in || !out_spike_count) return NEF_ERR_INVALID_ARG;
+    if (!slab || !d_x_in) return NEF_ERR_INVALID_ARG;
     float lp_a = (slab->pre_tau > 0.0f) ? static_cast<float>(std::exp(-static_cast<double>(dt) / static_cast<double>(slab->pre_tau))) : 0.0f;
     float lp_b = 1.0f - lp_a;
 
@@ -316,10 +312,10 @@ NEF_API int32_t nef_hip_encode_and_lif_step(
         }
     }
     *slab->active_count = active_cnt;
-    *out_spike_count = static_cast<uint64_t>(active_cnt);
+    *slab->frame_spikes += static_cast<uint64_t>(active_cnt);
     return NEF_OK;
 #else
-    HIP_CHECK(hipMemset(slab->active_count, 0, sizeof(uint32_t)));
+    HIP_CHECK(hipMemsetAsync(slab->active_count, 0, sizeof(uint32_t), 0));
     uint32_t threads = 256;
     uint32_t blocks = static_cast<uint32_t>((slab->n_neurons + threads - 1) / threads);
     hipLaunchKernelGGL(
@@ -335,9 +331,6 @@ NEF_API int32_t nef_hip_encode_and_lif_step(
         lp_b
     );
     HIP_CHECK(hipGetLastError());
-    uint32_t h_count = 0;
-    HIP_CHECK(hipMemcpy(&h_count, slab->active_count, sizeof(uint32_t), hipMemcpyDeviceToHost));
-    *out_spike_count = static_cast<uint64_t>(h_count);
     return NEF_OK;
 #endif
 }
@@ -345,8 +338,7 @@ NEF_API int32_t nef_hip_encode_and_lif_step(
 NEF_API int32_t nef_hip_sparse_decode(
     const NefLifSlabDesc* slab,
     float* d_x_out,
-    float dt,
-    uint64_t spike_count
+    float dt
 ) {
     if (!slab || !d_x_out) return NEF_ERR_INVALID_ARG;
     uint64_t out_len = slab->n_logical_dims * slab->out_dim;
@@ -354,6 +346,7 @@ NEF_API int32_t nef_hip_sparse_decode(
 
 #ifdef NEF_HIP_CPU_SIM
     std::memset(d_x_out, 0, static_cast<size_t>(out_len * sizeof(float)));
+    uint64_t spike_count = static_cast<uint64_t>(*slab->active_count);
     if (spike_count == 0) return NEF_OK;
 
     if (spike_count <= slab->active_cap) {
@@ -390,44 +383,15 @@ NEF_API int32_t nef_hip_sparse_decode(
     }
     return NEF_OK;
 #else
-    HIP_CHECK(hipMemset(d_x_out, 0, static_cast<size_t>(out_len * sizeof(float))));
-    if (spike_count == 0) return NEF_OK;
-
+    HIP_CHECK(hipMemsetAsync(d_x_out, 0, static_cast<size_t>(out_len * sizeof(float)), 0));
     uint32_t threads = 256;
-    if (spike_count <= slab->active_cap) {
-        uint32_t cnt = static_cast<uint32_t>(spike_count);
-        uint32_t blocks = (cnt + threads - 1) / threads;
-        if (out_len <= 64) {
-            hipLaunchKernelGGL(
-                kernel_sparse_decode_small_out,
-                dim3(blocks),
-                dim3(threads),
-                0,
-                0,
-                *slab,
-                d_x_out,
-                scale,
-                cnt,
-                static_cast<uint32_t>(out_len)
-            );
-        } else {
-            hipLaunchKernelGGL(
-                kernel_sparse_decode_active,
-                dim3(blocks),
-                dim3(threads),
-                0,
-                0,
-                *slab,
-                d_x_out,
-                scale,
-                cnt
-            );
-        }
-    } else {
-        uint64_t n_words = (slab->n_neurons + 31ull) / 32ull;
-        uint32_t blocks = static_cast<uint32_t>((n_words + threads - 1) / threads);
+    uint32_t est_active = static_cast<uint32_t>((slab->n_neurons / 8ull) + 256ull);
+    uint32_t blocks = (est_active + threads - 1) / threads;
+    if (blocks < 1) blocks = 1;
+    if (blocks > 4096) blocks = 4096;
+    if (out_len <= 64) {
         hipLaunchKernelGGL(
-            kernel_sparse_decode_bitmask,
+            kernel_sparse_decode_small_auto,
             dim3(blocks),
             dim3(threads),
             0,
@@ -435,7 +399,18 @@ NEF_API int32_t nef_hip_sparse_decode(
             *slab,
             d_x_out,
             scale,
-            n_words
+            static_cast<uint32_t>(out_len)
+        );
+    } else {
+        hipLaunchKernelGGL(
+            kernel_sparse_decode_auto,
+            dim3(blocks),
+            dim3(threads),
+            0,
+            0,
+            *slab,
+            d_x_out,
+            scale
         );
     }
     HIP_CHECK(hipGetLastError());
@@ -625,10 +600,9 @@ NEF_API int32_t nef_hip_pes_update_inplace(
     const NefLifSlabDesc* slab,
     const float* d_error,
     float learning_rate,
-    float dt,
-    float* out_mean_abs_delta
+    float dt
 ) {
-    if (!slab || !d_error || !slab->pre_filtered || !out_mean_abs_delta) return NEF_ERR_INVALID_ARG;
+    if (!slab || !d_error || !slab->pre_filtered || !slab->frame_pes_sum) return NEF_ERR_INVALID_ARG;
     double n_per_logical = static_cast<double>(slab->neurons_per_ens) * static_cast<double>(slab->groups_per_logical);
     float alpha = static_cast<float>(-static_cast<double>(learning_rate) * static_cast<double>(dt) / n_per_logical);
 
@@ -645,14 +619,9 @@ NEF_API int32_t nef_hip_pes_update_inplace(
             sum_abs += std::fabs(static_cast<double>(delta));
         }
     }
-    uint64_t total_dec = slab->n_neurons * slab->out_dim;
-    *out_mean_abs_delta = total_dec > 0 ? static_cast<float>(sum_abs / static_cast<double>(total_dec)) : 0.0f;
+    *slab->frame_pes_sum += static_cast<float>(sum_abs);
     return NEF_OK;
 #else
-    if (g_pes_sum_scratch == nullptr) {
-        HIP_CHECK(hipMalloc(&g_pes_sum_scratch, sizeof(float)));
-    }
-    HIP_CHECK(hipMemset(g_pes_sum_scratch, 0, sizeof(float)));
     uint32_t threads = 256;
     uint32_t blocks = static_cast<uint32_t>((slab->n_neurons + threads - 1) / threads);
     hipLaunchKernelGGL(
@@ -664,13 +633,9 @@ NEF_API int32_t nef_hip_pes_update_inplace(
         *slab,
         d_error,
         alpha,
-        g_pes_sum_scratch
+        slab->frame_pes_sum
     );
     HIP_CHECK(hipGetLastError());
-    float h_sum = 0.0f;
-    HIP_CHECK(hipMemcpy(&h_sum, g_pes_sum_scratch, sizeof(float), hipMemcpyDeviceToHost));
-    uint64_t total_dec = slab->n_neurons * slab->out_dim;
-    *out_mean_abs_delta = total_dec > 0 ? (h_sum / static_cast<float>(total_dec)) : 0.0f;
     return NEF_OK;
 #endif
 }
@@ -722,10 +687,9 @@ NEF_API int32_t nef_hip_spiking_conv2d_step(
     const NefConvLayerDesc* layer,
     const float* d_input,
     float* d_output,
-    float dt,
-    uint64_t* out_spike_count
+    float dt
 ) {
-    if (!layer || !d_input || !d_output || !out_spike_count) return NEF_ERR_INVALID_ARG;
+    if (!layer || !d_input || !d_output) return NEF_ERR_INVALID_ARG;
     float lp_a = (layer->tau_syn > 0.0f) ? static_cast<float>(std::exp(-static_cast<double>(dt) / static_cast<double>(layer->tau_syn))) : 0.0f;
     float lp_b = 1.0f - lp_a;
     float rate_scale = (layer->amplitude / dt) / (200.0f * static_cast<float>(layer->pop_per_channel));
@@ -778,31 +742,121 @@ NEF_API int32_t nef_hip_spiking_conv2d_step(
         layer->lowpass_out[pix] = lp_val;
         d_output[pix] = lp_val;
     }
-    *out_spike_count = total_spikes;
+    *layer->spike_counter += total_spikes;
     return NEF_OK;
 #else
-    HIP_CHECK(hipMemset(layer->spike_counter, 0, sizeof(uint64_t)));
-    uint64_t total_pixels = static_cast<uint64_t>(layer->out_c_base) * layer->out_h * layer->out_w;
-    uint32_t threads = 256;
-    uint32_t blocks = static_cast<uint32_t>((total_pixels + threads - 1) / threads);
+    if (layer->kernel_size == 3u && layer->stride <= 2u) {
+        uint32_t gx = (layer->out_w + 15u) / 16u;
+        uint32_t gy = (layer->out_h + 15u) / 16u;
+        uint32_t gz = (layer->out_c_base + 3u) / 4u;
+        hipLaunchKernelGGL(
+            kernel_spiking_conv2d_3x3_tiled,
+            dim3(gx, gy, gz),
+            dim3(16, 16, 1),
+            0,
+            0,
+            *layer,
+            d_input,
+            d_output,
+            dt,
+            lp_a,
+            lp_b,
+            rate_scale
+        );
+    } else {
+        uint64_t total_pixels = static_cast<uint64_t>(layer->out_c_base) * layer->out_h * layer->out_w;
+        uint32_t threads = 256;
+        uint32_t blocks = static_cast<uint32_t>((total_pixels + threads - 1) / threads);
+        hipLaunchKernelGGL(
+            kernel_spiking_conv2d_step,
+            dim3(blocks),
+            dim3(threads),
+            0,
+            0,
+            *layer,
+            d_input,
+            d_output,
+            dt,
+            lp_a,
+            lp_b,
+            rate_scale
+        );
+    }
+    HIP_CHECK(hipGetLastError());
+    return NEF_OK;
+#endif
+}
+
+NEF_API int32_t nef_hip_bg_prepare_nuclei_inputs(
+    const float* util,
+    const float* str_d1_gaba,
+    const float* str_d2_gaba,
+    const float* stn_ampa,
+    const float* gpe_gaba,
+    float* str_d1_in,
+    float* str_d2_in,
+    float* stn_in,
+    float* gpi_in,
+    float* gpe_in,
+    uint32_t n_actions
+) {
+    if (n_actions == 0) return NEF_OK;
+#ifdef NEF_HIP_CPU_SIM
+    float stn_sum = 0.0f;
+    for (uint32_t k = 0; k < n_actions; ++k) stn_sum += stn_ampa[k];
+    for (uint32_t i = 0; i < n_actions; ++i) {
+        float ui = util[i];
+        if (ui < 0.0f) ui = 0.0f;
+        if (ui > 1.5f) ui = 1.5f;
+        str_d1_in[i] = 1.2f * ui;
+        str_d2_in[i] = 0.8f * ui;
+        stn_in[i] = ui - gpe_gaba[i];
+        gpi_in[i] = -str_d1_gaba[i] + 0.9f * stn_sum - 0.3f * gpe_gaba[i];
+        gpe_in[i] = -str_d2_gaba[i] + 0.9f * stn_sum;
+    }
+    return NEF_OK;
+#else
     hipLaunchKernelGGL(
-        kernel_spiking_conv2d_step,
-        dim3(blocks),
-        dim3(threads),
+        kernel_bg_prepare_nuclei_inputs,
+        dim3(1),
+        dim3(n_actions < 32 ? 32 : n_actions),
         0,
         0,
-        *layer,
-        d_input,
-        d_output,
-        dt,
-        lp_a,
-        lp_b,
-        rate_scale
+        util, str_d1_gaba, str_d2_gaba, stn_ampa, gpe_gaba,
+        str_d1_in, str_d2_in, stn_in, gpi_in, gpe_in, n_actions
     );
     HIP_CHECK(hipGetLastError());
-    uint64_t h_spikes = 0;
-    HIP_CHECK(hipMemcpy(&h_spikes, layer->spike_counter, sizeof(uint64_t), hipMemcpyDeviceToHost));
-    *out_spike_count = h_spikes;
+    return NEF_OK;
+#endif
+}
+
+NEF_API int32_t nef_hip_bg_prepare_thalamus_input(
+    const float* gpi_dec,
+    const float* thal_filt,
+    float* thal_in,
+    uint32_t n_actions
+) {
+    if (n_actions == 0) return NEF_OK;
+#ifdef NEF_HIP_CPU_SIM
+    float thal_sum = 0.0f;
+    for (uint32_t k = 0; k < n_actions; ++k) thal_sum += thal_filt[k];
+    for (uint32_t i = 0; i < n_actions; ++i) {
+        float v = 1.0f - 3.0f * gpi_dec[i] - (thal_sum - thal_filt[i]);
+        if (v < -2.0f) v = -2.0f;
+        if (v > 1.5f) v = 1.5f;
+        thal_in[i] = v;
+    }
+    return NEF_OK;
+#else
+    hipLaunchKernelGGL(
+        kernel_bg_prepare_thalamus_input,
+        dim3(1),
+        dim3(n_actions < 32 ? 32 : n_actions),
+        0,
+        0,
+        gpi_dec, thal_filt, thal_in, n_actions
+    );
+    HIP_CHECK(hipGetLastError());
     return NEF_OK;
 #endif
 }

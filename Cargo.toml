@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/nef-core",
     "crates/nef-cpu",
+    "crates/nef-metal",
     "crates/nef-rocm",
     "crates/brain-model",
     "crates/doom-cli",
@@ -13,6 +14,7 @@ members = [
 default-members = [
     "crates/nef-core",
     "crates/nef-cpu",
+    "crates/nef-metal",
     "crates/nef-rocm",
     "crates/brain-model",
     "crates/doom-cli",

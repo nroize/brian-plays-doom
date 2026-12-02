@@ -11,6 +11,7 @@ use brain_model::{
 use clap::{Parser, Subcommand};
 use nef_core::{ComputeBackend, ConvLayerSpec, DecoderTarget, EncoderInit, LifParams, PlasticMode, SlabSpec};
 use nef_cpu::CpuBackend;
+use nef_metal::MetalBackend;
 use nef_rocm::HipBackend;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -18,7 +19,7 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(
     name = "doom-spaun",
-    about = "DOOM-SPAUN (>1B LIF Neurons on AMD ROCm/HIP) — Rust + HIP Runtime CLI"
+    about = "DOOM-SPAUN (>1B LIF Neurons on AMD ROCm/HIP & Apple Silicon Metal) — Rust Runtime CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,8 +34,10 @@ enum Commands {
         #[arg(long, default_value = "all")]
         scale: String,
     },
-    /// Verify numerical parity between `nef-cpu` and `nef-rocm` across all 6 kernels + solver.
+    /// Verify numerical parity between `nef-cpu` and a GPU backend (`auto` | `metal` | `rocm`).
     Parity {
+        #[arg(long, default_value = "auto")]
+        backend: String,
         #[arg(long, default_value_t = 0)]
         device: i32,
     },
@@ -59,6 +62,9 @@ enum Commands {
         /// Optional checkpoint path to benchmark save/load speed (and save on yield)
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// Print per-region ms/tick profiling breakdown after benchmark
+        #[arg(long, default_value_t = false)]
+        profile: bool,
     },
     /// Run Phase 0 closed-loop 2D maze exploration proving live SSP cognitive map + Voja/PES + BG WTA.
     Gridworld {
@@ -81,7 +87,7 @@ fn main() {
     let cli = Cli::parse();
     match cli.command {
         Commands::Info { scale } => cmd_info(&scale),
-        Commands::Parity { device } => cmd_parity(device),
+        Commands::Parity { backend, device } => cmd_parity(&backend, device),
         Commands::Bench {
             scale,
             backend,
@@ -91,6 +97,7 @@ fn main() {
             max_minutes,
             yield_on_file,
             checkpoint,
+            profile,
         } => cmd_bench(
             &scale,
             &backend,
@@ -100,6 +107,7 @@ fn main() {
             max_minutes,
             yield_on_file,
             checkpoint,
+            profile,
         ),
         Commands::Gridworld {
             scale,
@@ -115,12 +123,12 @@ fn main() {
 fn cmd_info(scale: &str) {
     println!("=== DOOM-SPAUN Hardware & Backend Probe ===");
     let cpu = CpuBackend::new();
-    println!("  CPU Backend : {} — {}", cpu.name(), cpu.device_name());
-    match HipBackend::try_new(0) {
+    println!("  CPU Backend   : {} — {}", cpu.name(), cpu.device_name());
+    match MetalBackend::try_new() {
         Ok(gpu) => {
             let mem = gpu.mem_info();
             println!(
-                "  HIP Backend : {} — {} ({:.2} GiB free / {:.2} GiB total)",
+                "  Metal Backend : {} — {} ({:.2} GiB free / {:.2} GiB max working set)",
                 gpu.name(),
                 gpu.device_name(),
                 mem.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -128,7 +136,22 @@ fn cmd_info(scale: &str) {
             );
         }
         Err(e) => {
-            println!("  HIP Backend : unavailable ({e})");
+            println!("  Metal Backend : unavailable ({e})");
+        }
+    }
+    match HipBackend::try_new(0) {
+        Ok(gpu) => {
+            let mem = gpu.mem_info();
+            println!(
+                "  HIP Backend   : {} — {} ({:.2} GiB free / {:.2} GiB total)",
+                gpu.name(),
+                gpu.device_name(),
+                mem.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                mem.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
+        Err(e) => {
+            println!("  HIP Backend   : unavailable ({e})");
         }
     }
     println!();
@@ -160,17 +183,43 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-fn cmd_parity(device: i32) {
+fn cmd_parity(backend_str: &str, device: i32) {
+    match backend_str.to_ascii_lowercase().as_str() {
+        "metal" => {
+            let gpu = MetalBackend::try_new().unwrap_or_else(|e| {
+                eprintln!("ERROR: Cannot initialize Metal backend: {e}");
+                std::process::exit(1);
+            });
+            run_parity_with_backend(gpu);
+        }
+        "rocm" | "hip" => {
+            let gpu = HipBackend::try_new(device).unwrap_or_else(|e| {
+                eprintln!("ERROR: Cannot load HIP backend for parity check: {e}");
+                eprintln!("Hint on Mac: run `./scripts/test_hip_kernels_mac.sh` and set DOOM_SPAUN_ROCM_LIB=target/hip-cpusim/libnef_rocm_kernels_cpusim.dylib");
+                std::process::exit(1);
+            });
+            run_parity_with_backend(gpu);
+        }
+        _ => {
+            if let Ok(gpu) = HipBackend::try_new(device) {
+                run_parity_with_backend(gpu);
+            } else if let Ok(gpu) = MetalBackend::try_new() {
+                run_parity_with_backend(gpu);
+            } else {
+                eprintln!("ERROR: Neither HIP nor Metal GPU backend is available.");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn run_parity_with_backend<G: ComputeBackend>(gpu: G) {
     let cpu = CpuBackend::new();
-    let gpu = HipBackend::try_new(device).unwrap_or_else(|e| {
-        eprintln!("ERROR: Cannot load HIP backend for parity check: {e}");
-        eprintln!("Hint on Mac: run `./scripts/test_hip_kernels_mac.sh` and set DOOM_SPAUN_ROCM_LIB=target/hip-cpusim/libnef_rocm_kernels_cpusim.dylib");
-        std::process::exit(1);
-    });
 
     println!(
-        "=== CPU ({}) vs HIP ({}) Parity Suite ===",
+        "=== CPU ({}) vs {} ({}) Parity Suite ===",
         cpu.device_name(),
+        gpu.name(),
         gpu.device_name()
     );
 
@@ -219,23 +268,27 @@ fn cmd_parity(device: i32) {
     cpu.upload_vec(&mut ce, &e).unwrap();
     gpu.upload_vec(&mut ge, &e).unwrap();
 
-    let mut total_c_spikes = 0u64;
-    let mut total_g_spikes = 0u64;
+    cpu.begin_frame().unwrap();
+    gpu.begin_frame().unwrap();
     for _ in 0..50 {
-        total_c_spikes += cpu.encode_lif_and_decode(&mut cs, &cx, &mut co, 0.001).unwrap();
-        total_g_spikes += gpu.encode_lif_and_decode(&mut gs, &gx, &mut go, 0.001).unwrap();
+        cpu.encode_lif_and_decode(&mut cs, &cx, &mut co, 0.001).unwrap();
+        gpu.encode_lif_and_decode(&mut gs, &gx, &mut go, 0.001).unwrap();
         cpu.lowpass_step(&mut cf, &co, 0.01, 0.001).unwrap();
         gpu.lowpass_step(&mut gf, &go, 0.01, 0.001).unwrap();
         cpu.pes_update_inplace(&mut cs, &ce, 2e-4, 0.001).unwrap();
         gpu.pes_update_inplace(&mut gs, &ge, 2e-4, 0.001).unwrap();
     }
+    cpu.flush_frame().unwrap();
+    gpu.flush_frame().unwrap();
+    let total_c_spikes = cpu.take_slab_spikes(&mut cs).unwrap();
+    let total_g_spikes = gpu.take_slab_spikes(&mut gs).unwrap();
     let mut cf_h = vec![0.0; 32];
     let mut gf_h = vec![0.0; 32];
     cpu.download_vec(&cf, &mut cf_h).unwrap();
     gpu.download_vec(&gf, &mut gf_h).unwrap();
     let lif_err = max_abs_diff(&cf_h, &gf_h);
     println!(
-        "  [K1+K2+K3+K5] LIF+Decode+Lowpass+PES diff   : {:.3e} (spikes CPU={} vs HIP={})",
+        "  [K1+K2+K3+K5] LIF+Decode+Lowpass+PES diff   : {:.3e} (spikes CPU={} vs GPU={})",
         lif_err, total_c_spikes, total_g_spikes
     );
 
@@ -324,6 +377,7 @@ fn cmd_bench(
     max_minutes: Option<f64>,
     yield_on_file: Option<PathBuf>,
     checkpoint: Option<PathBuf>,
+    profile: bool,
 ) {
     let preset = ScalePreset::parse(scale_str).unwrap_or_else(|| {
         eprintln!("Unknown scale '{scale_str}'");
@@ -332,20 +386,33 @@ fn cmd_bench(
     let cfg = ScaleConfig::from_preset(preset);
     let guard = YieldGuard::new(max_minutes, yield_on_file);
 
-    let use_rocm = match backend_str.to_ascii_lowercase().as_str() {
-        "rocm" | "hip" | "gpu" => true,
-        "cpu" => false,
-        _ => HipBackend::try_new(device).is_ok(),
-    };
-
-    if use_rocm {
-        let gpu = HipBackend::try_new(device).unwrap_or_else(|e| {
-            eprintln!("Failed to initialize ROCm/HIP backend: {e}");
-            std::process::exit(1);
-        });
-        run_bench_with_backend(gpu, cfg, frames, ticks, &guard, checkpoint);
-    } else {
-        run_bench_with_backend(CpuBackend::new(), cfg, frames, ticks, &guard, checkpoint);
+    match backend_str.to_ascii_lowercase().as_str() {
+        "rocm" | "hip" => {
+            let gpu = HipBackend::try_new(device).unwrap_or_else(|e| {
+                eprintln!("Failed to initialize ROCm/HIP backend: {e}");
+                std::process::exit(1);
+            });
+            run_bench_with_backend(gpu, cfg, frames, ticks, &guard, checkpoint, profile);
+        }
+        "metal" => {
+            let gpu = MetalBackend::try_new().unwrap_or_else(|e| {
+                eprintln!("Failed to initialize Metal backend: {e}");
+                std::process::exit(1);
+            });
+            run_bench_with_backend(gpu, cfg, frames, ticks, &guard, checkpoint, profile);
+        }
+        "cpu" => {
+            run_bench_with_backend(CpuBackend::new(), cfg, frames, ticks, &guard, checkpoint, profile);
+        }
+        _ => {
+            if let Ok(gpu) = HipBackend::try_new(device) {
+                run_bench_with_backend(gpu, cfg, frames, ticks, &guard, checkpoint, profile);
+            } else if let Ok(gpu) = MetalBackend::try_new() {
+                run_bench_with_backend(gpu, cfg, frames, ticks, &guard, checkpoint, profile);
+            } else {
+                run_bench_with_backend(CpuBackend::new(), cfg, frames, ticks, &guard, checkpoint, profile);
+            }
+        }
     }
 }
 
@@ -356,6 +423,7 @@ fn run_bench_with_backend<B: ComputeBackend>(
     ticks: u32,
     guard: &YieldGuard,
     checkpoint: Option<PathBuf>,
+    profile: bool,
 ) {
     println!("{}", cfg.budget().format_table());
     println!(
@@ -445,6 +513,16 @@ fn run_bench_with_backend<B: ComputeBackend>(
         1000.0 / (avg_ms_tick * ticks as f64).max(1e-6),
     );
 
+    if profile {
+        println!("\nPer-Region GPU Profile (averaged over {ticks} ticks):");
+        let regions = brain.profile_regions(ticks).expect("profile_regions failed");
+        let sum_ms: f64 = regions.iter().map(|(_, ms)| *ms).sum();
+        for (name, ms) in regions {
+            let pct = if sum_ms > 0.0 { 100.0 * ms / sum_ms } else { 0.0 };
+            println!("  {:<28} : {:>7.2} ms/tick ({:>5.1}%)", name, ms, pct);
+        }
+    }
+
     if let Some(ref p) = checkpoint {
         let t_save = Instant::now();
         let bytes = brain.save_checkpoint(p).expect("checkpoint save failed");
@@ -479,17 +557,27 @@ fn cmd_gridworld(
     let preset = ScalePreset::parse(scale_str).unwrap_or(ScalePreset::Tiny);
     let cfg = ScaleConfig::from_preset(preset);
 
-    let use_rocm = match backend_str.to_ascii_lowercase().as_str() {
-        "rocm" | "hip" | "gpu" => true,
-        "cpu" => false,
-        _ => HipBackend::try_new(device).is_ok(),
-    };
-
-    if use_rocm {
-        let gpu = HipBackend::try_new(device).expect("HIP backend init failed");
-        run_gridworld(gpu, cfg, frames, ticks, checkpoint);
-    } else {
-        run_gridworld(CpuBackend::new(), cfg, frames, ticks, checkpoint);
+    match backend_str.to_ascii_lowercase().as_str() {
+        "rocm" | "hip" => {
+            let gpu = HipBackend::try_new(device).expect("HIP backend init failed");
+            run_gridworld(gpu, cfg, frames, ticks, checkpoint);
+        }
+        "metal" => {
+            let gpu = MetalBackend::try_new().expect("Metal backend init failed");
+            run_gridworld(gpu, cfg, frames, ticks, checkpoint);
+        }
+        "cpu" => {
+            run_gridworld(CpuBackend::new(), cfg, frames, ticks, checkpoint);
+        }
+        _ => {
+            if let Ok(gpu) = HipBackend::try_new(device) {
+                run_gridworld(gpu, cfg, frames, ticks, checkpoint);
+            } else if let Ok(gpu) = MetalBackend::try_new() {
+                run_gridworld(gpu, cfg, frames, ticks, checkpoint);
+            } else {
+                run_gridworld(CpuBackend::new(), cfg, frames, ticks, checkpoint);
+            }
+        }
     }
 }
 
@@ -631,5 +719,70 @@ fn run_gridworld<B: ComputeBackend>(
     if let Some(ref p) = checkpoint {
         let bytes = brain.save_checkpoint(p).unwrap();
         println!("Saved checkpoint ({:.2} MB) -> {}", bytes as f64 / 1e6, p.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_backend_cpu_metal_checkpoint_roundtrip() {
+        let Ok(metal) = MetalBackend::try_new() else {
+            return;
+        };
+        let cfg = ScaleConfig::tiny();
+        let w = cfg.img_w;
+        let h = cfg.img_h;
+        let mut rgb = vec![35u8; w * h * 3];
+        for y in 12..28 {
+            for x in 24..40 {
+                let o = (y * w + x) * 3;
+                rgb[o] = 220;
+                rgb[o + 1] = 40;
+                rgb[o + 2] = 35;
+            }
+        }
+        let meta = FrameMeta {
+            x: 120.0,
+            y: -60.0,
+            angle_deg: 15.0,
+            health: 80.0,
+            ammo: 30.0,
+            kills: 0,
+            reward_delta: 0.2,
+            forward_vel: 6.0,
+            turn_vel_deg: 0.5,
+        };
+
+        let mut metal_brain = DoomSpaunBrain::new(metal, cfg.clone()).unwrap();
+        for _ in 0..5 {
+            metal_brain.step_frame(10, &rgb, w, h, meta).unwrap();
+        }
+        assert!(metal_brain.telemetry().last_frame_spikes > 0);
+
+        let ckpt = std::env::temp_dir().join("doom_spaun_metal_to_cpu_ckpt.dscheckpoint");
+        metal_brain.save_checkpoint(&ckpt).unwrap();
+
+        let mut cpu_brain = DoomSpaunBrain::new(CpuBackend::new(), cfg).unwrap();
+        cpu_brain.load_checkpoint(&ckpt).unwrap();
+
+        let cmd_m = metal_brain.step_frame(8, &rgb, w, h, meta).unwrap();
+        let cmd_c = cpu_brain.step_frame(8, &rgb, w, h, meta).unwrap();
+        let _ = std::fs::remove_file(&ckpt);
+
+        assert_eq!(cmd_m.selected_action, cmd_c.selected_action);
+        assert!(
+            (cmd_m.move_forward - cmd_c.move_forward).abs() < 5e-3,
+            "fwd mismatch metal={} cpu={}",
+            cmd_m.move_forward,
+            cmd_c.move_forward
+        );
+        assert!(
+            (cmd_m.turn_delta_deg - cmd_c.turn_delta_deg).abs() < 0.25,
+            "turn mismatch metal={} cpu={}",
+            cmd_m.turn_delta_deg,
+            cmd_c.turn_delta_deg
+        );
     }
 }

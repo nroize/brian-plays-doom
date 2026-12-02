@@ -33,6 +33,8 @@ pub struct NefLifSlabDesc {
     pub spikes_bits: *mut u32,
     pub active_ids: *mut u32,
     pub active_count: *mut u32,
+    pub frame_spikes: *mut u64,
+    pub frame_pes_sum: *mut f32,
     pub pre_filtered: *mut f32,
     pub encoder_scale: *mut f32,
 }
@@ -122,19 +124,34 @@ pub struct HipApi {
         *mut f32,
     ) -> i32,
     pub encode_and_lif_step:
-        unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32, *mut u64) -> i32,
-    pub sparse_decode: unsafe extern "C" fn(*const NefLifSlabDesc, *mut f32, f32, u64) -> i32,
+        unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32) -> i32,
+    pub sparse_decode: unsafe extern "C" fn(*const NefLifSlabDesc, *mut f32, f32) -> i32,
     pub lowpass_step: unsafe extern "C" fn(*mut f32, *const f32, f32, f32, u64) -> i32,
     pub fft_plan_create: unsafe extern "C" fn(u64, *mut *mut c_void) -> i32,
     pub fft_plan_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
     pub circconv:
         unsafe extern "C" fn(*mut c_void, *const f32, *const f32, *mut f32, i32, i32) -> i32,
     pub pes_update_inplace:
-        unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32, f32, *mut f32) -> i32,
+        unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32, f32) -> i32,
     pub voja_update_inplace:
         unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32, f32, f32) -> i32,
     pub spiking_conv2d_step:
-        unsafe extern "C" fn(*const NefConvLayerDesc, *const f32, *mut f32, f32, *mut u64) -> i32,
+        unsafe extern "C" fn(*const NefConvLayerDesc, *const f32, *mut f32, f32) -> i32,
+    pub bg_prepare_nuclei_inputs: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        u32,
+    ) -> i32,
+    pub bg_prepare_thalamus_input:
+        unsafe extern "C" fn(*const f32, *const f32, *mut f32, u32) -> i32,
 }
 
 // SAFETY: All loaded function pointers remain valid as long as `_lib` stays alive inside `Arc<HipApi>`.
@@ -217,11 +234,11 @@ impl HipApi {
             );
             let encode_and_lif_step = load_sym!(
                 b"nef_hip_encode_and_lif_step\0",
-                unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32, *mut u64) -> i32
+                unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32) -> i32
             );
             let sparse_decode = load_sym!(
                 b"nef_hip_sparse_decode\0",
-                unsafe extern "C" fn(*const NefLifSlabDesc, *mut f32, f32, u64) -> i32
+                unsafe extern "C" fn(*const NefLifSlabDesc, *mut f32, f32) -> i32
             );
             let lowpass_step = load_sym!(
                 b"nef_hip_lowpass_step\0",
@@ -241,7 +258,7 @@ impl HipApi {
             );
             let pes_update_inplace = load_sym!(
                 b"nef_hip_pes_update_inplace\0",
-                unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32, f32, *mut f32) -> i32
+                unsafe extern "C" fn(*const NefLifSlabDesc, *const f32, f32, f32) -> i32
             );
             let voja_update_inplace = load_sym!(
                 b"nef_hip_voja_update_inplace\0",
@@ -249,13 +266,27 @@ impl HipApi {
             );
             let spiking_conv2d_step = load_sym!(
                 b"nef_hip_spiking_conv2d_step\0",
+                unsafe extern "C" fn(*const NefConvLayerDesc, *const f32, *mut f32, f32) -> i32
+            );
+            let bg_prepare_nuclei_inputs = load_sym!(
+                b"nef_hip_bg_prepare_nuclei_inputs\0",
                 unsafe extern "C" fn(
-                    *const NefConvLayerDesc,
+                    *const f32,
+                    *const f32,
+                    *const f32,
+                    *const f32,
                     *const f32,
                     *mut f32,
-                    f32,
-                    *mut u64,
+                    *mut f32,
+                    *mut f32,
+                    *mut f32,
+                    *mut f32,
+                    u32,
                 ) -> i32
+            );
+            let bg_prepare_thalamus_input = load_sym!(
+                b"nef_hip_bg_prepare_thalamus_input\0",
+                unsafe extern "C" fn(*const f32, *const f32, *mut f32, u32) -> i32
             );
 
             Ok(Self {
@@ -283,6 +314,8 @@ impl HipApi {
                 pes_update_inplace,
                 voja_update_inplace,
                 spiking_conv2d_step,
+                bg_prepare_nuclei_inputs,
+                bg_prepare_thalamus_input,
             })
         }
     }

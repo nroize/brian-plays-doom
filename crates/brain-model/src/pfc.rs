@@ -111,6 +111,14 @@ impl<B: ComputeBackend> PrefrontalCortex<B> {
         })
     }
 
+    pub fn reset_working_memory(&mut self, backend: &B) -> Result<()> {
+        backend.zero_vec(&mut self.goal_wm)?;
+        backend.zero_vec(&mut self.vis_wm)?;
+        backend.zero_vec(&mut self.target_wm)?;
+        backend.zero_vec(&mut self.rule_wm)?;
+        Ok(())
+    }
+
     /// Update PFC working memory inputs once per DOOM frame from vision, health/ammo, and hippocampus.
     #[allow(clippy::too_many_arguments)]
     pub fn update_frame_inputs(
@@ -177,22 +185,30 @@ impl<B: ComputeBackend> PrefrontalCortex<B> {
         Ok(())
     }
 
-    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<u64> {
-        let mut spikes = 0u64;
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[0], &self.goal_in, &mut self.goal_dec, dt)?;
+    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<()> {
+        backend.encode_lif_and_decode(&mut self.slabs[0], &self.goal_in, &mut self.goal_dec, dt)?;
         backend.lowpass_step(&mut self.goal_wm, &self.goal_dec, 0.03, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[1], &self.vis_in, &mut self.vis_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[1], &self.vis_in, &mut self.vis_dec, dt)?;
         backend.lowpass_step(&mut self.vis_wm, &self.vis_dec, 0.025, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[2], &self.target_in, &mut self.target_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[2], &self.target_in, &mut self.target_dec, dt)?;
         backend.lowpass_step(&mut self.target_wm, &self.target_dec, 0.03, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[3], &self.rule_in, &mut self.rule_dec, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[3], &self.rule_in, &mut self.rule_dec, dt)?;
         backend.lowpass_step(&mut self.rule_wm, &self.rule_dec, 0.03, dt)?;
 
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[4], &self.sq1_in, &mut self.sq1_out, dt)?;
-        spikes += backend.encode_lif_and_decode(&mut self.slabs[5], &self.sq2_in, &mut self.sq2_out, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[4], &self.sq1_in, &mut self.sq1_out, dt)?;
+        backend.encode_lif_and_decode(&mut self.slabs[5], &self.sq2_in, &mut self.sq2_out, dt)?;
+        Ok(())
+    }
+
+    /// Collect and reset spikes accumulated across all 6 PFC slabs once per DOOM frame.
+    pub fn take_frame_spikes(&mut self, backend: &B) -> Result<u64> {
+        let mut spikes = 0u64;
+        for slab in &mut self.slabs {
+            spikes += backend.take_slab_spikes(slab)?;
+        }
         Ok(spikes)
     }
 

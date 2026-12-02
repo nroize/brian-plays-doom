@@ -115,6 +115,8 @@ __global__ void kernel_encode_and_lif_step(
         uint32_t base = 0;
         if (lane32 == 0) {
             base = atomicAdd(slab.active_count, group_count);
+            atomicAdd(reinterpret_cast<unsigned long long*>(slab.frame_spikes),
+                      static_cast<unsigned long long>(group_count));
         }
         // Broadcast `base` across the 32-lane sub-group
         int src_lane = (warpSize == 32) ? 0 : (lane < 32 ? 0 : 32);
@@ -132,87 +134,23 @@ __global__ void kernel_encode_and_lif_step(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2: Sparse Decode (active_ids fast path + bitmask overflow fallback)
+// Kernel 2: Device-Driven Sparse Decode (reads *active_count on GPU -> zero host sync!)
 // ---------------------------------------------------------------------------
 
-__global__ void kernel_sparse_decode_active(
+__global__ void kernel_sparse_decode_auto(
     NefLifSlabDesc slab,
     float* __restrict__ x_out,
-    float scale,
-    uint32_t count
+    float scale
 ) {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count) return;
+    uint32_t count = *slab.active_count;
+    if (count == 0u) return;
 
-    uint64_t i = static_cast<uint64_t>(slab.active_ids[idx]);
-    uint64_t ens = i / slab.neurons_per_ens;
-    uint64_t logical = ens % slab.n_logical_dims;
+    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
 
-    if (slab.out_dim == 1) {
-        atomicAdd(&x_out[logical], slab.decoders[i] * scale);
-    } else {
-        uint64_t d_off = i * slab.out_dim;
-        uint64_t o_off = logical * slab.out_dim;
-        for (uint32_t d = 0; d < slab.out_dim; ++d) {
-            atomicAdd(&x_out[o_off + d], slab.decoders[d_off + d] * scale);
-        }
-    }
-}
-
-// Block-reduced fast path when output vector is small (<= 64 floats, e.g. BG=8, Motor=5, Place=2)
-__global__ void kernel_sparse_decode_small_out(
-    NefLifSlabDesc slab,
-    float* __restrict__ x_out,
-    float scale,
-    uint32_t count,
-    uint32_t out_len
-) {
-    __shared__ float s_out[64];
-    for (uint32_t k = threadIdx.x; k < out_len; k += blockDim.x) {
-        s_out[k] = 0.0f;
-    }
-    __syncthreads();
-
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < count) {
-        uint64_t i = static_cast<uint64_t>(slab.active_ids[idx]);
-        uint64_t ens = i / slab.neurons_per_ens;
-        uint64_t logical = ens % slab.n_logical_dims;
-        if (slab.out_dim == 1) {
-            atomicAdd(&s_out[logical], slab.decoders[i] * scale);
-        } else {
-            uint64_t d_off = i * slab.out_dim;
-            uint64_t o_off = logical * slab.out_dim;
-            for (uint32_t d = 0; d < slab.out_dim; ++d) {
-                atomicAdd(&s_out[o_off + d], slab.decoders[d_off + d] * scale);
-            }
-        }
-    }
-    __syncthreads();
-
-    for (uint32_t k = threadIdx.x; k < out_len; k += blockDim.x) {
-        if (s_out[k] != 0.0f) {
-            atomicAdd(&x_out[k], s_out[k]);
-        }
-    }
-}
-
-// Overflow fallback: iterate bitpacked `spikes_bits` if active_count exceeded active_cap
-__global__ void kernel_sparse_decode_bitmask(
-    NefLifSlabDesc slab,
-    float* __restrict__ x_out,
-    float scale,
-    uint64_t n_words
-) {
-    uint64_t word_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (word_idx >= n_words) return;
-
-    uint32_t w = slab.spikes_bits[word_idx];
-    uint64_t base = word_idx * 32ull;
-    while (w != 0u) {
-        uint32_t tz = __ffs(static_cast<int>(w)) - 1u;
-        uint64_t i = base + tz;
-        if (i < slab.n_neurons) {
+    if (count <= slab.active_cap) {
+        for (uint64_t idx = tid; idx < static_cast<uint64_t>(count); idx += stride) {
+            uint64_t i = static_cast<uint64_t>(slab.active_ids[idx]);
             uint64_t ens = i / slab.neurons_per_ens;
             uint64_t logical = ens % slab.n_logical_dims;
             if (slab.out_dim == 1) {
@@ -225,8 +163,154 @@ __global__ void kernel_sparse_decode_bitmask(
                 }
             }
         }
-        w &= (w - 1u);
+    } else {
+        uint64_t n_words = (slab.n_neurons + 31ull) >> 5;
+        for (uint64_t word_idx = tid; word_idx < n_words; word_idx += stride) {
+            uint32_t w = slab.spikes_bits[word_idx];
+            uint64_t base = word_idx * 32ull;
+            while (w != 0u) {
+                uint32_t tz = __ffs(static_cast<int>(w)) - 1u;
+                uint64_t i = base + tz;
+                if (i < slab.n_neurons) {
+                    uint64_t ens = i / slab.neurons_per_ens;
+                    uint64_t logical = ens % slab.n_logical_dims;
+                    if (slab.out_dim == 1) {
+                        atomicAdd(&x_out[logical], slab.decoders[i] * scale);
+                    } else {
+                        uint64_t d_off = i * slab.out_dim;
+                        uint64_t o_off = logical * slab.out_dim;
+                        for (uint32_t d = 0; d < slab.out_dim; ++d) {
+                            atomicAdd(&x_out[o_off + d], slab.decoders[d_off + d] * scale);
+                        }
+                    }
+                }
+                w &= (w - 1u);
+            }
+        }
     }
+}
+
+// Block-reduced fast path when output vector is small (<= 64 floats: BG=8, Motor=5, Place=8)
+__global__ void kernel_sparse_decode_small_auto(
+    NefLifSlabDesc slab,
+    float* __restrict__ x_out,
+    float scale,
+    uint32_t out_len
+) {
+    uint32_t count = *slab.active_count;
+    if (count == 0u) return;
+
+    __shared__ float s_out[64];
+    for (uint32_t k = threadIdx.x; k < out_len; k += blockDim.x) {
+        s_out[k] = 0.0f;
+    }
+    __syncthreads();
+
+    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    if (count <= slab.active_cap) {
+        for (uint64_t idx = tid; idx < static_cast<uint64_t>(count); idx += stride) {
+            uint64_t i = static_cast<uint64_t>(slab.active_ids[idx]);
+            uint64_t ens = i / slab.neurons_per_ens;
+            uint64_t logical = ens % slab.n_logical_dims;
+            if (slab.out_dim == 1) {
+                atomicAdd(&s_out[logical], slab.decoders[i] * scale);
+            } else {
+                uint64_t d_off = i * slab.out_dim;
+                uint64_t o_off = logical * slab.out_dim;
+                for (uint32_t d = 0; d < slab.out_dim; ++d) {
+                    atomicAdd(&s_out[o_off + d], slab.decoders[d_off + d] * scale);
+                }
+            }
+        }
+    } else {
+        uint64_t n_words = (slab.n_neurons + 31ull) >> 5;
+        for (uint64_t word_idx = tid; word_idx < n_words; word_idx += stride) {
+            uint32_t w = slab.spikes_bits[word_idx];
+            uint64_t base = word_idx * 32ull;
+            while (w != 0u) {
+                uint32_t tz = __ffs(static_cast<int>(w)) - 1u;
+                uint64_t i = base + tz;
+                if (i < slab.n_neurons) {
+                    uint64_t ens = i / slab.neurons_per_ens;
+                    uint64_t logical = ens % slab.n_logical_dims;
+                    if (slab.out_dim == 1) {
+                        atomicAdd(&s_out[logical], slab.decoders[i] * scale);
+                    } else {
+                        uint64_t d_off = i * slab.out_dim;
+                        uint64_t o_off = logical * slab.out_dim;
+                        for (uint32_t d = 0; d < slab.out_dim; ++d) {
+                            atomicAdd(&s_out[o_off + d], slab.decoders[d_off + d] * scale);
+                        }
+                    }
+                }
+                w &= (w - 1u);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t k = threadIdx.x; k < out_len; k += blockDim.x) {
+        if (s_out[k] != 0.0f) {
+            atomicAdd(&x_out[k], s_out[k]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device-Side Basal Ganglia & Thalamus Routing (zero per-tick host sync)
+// ---------------------------------------------------------------------------
+
+__global__ void kernel_bg_prepare_nuclei_inputs(
+    const float* __restrict__ util,
+    const float* __restrict__ str_d1_gaba,
+    const float* __restrict__ str_d2_gaba,
+    const float* __restrict__ stn_ampa,
+    const float* __restrict__ gpe_gaba,
+    float* __restrict__ str_d1_in,
+    float* __restrict__ str_d2_in,
+    float* __restrict__ stn_in,
+    float* __restrict__ gpi_in,
+    float* __restrict__ gpe_in,
+    uint32_t n_actions
+) {
+    uint32_t i = threadIdx.x;
+    if (i >= n_actions) return;
+
+    float stn_sum = 0.0f;
+    for (uint32_t k = 0; k < n_actions; ++k) {
+        stn_sum += stn_ampa[k];
+    }
+    float ui = util[i];
+    if (ui < 0.0f) ui = 0.0f;
+    if (ui > 1.5f) ui = 1.5f;
+
+    str_d1_in[i] = 1.2f * ui;
+    str_d2_in[i] = 0.8f * ui;
+    stn_in[i] = ui - gpe_gaba[i];
+    gpi_in[i] = -str_d1_gaba[i] + 0.9f * stn_sum - 0.3f * gpe_gaba[i];
+    gpe_in[i] = -str_d2_gaba[i] + 0.9f * stn_sum;
+}
+
+__global__ void kernel_bg_prepare_thalamus_input(
+    const float* __restrict__ gpi_dec,
+    const float* __restrict__ thal_filt,
+    float* __restrict__ thal_in,
+    uint32_t n_actions
+) {
+    uint32_t i = threadIdx.x;
+    if (i >= n_actions) return;
+
+    float thal_sum = 0.0f;
+    for (uint32_t k = 0; k < n_actions; ++k) {
+        thal_sum += thal_filt[k];
+    }
+    float inhib_others = thal_sum - thal_filt[i];
+    float v = 1.0f - 3.0f * gpi_dec[i] - inhib_others;
+    if (v < -2.0f) v = -2.0f;
+    if (v > 1.5f) v = 1.5f;
+    thal_in[i] = v;
 }
 
 // ---------------------------------------------------------------------------

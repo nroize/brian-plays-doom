@@ -12,5 +12,6 @@ brain-model = { path = "../brain-model" }
 clap.workspace = true
 nef-core = { path = "../nef-core" }
 nef-cpu = { path = "../nef-cpu" }
+nef-metal = { path = "../nef-metal" }
 nef-rocm = { path = "../nef-rocm" }
 serde_json.workspace = true

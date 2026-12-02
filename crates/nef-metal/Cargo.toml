@@ -1,0 +1,10 @@
+[package]
+name = "nef-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Apple Silicon Metal GPU compute backend for DOOM-SPAUN (all 6 NEF spiking kernels + batched Cholesky solver)"
+
+[dependencies]
+nef-core = { path = "../nef-core" }
+nef-cpu = { path = "../nef-cpu" }

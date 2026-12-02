@@ -28,8 +28,10 @@ class EnvStep:
     forward_vel: float
     turn_vel_deg: float
     done: bool
-    # Ground-truth visual saliency vector (optional, used by offline CNN trainer on synthetic env)
+    # Ground-truth visual saliency vector (optional, strictly for offline CNN teacher training!)
     gt_saliency: Optional[np.ndarray] = None
+    # Ground-truth world object coordinates (optional, strictly for offline eval_suite map metrics!)
+    gt_objects: Optional[list[tuple[str, float, float]]] = None
 
 
 class SyntheticDoomMazeEnv:
@@ -347,15 +349,57 @@ class VizDoomEnv:
         "health_gathering": "health_gathering.cfg",
     }
 
+    ENEMY_NAMES = {
+        "Zombieman",
+        "ShotgunGuy",
+        "ChaingunGuy",
+        "DoomImp",
+        "Demon",
+        "Spectre",
+        "Cacodemon",
+        "BaronOfHell",
+        "HellKnight",
+        "Revenant",
+        "Archvile",
+        "Cyberdemon",
+        "SpiderMastermind",
+        "LostSoul",
+        "PainElemental",
+        "Arachnotron",
+        "Fatso",
+        "WolfensteinSS",
+        "MarineChainsawVzd",
+        "MarineBerserk",
+        "MarinePistol",
+        "MarineShotgun",
+        "MarineChaingun",
+    }
+
+    ITEM_NAMES = {
+        "GreenArmor",
+        "BlueArmor",
+        "Medikit",
+        "Stimpack",
+        "HealthBonus",
+        "ArmorBonus",
+        "SoulSphere",
+        "MegaSphere",
+        "CustomMedikit",
+    }
+
     def __init__(
         self,
         scenario: str = "my_way_home",
         wad_path: Optional[str] = None,
         visible: bool = False,
+        enable_teacher_buffers: bool = False,
+        enable_objects_info: bool = False,
     ):
         import vizdoom as vzd
 
         self.vzd = vzd
+        self.enable_teacher_buffers = enable_teacher_buffers
+        self.enable_objects_info = enable_objects_info
         self.game = vzd.DoomGame()
         if wad_path:
             self.game.set_doom_game_path(str(wad_path))
@@ -374,6 +418,11 @@ class VizDoomEnv:
 
         self.game.set_window_visible(visible)
         self.game.set_sound_enabled(False)
+        if enable_teacher_buffers:
+            self.game.set_depth_buffer_enabled(True)
+            self.game.set_labels_buffer_enabled(True)
+        if enable_objects_info:
+            self.game.set_objects_info_enabled(True)
 
         # Ensure uniform button set & rich odometry game variables
         self.buttons = [
@@ -432,6 +481,46 @@ class VizDoomEnv:
         turn_vel = ((ang - self.prev_angle + 180.0) % 360.0) - 180.0
         self.prev_x, self.prev_y, self.prev_angle = x, y, ang
 
+        gt_saliency: Optional[np.ndarray] = None
+        if self.enable_teacher_buffers:
+            h, w, _ = rgb.shape
+            gt = np.zeros(9, dtype=np.float32)
+            # 1. Wall proximity per L/C/R third from ViZDoom depth buffer in horizon band [22%..66%]
+            if st.depth_buffer is not None:
+                y0, y1 = int(h * 0.22), int(h * 0.66)
+                depth_band = st.depth_buffer[y0:y1, :].astype(np.float32)
+                for z in range(3):
+                    c0, c1 = (z * w) // 3, ((z + 1) * w) // 3
+                    med_d = float(np.percentile(depth_band[:, c0:c1], 35))
+                    # Exponential decay: depth 3 -> ~0.90 (close wall), depth 22 -> ~0.37, depth 60+ -> <0.07 (open)
+                    gt[6 + z] = float(np.clip(math.exp(-med_d / 20.0), 0.0, 1.0))
+            # 2. Live enemies & items/medkits/armor vests from ViZDoom labels
+            if st.labels:
+                for lb in st.labels:
+                    name = lb.object_name
+                    if name.startswith("Dead") or name.startswith("Gib") or name == "DoomPlayer":
+                        continue
+                    is_enemy = name in self.ENEMY_NAMES
+                    is_item = name in self.ITEM_NAMES
+                    if not (is_enemy or is_item):
+                        continue
+                    cx = lb.x + 0.5 * lb.width
+                    zone = min(2, max(0, int((cx * 3.0) / max(w, 1))))
+                    strength = float(np.clip(0.35 + 0.65 * (lb.height / max(h * 0.38, 1.0)), 0.35, 1.0))
+                    if is_enemy:
+                        gt[zone] = max(gt[zone], strength)
+                    else:
+                        gt[3 + zone] = max(gt[3 + zone], strength)
+            gt_saliency = gt
+
+        gt_objects: Optional[list[tuple[str, float, float]]] = None
+        if self.enable_objects_info and st.objects:
+            gt_objects = [
+                (str(o.name), float(o.position_x), float(o.position_y))
+                for o in st.objects
+                if o.name != "DoomPlayer"
+            ]
+
         return EnvStep(
             rgb=rgb,
             x=x,
@@ -444,6 +533,8 @@ class VizDoomEnv:
             forward_vel=float(fwd_vel),
             turn_vel_deg=float(turn_vel),
             done=done,
+            gt_saliency=gt_saliency,
+            gt_objects=gt_objects,
         )
 
     def reset(self) -> EnvStep:
@@ -485,7 +576,15 @@ def make_env(
     height: int = 200,
     visible: bool = False,
     seed: int = 42,
+    enable_teacher_buffers: bool = False,
+    enable_objects_info: bool = False,
 ):
     if scenario.lower() == "synthetic":
         return SyntheticDoomMazeEnv(width=width, height=height, seed=seed)
-    return VizDoomEnv(scenario=scenario, wad_path=wad_path, visible=visible)
+    return VizDoomEnv(
+        scenario=scenario,
+        wad_path=wad_path,
+        visible=visible,
+        enable_teacher_buffers=enable_teacher_buffers,
+        enable_objects_info=enable_objects_info,
+    )

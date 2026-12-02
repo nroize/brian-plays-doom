@@ -101,11 +101,14 @@ pub struct Hippocampus<B: ComputeBackend> {
     place_filt: B::VecBuf,
     place_err: B::VecBuf,
 
-    // Last agent pose & host scratch
+    // Last agent pose & dynamic map viewport origin
     pub last_x: f32,
     pub last_y: f32,
     pub last_angle_rad: f32,
     pub last_pes_delta: f32,
+    bounds_initialized: bool,
+    origin_x: f32,
+    origin_y: f32,
     host_scratch_d: Vec<f32>,
     place_voja_lr: f32,
     place_pes_lr: f32,
@@ -190,10 +193,26 @@ impl<B: ComputeBackend> Hippocampus<B> {
             last_y: 0.0,
             last_angle_rad: 0.0,
             last_pes_delta: 0.0,
+            bounds_initialized: false,
+            origin_x: 0.0,
+            origin_y: 0.0,
             host_scratch_d: vec![0.0; d],
             place_voja_lr,
             place_pes_lr,
         })
+    }
+
+    /// Clear transient episodic SSP map buffers for a new episode while preserving
+    /// online-learned Voja encoders and PES decoders in the 2-D place cells!
+    pub fn reset_episodic_map(&mut self, backend: &B) -> Result<()> {
+        self.bounds_initialized = false;
+        backend.zero_vec(&mut self.pos_filt)?;
+        backend.zero_vec(&mut self.walls_mem)?;
+        backend.zero_vec(&mut self.items_mem)?;
+        backend.zero_vec(&mut self.enemies_mem)?;
+        backend.zero_vec(&mut self.visited_mem)?;
+        backend.zero_vec(&mut self.query_filt)?;
+        Ok(())
     }
 
     /// Encode current agent pose + detected visual landmarks into device SSP & 2D place inputs
@@ -209,6 +228,41 @@ impl<B: ComputeBackend> Hippocampus<B> {
         reward_signal: f32,
         damage_signal: f32,
     ) -> Result<()> {
+        // Auto-center SSP map viewport on first frame (or large teleport/episode jump),
+        // and smoothly expand square bounds if the agent walks near an edge!
+        if !self.bounds_initialized || (x - self.last_x).hypot(y - self.last_y) > 400.0 {
+            self.bounds_initialized = true;
+            self.origin_x = x;
+            self.origin_y = y;
+            self.map_bounds = (x - 700.0, x + 700.0, y - 700.0, y + 700.0);
+        } else {
+            let (mut x_min, mut x_max, mut y_min, mut y_max) = self.map_bounds;
+            let margin = 220.0_f32;
+            let mut changed = false;
+            if x - margin < x_min {
+                x_min = x - margin;
+                changed = true;
+            }
+            if x + margin > x_max {
+                x_max = x + margin;
+                changed = true;
+            }
+            if y - margin < y_min {
+                y_min = y - margin;
+                changed = true;
+            }
+            if y + margin > y_max {
+                y_max = y + margin;
+                changed = true;
+            }
+            if changed {
+                let cx = 0.5 * (x_min + x_max);
+                let cy = 0.5 * (y_min + y_max);
+                let half = 0.5 * (x_max - x_min).max(y_max - y_min).max(1400.0);
+                self.map_bounds = (cx - half, cx + half, cy - half, cy + half);
+            }
+        }
+
         self.last_x = x;
         self.last_y = y;
         self.last_angle_rad = angle_rad;
@@ -219,10 +273,9 @@ impl<B: ComputeBackend> Hippocampus<B> {
 
         // 2. Bind VISITED ⊛ S(x, y) via FFT circular convolution on device
         backend.circconv(&self.fft_plan, &self.tag_visited, &self.pos_in, &mut self.bind_out, false, false)?;
-        // Recurrent leaky write into visited_in (0.985 retention + 0.05 write)
-        backend.axpby_vec(&mut self.visited_in, 0.0, &self.bind_out, 0.0)?;
-        backend.axpby_vec(&mut self.visited_in, 0.985, &self.visited_mem, 0.0)?;
-        backend.axpby_vec(&mut self.visited_in, 0.06, &self.bind_out, 1.0)?;
+        // Recurrent leaky write into visited_in (0.994 retention + 0.14 write -> crisp long-horizon trail!)
+        backend.axpby_vec(&mut self.visited_in, 0.994, &self.visited_mem, 0.0)?;
+        backend.axpby_vec(&mut self.visited_in, 0.14, &self.bind_out, 1.0)?;
 
         // 3. Project visually detected walls, medkits, and enemies ahead along heading into world (x,y)
         let (sin_a, cos_a) = angle_rad.sin_cos();
@@ -231,19 +284,19 @@ impl<B: ComputeBackend> Hippocampus<B> {
         let wy = y + sin_a * look_dist;
 
         // Walls memory write
-        backend.axpby_vec(&mut self.walls_in, 0.992, &self.walls_mem, 0.0)?;
+        backend.axpby_vec(&mut self.walls_in, 0.994, &self.walls_mem, 0.0)?;
         let wall_strength = vis.wall_center.max(0.5 * (vis.wall_left + vis.wall_right));
-        if wall_strength > 0.25 {
+        if wall_strength > 0.35 {
             let wall_ssp = self.ssp.encode(wx, wy);
             backend.upload_vec(&mut self.bind_a, &wall_ssp)?;
             backend.circconv(&self.fft_plan, &self.tag_wall, &self.bind_a, &mut self.bind_out, false, false)?;
-            backend.axpby_vec(&mut self.walls_in, 0.14 * wall_strength, &self.bind_out, 1.0)?;
+            backend.axpby_vec(&mut self.walls_in, 0.16 * wall_strength, &self.bind_out, 1.0)?;
         }
 
         // Medkit / item memory write
-        backend.axpby_vec(&mut self.items_in, 0.995, &self.items_mem, 0.0)?;
+        backend.axpby_vec(&mut self.items_in, 0.996, &self.items_mem, 0.0)?;
         let med_strength = vis.medkit_center.max(vis.medkit_left).max(vis.medkit_right);
-        if med_strength > 0.12 {
+        if med_strength > 0.18 {
             let side_offset = (vis.medkit_right - vis.medkit_left) * 0.45;
             let (ms, mc) = (angle_rad - side_offset).sin_cos();
             let mx = x + mc * 130.0;
@@ -251,13 +304,13 @@ impl<B: ComputeBackend> Hippocampus<B> {
             let med_ssp = self.ssp.encode(mx, my);
             backend.upload_vec(&mut self.bind_a, &med_ssp)?;
             backend.circconv(&self.fft_plan, &self.tag_item, &self.bind_a, &mut self.bind_out, false, false)?;
-            backend.axpby_vec(&mut self.items_in, 0.25 * med_strength, &self.bind_out, 1.0)?;
+            backend.axpby_vec(&mut self.items_in, 0.28 * med_strength, &self.bind_out, 1.0)?;
         }
 
         // Enemy sighting memory write (faster decay since enemies move)
         backend.axpby_vec(&mut self.enemies_in, 0.96, &self.enemies_mem, 0.0)?;
         let enemy_strength = vis.enemy_center.max(vis.enemy_left).max(vis.enemy_right);
-        if enemy_strength > 0.12 {
+        if enemy_strength > 0.18 {
             let side_offset = (vis.enemy_right - vis.enemy_left) * 0.45;
             let (es, ec) = (angle_rad - side_offset).sin_cos();
             let ex = x + ec * 150.0;
@@ -277,10 +330,9 @@ impl<B: ComputeBackend> Hippocampus<B> {
         // 5. Unbind memorized medkit locations via FFT into `query_in` for navigation readout
         backend.circconv(&self.fft_plan, &self.items_mem, &self.tag_item, &mut self.query_in, false, true)?;
 
-        // 6. Multi-scale normalized 2-D coordinates for the 100M Voja+PES place-cell map
-        let (x_min, x_max, y_min, y_max) = self.map_bounds;
-        let nx = ((x - x_min) / (x_max - x_min).max(1.0) * 2.0 - 1.0).clamp(-1.0, 1.0);
-        let ny = ((y - y_min) / (y_max - y_min).max(1.0) * 2.0 - 1.0).clamp(-1.0, 1.0);
+        // 6. Multi-scale normalized 2-D coordinates relative to episode origin (invariant to viewport expansion)
+        let nx = ((x - self.origin_x) / 800.0).clamp(-1.0, 1.0);
+        let ny = ((y - self.origin_y) / 800.0).clamp(-1.0, 1.0);
         let scales = [1.0_f32, 2.0, 4.0, 8.0];
         let mut p_in = [0.0_f32; NUM_PLACE_SCALES * 2];
         for (s_idx, &sc) in scales.iter().enumerate() {
@@ -307,44 +359,53 @@ impl<B: ComputeBackend> Hippocampus<B> {
         Ok(())
     }
 
-    /// Execute one `dt = 1 ms` spiking step across ALL Hippocampal SSP slabs + 2-D Voja/PES place cells.
-    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<u64> {
-        let mut spikes = 0u64;
-
+    /// Execute one `dt = 1 ms` spiking step across ALL Hippocampal SSP slabs + 2-D Voja/PES place cells (zero host sync).
+    pub fn step_tick(&mut self, backend: &B, dt: f32) -> Result<()> {
         // 0: pos_ssp
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[0], &self.pos_in, &mut self.pos_decoded, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[0], &self.pos_in, &mut self.pos_decoded, dt)?;
         backend.lowpass_step(&mut self.pos_filt, &self.pos_decoded, 0.015, dt)?;
 
         // 1: map_walls (recurrent integrator)
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[1], &self.walls_in, &mut self.walls_decoded, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[1], &self.walls_in, &mut self.walls_decoded, dt)?;
         backend.lowpass_step(&mut self.walls_mem, &self.walls_decoded, 0.04, dt)?;
 
         // 2: map_items
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[2], &self.items_in, &mut self.items_decoded, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[2], &self.items_in, &mut self.items_decoded, dt)?;
         backend.lowpass_step(&mut self.items_mem, &self.items_decoded, 0.04, dt)?;
 
         // 3: map_enemies
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[3], &self.enemies_in, &mut self.enemies_decoded, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[3], &self.enemies_in, &mut self.enemies_decoded, dt)?;
         backend.lowpass_step(&mut self.enemies_mem, &self.enemies_decoded, 0.03, dt)?;
 
         // 4: map_visited
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[4], &self.visited_in, &mut self.visited_decoded, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[4], &self.visited_in, &mut self.visited_decoded, dt)?;
         backend.lowpass_step(&mut self.visited_mem, &self.visited_decoded, 0.04, dt)?;
 
         // 5 & 6: NEF spiking Product (`bind_sq1`, `bind_sq2`)
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[5], &self.bind_sq1_in, &mut self.bind_sq1_out, dt)?;
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[6], &self.bind_sq2_in, &mut self.bind_sq2_out, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[5], &self.bind_sq1_in, &mut self.bind_sq1_out, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[6], &self.bind_sq2_in, &mut self.bind_sq2_out, dt)?;
 
         // 7: query_out
-        spikes += backend.encode_lif_and_decode(&mut self.ssp_slabs[7], &self.query_in, &mut self.query_decoded, dt)?;
+        backend.encode_lif_and_decode(&mut self.ssp_slabs[7], &self.query_in, &mut self.query_decoded, dt)?;
         backend.lowpass_step(&mut self.query_filt, &self.query_decoded, 0.015, dt)?;
 
         // 2-D Place Cells + live Voja encoder adaptation + live PES value learning
-        spikes += backend.encode_lif_and_decode(&mut self.place_cells, &self.place_in, &mut self.place_decoded, dt)?;
+        backend.encode_lif_and_decode(&mut self.place_cells, &self.place_in, &mut self.place_decoded, dt)?;
         backend.lowpass_step(&mut self.place_filt, &self.place_decoded, 0.02, dt)?;
         backend.voja_update_inplace(&mut self.place_cells, &self.place_in, 1.0, self.place_voja_lr, dt)?;
-        self.last_pes_delta = backend.pes_update_inplace(&mut self.place_cells, &self.place_err, self.place_pes_lr, dt)?;
+        backend.pes_update_inplace(&mut self.place_cells, &self.place_err, self.place_pes_lr, dt)?;
 
+        Ok(())
+    }
+
+    /// Collect and reset accumulated spikes and PES weight-delta telemetry once per DOOM frame.
+    pub fn take_frame_telemetry(&mut self, backend: &B) -> Result<u64> {
+        let mut spikes = 0u64;
+        for slab in &mut self.ssp_slabs {
+            spikes += backend.take_slab_spikes(slab)?;
+        }
+        spikes += backend.take_slab_spikes(&mut self.place_cells)?;
+        self.last_pes_delta = backend.take_slab_pes_delta(&mut self.place_cells)?;
         Ok(spikes)
     }
 
@@ -378,7 +439,7 @@ impl<B: ComputeBackend> Hippocampus<B> {
         let cur_visit = nef_core::ssp::dot(&unbound_vis, &cur_ssp).clamp(0.0, 1.0);
         let novelty = (1.0 - cur_visit).clamp(0.0, 1.0);
 
-        let probe_dist = 110.0_f32;
+        let probe_dist = 120.0_f32;
         let left_ang = self.last_angle_rad + 0.65;
         let right_ang = self.last_angle_rad - 0.65;
         let vis_left = nef_core::ssp::dot(
@@ -388,6 +449,13 @@ impl<B: ComputeBackend> Hippocampus<B> {
                 self.last_y + left_ang.sin() * probe_dist,
             ),
         );
+        let vis_fwd = nef_core::ssp::dot(
+            &unbound_vis,
+            &self.ssp.encode(
+                self.last_x + self.last_angle_rad.cos() * probe_dist,
+                self.last_y + self.last_angle_rad.sin() * probe_dist,
+            ),
+        );
         let vis_right = nef_core::ssp::dot(
             &unbound_vis,
             &self.ssp.encode(
@@ -395,8 +463,12 @@ impl<B: ComputeBackend> Hippocampus<B> {
                 self.last_y + right_ang.sin() * probe_dist,
             ),
         );
-        // Positive = turn left toward less-visited space, negative = turn right
-        let explore_turn_hint = (vis_right - vis_left).clamp(-1.0, 1.0);
+        // Positive = turn left toward less-visited space, negative = turn right;
+        // amplify novelty contrast so SSP visited-trail actively guides room exits!
+        let mut explore_turn_hint = ((vis_right - vis_left) * 3.0).clamp(-1.0, 1.0);
+        if vis_fwd > vis_left.max(vis_right) + 0.05 && explore_turn_hint.abs() < 0.25 {
+            explore_turn_hint = if vis_left <= vis_right { 0.45 } else { -0.45 };
+        }
 
         // Query memorized medkit direction from spiking `query_filt` (`items_mem ⊛ MEDKIT^-1`)
         backend.download_vec(&self.query_filt, &mut self.host_scratch_d)?;
@@ -501,6 +573,18 @@ impl<B: ComputeBackend> Hippocampus<B> {
             backend.download_vec(buf, &mut v)?;
             out.push((name.to_string(), v));
         }
+        out.push((
+            "hipp.bounds_origin".to_string(),
+            vec![
+                if self.bounds_initialized { 1.0 } else { 0.0 },
+                self.origin_x,
+                self.origin_y,
+                self.map_bounds.0,
+                self.map_bounds.1,
+                self.map_bounds.2,
+                self.map_bounds.3,
+            ],
+        ));
         Ok(out)
     }
 
@@ -509,6 +593,14 @@ impl<B: ComputeBackend> Hippocampus<B> {
         backend: &B,
         mems: &std::collections::HashMap<String, Vec<f32>>,
     ) -> Result<()> {
+        if let Some(v) = mems.get("hipp.bounds_origin") {
+            if v.len() == 7 {
+                self.bounds_initialized = v[0] > 0.5;
+                self.origin_x = v[1];
+                self.origin_y = v[2];
+                self.map_bounds = (v[3], v[4], v[5], v[6]);
+            }
+        }
         if let Some(v) = mems.get("hipp.mem.pos_filt") {
             backend.upload_vec(&mut self.pos_filt, v)?;
         }

@@ -47,7 +47,9 @@ typedef struct {
     float* decoders;        // [n_neurons * out_dim]
     uint32_t* spikes_bits;  // [ceil(n_neurons / 32)]
     uint32_t* active_ids;   // [active_cap]
-    uint32_t* active_count; // [1] device counter
+    uint32_t* active_count; // [1] per-step device counter
+    uint64_t* frame_spikes; // [1] accumulated frame spike counter (read once per DOOM frame)
+    float* frame_pes_sum;   // [1] accumulated frame |delta| counter (read once per DOOM frame)
     float* pre_filtered;    // optional [n_neurons], NULL if non-plastic
     float* encoder_scale;   // optional [n_neurons], NULL unless Voja
 } NefLifSlabDesc;
@@ -134,20 +136,18 @@ NEF_API int32_t nef_hip_build_slab(
     float* d_init_voltage
 );
 
-// --- Kernel 1: Fused Encode + LIF + Bitpack + Active Compaction + Optional Pre-Filter ---
+// --- Kernel 1: Fused Encode + LIF + Bitpack + Active Compaction + Optional Pre-Filter (async, zero host sync) ---
 NEF_API int32_t nef_hip_encode_and_lif_step(
     const NefLifSlabDesc* slab,
     const float* d_x_in,
-    float dt,
-    uint64_t* out_spike_count
+    float dt
 );
 
-// --- Kernel 2: Sparse Decode (active_ids fast path + bitmask overflow fallback) ---
+// --- Kernel 2: Auto-Dispatching Sparse Decode reading active_count on device (async, zero host sync) ---
 NEF_API int32_t nef_hip_sparse_decode(
     const NefLifSlabDesc* slab,
     float* d_x_out,
-    float dt,
-    uint64_t spike_count
+    float dt
 );
 
 // --- Kernel 3: Lowpass Synapse ---
@@ -171,13 +171,12 @@ NEF_API int32_t nef_hip_circconv(
     int32_t invert_b
 );
 
-// --- Kernel 5a/5b: In-Place PES & Voja Plasticity (zero delta buffer) ---
+// --- Kernel 5a/5b: In-Place PES & Voja Plasticity (zero delta buffer, async) ---
 NEF_API int32_t nef_hip_pes_update_inplace(
     const NefLifSlabDesc* slab,
     const float* d_error,
     float learning_rate,
-    float dt,
-    float* out_mean_abs_delta
+    float dt
 );
 
 NEF_API int32_t nef_hip_voja_update_inplace(
@@ -188,13 +187,34 @@ NEF_API int32_t nef_hip_voja_update_inplace(
     float dt
 );
 
-// --- Kernel 6: Weight-Shared Spiking Conv2D + Population LIF + Lowpass ---
+// --- Kernel 6: Weight-Shared Spiking Conv2D + Population LIF + Lowpass (async, zero host sync) ---
 NEF_API int32_t nef_hip_spiking_conv2d_step(
     const NefConvLayerDesc* layer,
     const float* d_input,
     float* d_output,
-    float dt,
-    uint64_t* out_spike_count
+    float dt
+);
+
+// --- Device-Side Basal Ganglia & Thalamus Matrix Routing (zero per-tick host sync) ---
+NEF_API int32_t nef_hip_bg_prepare_nuclei_inputs(
+    const float* util,
+    const float* str_d1_gaba,
+    const float* str_d2_gaba,
+    const float* stn_ampa,
+    const float* gpe_gaba,
+    float* str_d1_in,
+    float* str_d2_in,
+    float* stn_in,
+    float* gpi_in,
+    float* gpe_in,
+    uint32_t n_actions
+);
+
+NEF_API int32_t nef_hip_bg_prepare_thalamus_input(
+    const float* gpi_dec,
+    const float* thal_filt,
+    float* thal_in,
+    uint32_t n_actions
 );
 
 #ifdef __cplusplus
