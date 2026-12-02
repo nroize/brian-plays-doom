@@ -313,10 +313,10 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             .min(1.0)
             .max(stall_level);
 
-        // Calibrated thresholds for DSWGT004 (background medkit/key ~0.01-0.03 vs true pickups 0.20-0.85!)
-        let med_thresh = if health_norm < 0.70 { 0.15 } else { 0.18 };
+        // Calibrated thresholds for DSWGT004 (background medkit/key ~0.01-0.03 vs true pickups 0.22-0.85!)
+        let med_thresh = if health_norm < 0.70 { 0.18 } else { 0.22 };
         let med_eff = ((med_any - med_thresh).max(0.0) / (1.0 - med_thresh)).min(1.0);
-        let key_eff = ((ammo_key_any - 0.22).max(0.0) / 0.78).min(1.0);
+        let key_eff = ((ammo_key_any - 0.24).max(0.0) / 0.76).min(1.0);
         let pickup_eff = med_eff.max(0.90 * key_eff);
 
         // Foveated 5-column enemy detection:
@@ -393,13 +393,13 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             0.0
         };
 
-        // In novel corridors cruise straight; in revisited rooms follow the Hippocampal SSP unvisited frontier!
+        // In novel corridors cruise straight; in revisited rooms gently bias toward the unvisited SSP frontier!
         let frontier_turn_scale = if in_revisited_area {
-            0.52
+            0.26
         } else if wall_blocked < 0.40 && stall_level < 0.15 {
             0.14
         } else {
-            0.30
+            0.28
         };
 
         // 1: TURN_LEFT
