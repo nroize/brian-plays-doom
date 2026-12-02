@@ -453,7 +453,10 @@ impl ScaleConfig {
     /// - 7: `bg_value_critic` (2-D Striatal TD(lambda) Value Critic `V(s)`, `pre_tau = 1.8 s` eligibility trace)
     /// - 8: `bg_action_actor_td` (2-D Cortico-Striatal TD(lambda) Actor `Q(s, a)`, `pre_tau = 1.5 s` eligibility trace)
     pub fn basal_ganglia_specs(&self) -> Vec<SlabSpec> {
-        let util_lr = 1.2e-4 * (self.bg_util_groups_per_action as f32).clamp(1.0, 50.0);
+        // NOTE: `pes_update_inplace` ALREADY divides by `groups_per_logical * neurons_per_ens`,
+        // so `delta_y = -lr * dt * err * <a * r>` is strictly scale-invariant across tiny -> dev -> realtime -> flex!
+        // Never multiply `lr` by `groups_per_logical` (that explodes PES weights by up to 120,000x at 1B scale!).
+        let util_lr = 8.0e-5_f32;
         let util_pes = SlabSpec {
             name: "bg_action_utility_pes".into(),
             n_logical_dims: NUM_ACTIONS,
@@ -513,8 +516,8 @@ impl ScaleConfig {
             });
         }
 
-        // Scale-invariant effective TD(lambda) learning rate across tiny -> dev -> realtime -> flex!
-        let critic_lr = 2.5e-5 * (self.bg_critic_groups_per_pair.max(1) as f32);
+        // Strictly scale-invariant TD(lambda) Critic & Actor learning rates (`pes_update_inplace` already divides by G*N!)
+        let critic_lr = 4.0e-5_f32;
         out.push(SlabSpec {
             name: "bg_value_critic".into(),
             n_logical_dims: NUM_CRITIC_PAIRS,
@@ -536,7 +539,7 @@ impl ScaleConfig {
             seed: self.seed + 520,
         });
 
-        let actor_lr = 4.0e-5 * (self.bg_actor_groups_per_dim.max(1) as f32);
+        let actor_lr = 5.0e-5_f32;
         out.push(SlabSpec {
             name: "bg_action_actor_td".into(),
             n_logical_dims: NUM_ACTOR_TD_DIMS,
@@ -562,8 +565,8 @@ impl ScaleConfig {
     }
 
     pub fn motor_specs(&self) -> (SlabSpec, SlabSpec) {
-        // Scale-invariant gentle Cerebellar PES lr (prevents saturation at tiny/dev while active at flex!)
-        let cereb_lr = 1.5e-5 * (self.cereb_groups_per_ch.max(1) as f32);
+        // Strictly scale-invariant gentle Cerebellar PES lr (`pes_update_inplace` already divides by G*N!)
+        let cereb_lr = 2.0e-5_f32;
         let cerebellum = SlabSpec {
             name: "cerebellum_pes".into(),
             n_logical_dims: NUM_MOTOR_CHANNELS,
@@ -778,5 +781,37 @@ mod tests {
             "flex VRAM too high: {:.2} GB",
             budget.estimated_total_vram_bytes as f64 / 1e9
         );
+    }
+
+    #[test]
+    fn pes_learning_rates_are_strictly_scale_invariant() {
+        let presets = [
+            ScaleConfig::tiny(),
+            ScaleConfig::dev(),
+            ScaleConfig::realtime(),
+            ScaleConfig::flex(),
+        ];
+        let extract_lrs = |cfg: &ScaleConfig| -> Vec<f32> {
+            let mut lrs = Vec::new();
+            for s in cfg.basal_ganglia_specs() {
+                if let PlasticMode::Pes { learning_rate, .. } = s.plastic {
+                    lrs.push(learning_rate);
+                }
+            }
+            let (cereb, _) = cfg.motor_specs();
+            if let PlasticMode::Pes { learning_rate, .. } = cereb.plastic {
+                lrs.push(learning_rate);
+            }
+            lrs
+        };
+        let base = extract_lrs(&presets[0]);
+        assert_eq!(base.len(), 4);
+        for cfg in &presets[1..] {
+            let cur = extract_lrs(cfg);
+            assert_eq!(base, cur, "PES lr must not scale with group count (preset={:?})", cfg.preset);
+            for &lr in &cur {
+                assert!(lr <= 2.0e-4, "PES lr too high for stable spiking updates: {lr}");
+            }
+        }
     }
 }

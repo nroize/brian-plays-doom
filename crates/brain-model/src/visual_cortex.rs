@@ -33,35 +33,46 @@ pub struct VisualFeatures {
     pub brightness: f32,
 }
 
-/// Superior Colliculus Winner-Take-All (WTA) saccadic target selection across 5 foveated columns.
-/// Unlike linear subtraction (`near_L - near_R`), WTA never cancels two symmetric flanking targets
-/// into the empty space between them: it locks onto the single strongest target and brings it straight
-/// onto the ±6° crosshair fovea (`+` = turn left, `-` = turn right).
+/// Superior Colliculus Winner-Take-All (WTA) saccadic target selection with Rostral Fixation Inhibition.
+///
+/// Biological properties:
+/// 1. **Fixation inhibition:** once a target sits inside the ±6° crosshair fovea (`v[2] >= 0.22`),
+///    rostral Superior Colliculus fixation neurons inhibit peripheral saccades so the agent finishes
+///    the current target smoothly instead of whipping wildly between flanking enemies!
+/// 2. **WTA peripheral acquisition:** when the fovea is empty, locks onto the single strongest column
+///    (strongly preferring `near_L`/`near_R` over `far_L`/`far_R`) instead of averaging flanking targets
+///    into empty space. (`+` = turn left, `-` = turn right).
 #[inline]
 fn foveated_wta_aim_err(v: &[f32; NUM_FOVEA_ZONES]) -> f32 {
-    const COL_POS: [f32; NUM_FOVEA_ZONES] = [1.0, 0.52, 0.0, -0.52, -1.0];
+    const COL_POS: [f32; NUM_FOVEA_ZONES] = [0.92, 0.55, 0.0, -0.55, -0.92];
     let max_v = v.iter().copied().fold(0.0_f32, f32::max);
-    if max_v < 0.10 {
+    if max_v < 0.12 {
         return 0.0;
     }
-    if v[2] >= 0.20 && v[2] >= 0.62 * max_v {
-        return (0.28 * (v[1] - v[3])).clamp(-0.35, 0.35);
+    // Rostral Superior Colliculus fixation lock: hold rock-steady on foveated target until eliminated!
+    if v[2] >= 0.22 {
+        let fine = v[1] - v[3];
+        if fine.abs() < 0.16 {
+            return 0.0;
+        }
+        return (0.22 * fine).clamp(-0.25, 0.25);
     }
+    // Fovea empty: WTA selection across peripheral columns (strong proximity preference for near_L/near_R!)
     let mut best_z = 2usize;
     let mut best_score = -1.0_f32;
     for (z, &val) in v.iter().enumerate() {
-        let center_bonus = match z {
-            2 => 0.05,
-            1 | 3 => 0.025,
+        let near_bonus = match z {
+            1 | 3 => 0.12,
+            2 => 0.14,
             _ => 0.0,
         };
-        let score = val + center_bonus;
+        let score = if val > 0.12 { val + near_bonus } else { 0.0 };
         if score > best_score {
             best_score = score;
             best_z = z;
         }
     }
-    let gain = (max_v / 0.45).clamp(0.65, 1.0);
+    let gain = (max_v / 0.45).clamp(0.60, 1.0);
     (COL_POS[best_z] * gain).clamp(-1.0, 1.0)
 }
 
@@ -182,7 +193,8 @@ impl VisualFeatures {
     pub fn wall_right(&self) -> f32 {
         0.5 * (self.wall[3] + self.wall[4])
     }
-    /// 5-column gap-seeking steering hint in `[-1, 1]` (`+` = steer left toward open gap, `-` = right).
+    /// 5-column gap-seeking steering hint in `[-1, 1]` (`+` = steer left toward open gap, `-` = right),
+    /// with a quiet straight-corridor deadzone so open hallways stay rock-steady instead of wobbling!
     #[inline]
     pub fn gap_steer_hint(&self) -> f32 {
         let open = [
@@ -192,10 +204,39 @@ impl VisualFeatures {
             (1.0 - self.wall[3]).max(0.0),
             (1.0 - self.wall[4]).max(0.0),
         ];
-        // Weighted direction toward the most open corridor/doorway gap!
-        let left_open = 0.65 * open[0] + 1.0 * open[1];
-        let right_open = 1.0 * open[3] + 0.65 * open[4];
-        ((left_open - right_open) * 0.85).clamp(-1.0, 1.0)
+        let left_open = 0.60 * open[0] + 1.0 * open[1];
+        let right_open = 1.0 * open[3] + 0.60 * open[4];
+        let raw = (left_open - right_open) * 0.78;
+        if raw.abs() < 0.09 {
+            0.0
+        } else {
+            (raw - 0.09 * raw.signum()).clamp(-1.0, 1.0)
+        }
+    }
+
+    /// Biological NMDA perceptual persistence trace (smooths single-frame spiking jitter while
+    /// preserving rapid target onset on enemy channels!).
+    #[inline]
+    pub fn blend_nmda(prev: &Self, raw: &Self) -> Self {
+        let lerp5 = |p: &[f32; NUM_FOVEA_ZONES], r: &[f32; NUM_FOVEA_ZONES], alpha: f32| -> [f32; NUM_FOVEA_ZONES] {
+            let mut out = [0.0_f32; NUM_FOVEA_ZONES];
+            let keep = 1.0 - alpha;
+            for z in 0..NUM_FOVEA_ZONES {
+                out[z] = (keep * p[z] + alpha * r[z]).clamp(0.0, 1.0);
+            }
+            out
+        };
+        Self {
+            enemy: lerp5(&prev.enemy, &raw.enemy, 0.65),
+            medkit: lerp5(&prev.medkit, &raw.medkit, 0.50),
+            ammo_key: lerp5(&prev.ammo_key, &raw.ammo_key, 0.50),
+            door_switch: lerp5(&prev.door_switch, &raw.door_switch, 0.45),
+            exit_goal: lerp5(&prev.exit_goal, &raw.exit_goal, 0.45),
+            wall: lerp5(&prev.wall, &raw.wall, 0.42),
+            motion_left: 0.5 * prev.motion_left + 0.5 * raw.motion_left,
+            motion_right: 0.5 * prev.motion_right + 0.5 * raw.motion_right,
+            brightness: 0.5 * prev.brightness + 0.5 * raw.brightness,
+        }
     }
 
     pub fn semantic_array(&self) -> [f32; NUM_VISUAL_SEMANTIC_CHANNELS] {

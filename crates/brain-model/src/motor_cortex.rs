@@ -30,7 +30,8 @@ pub struct MotorCmd {
     pub selected_action: usize,
 }
 
-const MAX_TURN_DEG: f32 = 16.0;
+const MAX_TURN_DEG: f32 = 9.5;
+const MAX_TURN_ACCEL_DEG: f32 = 4.0;
 
 pub struct MotorCerebellum<B: ComputeBackend> {
     pub cerebellum: B::SlabHandle,
@@ -47,6 +48,8 @@ pub struct MotorCerebellum<B: ComputeBackend> {
     motor_filt: B::VecBuf,
 
     prev_desired: [f32; NUM_MOTOR_CHANNELS],
+    /// Smooth neuromuscular effector state `[fwd, strafe, turn_deg]` (models skeletal-muscle inertia!)
+    smooth_cmd: [f32; 3],
     use_pulse_phase: u32,
     pub last_pes_delta: f32,
 }
@@ -56,7 +59,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         let (cereb_spec, motor_spec) = cfg.motor_specs();
         let cereb_lr = match cereb_spec.plastic {
             nef_core::PlasticMode::Pes { learning_rate, .. } => learning_rate,
-            _ => 1.5e-5,
+            _ => 2.0e-5,
         };
         let cerebellum = backend.create_slab(&cereb_spec)?;
         let motor_cortex = backend.create_slab(&motor_spec)?;
@@ -74,6 +77,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
             motor_dec: a()?,
             motor_filt: a()?,
             prev_desired: [0.0; NUM_MOTOR_CHANNELS],
+            smooth_cmd: [0.0; 3],
             use_pulse_phase: 0,
             last_pes_delta: 0.0,
         })
@@ -83,6 +87,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         backend.zero_vec(&mut self.cereb_filt)?;
         backend.zero_vec(&mut self.motor_filt)?;
         self.prev_desired = [0.0; NUM_MOTOR_CHANNELS];
+        self.smooth_cmd = [0.0; 3];
         self.use_pulse_phase = 0;
         Ok(())
     }
@@ -111,12 +116,15 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         let mut d = [0.0_f32; NUM_MOTOR_CHANNELS];
         match bg.selected_action {
             0 => {
-                // EXPLORE_FWD: cruise forward while threading open doorways via 5-col gap-seeking + SSP frontier!
-                // When the spiking Hippocampal visited map detects a revisited area (novelty < 0.45),
-                // steer strongly toward the unvisited SSP frontier to peel into side doorways!
-                let frontier_w = if hipp.novelty < 0.45 { 0.62 } else { 0.30 };
+                // EXPLORE_FWD: cruise forward smoothly down corridors; deadzone eliminates hallway wobble!
+                let frontier_w = if hipp.novelty < 0.45 { 0.48 } else { 0.24 };
+                let raw_steer = 0.62 * vis.gap_steer_hint() + frontier_w * hipp.explore_turn_hint;
                 d[0] = 0.92;
-                d[2] = (0.72 * vis.gap_steer_hint() + frontier_w * hipp.explore_turn_hint).clamp(-0.85, 0.85);
+                d[2] = if raw_steer.abs() < 0.08 {
+                    0.0
+                } else {
+                    raw_steer.clamp(-0.70, 0.70)
+                };
                 d[4] = if vis.wall_center() > 0.56 || vis.door_fovea() > 0.38 {
                     0.90 * use_pulse
                 } else {
@@ -146,34 +154,34 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
                 d[2] = (1.15 * vis.enemy_aim_err()).clamp(-0.80, 0.80);
             }
             5 => {
-                // ENGAGE_FIRE: Superior Colliculus WTA saccade onto ±6° crosshair fovea + crosshair-locked shooting!
+                // ENGAGE_FIRE: Rostral Superior Colliculus fixation lock + smooth saccadic acquisition!
                 let aim_err = vis.enemy_aim_err();
                 // NEVER fire blindly into empty space between flanking enemies — require true fovea lock!
                 let locked = vis.enemy_fovea() > 0.20;
-                // Hold ground for 1-2 frames while snapping crosshair onto target; advance gently once locked
+                // Hold steady while locking onto target; advance gently once locked on target
                 d[0] = if locked && vis.wall_center() < 0.44 && vis.enemy_fovea() < 0.68 {
                     0.46
                 } else {
                     0.0
                 };
-                // Smooth lateral dodge-strafing while locked on target to evade fireballs & hitscans!
+                // Deliberate, smooth lateral dodge-strafing (0.8s cadence) while locked on target!
                 let open_l = 1.0 - vis.wall_left();
                 let open_r = 1.0 - vis.wall_right();
-                let dodge_dir = if ((self.use_pulse_phase / 18) & 1) == 0 { 1.0 } else { -1.0 };
+                let dodge_dir = if ((self.use_pulse_phase / 28) & 1) == 0 { 1.0 } else { -1.0 };
                 if locked && open_l.max(open_r) > 0.35 {
                     d[1] = if dodge_dir > 0.0 && open_r > 0.35 {
-                        0.70
+                        0.68
                     } else if open_l > 0.35 {
-                        -0.70
+                        -0.68
                     } else {
                         0.0
                     };
                 }
-                // Crisp analog foveated saccade when acquiring, gentle micro-tracking when locked!
+                // Rock-steady crosshair hold when locked; smooth controlled slew when acquiring!
                 d[2] = if locked {
-                    (0.90 * aim_err).clamp(-0.55, 0.55)
+                    (0.70 * aim_err).clamp(-0.35, 0.35)
                 } else {
-                    (1.15 * aim_err).clamp(-1.0, 1.0)
+                    (1.00 * aim_err).clamp(-0.92, 0.92)
                 };
                 // ONLY pull the trigger when target is actually on the ±6° crosshair fovea!
                 d[3] = if locked { 1.0 } else { 0.0 };
@@ -268,7 +276,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
             &mut self.motor_dec,
             dt,
         )?;
-        backend.lowpass_step(&mut self.motor_filt, &self.motor_dec, 0.008, dt)?;
+        backend.lowpass_step(&mut self.motor_filt, &self.motor_dec, 0.014, dt)?;
         Ok(())
     }
 
@@ -280,13 +288,30 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         Ok(s1 + s2)
     }
 
-    pub fn readout_cmd(&self, backend: &B, selected_action: usize) -> Result<MotorCmd> {
+    pub fn readout_cmd(&mut self, backend: &B, selected_action: usize) -> Result<MotorCmd> {
         let mut m = [0.0_f32; NUM_MOTOR_CHANNELS];
         backend.download_vec(&self.motor_filt, &mut m)?;
+        let raw_fwd = m[0].clamp(-1.0, 1.0);
+        let raw_strf = m[1].clamp(-1.0, 1.0);
+        let raw_turn = (m[2].clamp(-1.0, 1.0)) * MAX_TURN_DEG;
+
+        // Neuromuscular effector inertia & bounded angular acceleration:
+        // prevents single-frame camera whiplash while keeping aiming & triggers crisp!
+        self.smooth_cmd[0] = 0.52 * self.smooth_cmd[0] + 0.48 * raw_fwd;
+        self.smooth_cmd[1] = 0.52 * self.smooth_cmd[1] + 0.48 * raw_strf;
+        let filtered_turn = 0.50 * self.smooth_cmd[2] + 0.50 * raw_turn;
+        let turn_step = (filtered_turn - self.smooth_cmd[2]).clamp(-MAX_TURN_ACCEL_DEG, MAX_TURN_ACCEL_DEG);
+        self.smooth_cmd[2] = (self.smooth_cmd[2] + turn_step).clamp(-MAX_TURN_DEG, MAX_TURN_DEG);
+        let clean_turn = if self.smooth_cmd[2].abs() < 0.35 && raw_turn.abs() < 0.35 {
+            0.0
+        } else {
+            self.smooth_cmd[2]
+        };
+
         Ok(MotorCmd {
-            move_forward: m[0].clamp(-1.0, 1.0),
-            strafe: m[1].clamp(-1.0, 1.0),
-            turn_delta_deg: (m[2].clamp(-1.0, 1.0)) * MAX_TURN_DEG,
+            move_forward: self.smooth_cmd[0],
+            strafe: self.smooth_cmd[1],
+            turn_delta_deg: clean_turn,
             attack: m[3] > 0.45,
             use_action: m[4] > 0.45,
             selected_action,
@@ -320,6 +345,7 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         backend.download_vec(&self.motor_filt, &mut mf)?;
         out.push(("motor.syn.cortex".into(), mf));
         out.push(("motor.prev_desired".into(), self.prev_desired.to_vec()));
+        out.push(("motor.smooth_cmd".into(), self.smooth_cmd.to_vec()));
         Ok(out)
     }
 
@@ -337,6 +363,11 @@ impl<B: ComputeBackend> MotorCerebellum<B> {
         if let Some(v) = mems.get("motor.prev_desired") {
             if v.len() == self.prev_desired.len() {
                 self.prev_desired.copy_from_slice(v);
+            }
+        }
+        if let Some(v) = mems.get("motor.smooth_cmd") {
+            if v.len() == self.smooth_cmd.len() {
+                self.smooth_cmd.copy_from_slice(v);
             }
         }
         Ok(())

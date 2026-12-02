@@ -464,9 +464,13 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         };
         u[9] = 0.16 + nav_goal_drive;
 
-        // Gentle Basal Ganglia action hysteresis (+0.08 persistence) prevents frame-to-frame thrashing!
-        if self.last_selected < NUM_ACTIONS && u[self.last_selected] > 0.40 {
-            u[self.last_selected] += 0.08;
+        // Strong Striatal action commitment hysteresis prevents erratic frame-to-frame thrashing!
+        if self.last_selected < NUM_ACTIONS && u[self.last_selected] > 0.34 {
+            u[self.last_selected] += 0.16;
+        }
+        // Hold combat focus cleanly while an enemy remains in sight so we don't drop lock mid-gunfight
+        if self.last_selected == 5 && enemy_any > 0.16 && has_ammo > 0.5 {
+            u[5] += 0.22;
         }
 
         // Add zero-mean advantage-centered spiking Q_TD(s, a) onto cortical utilities!

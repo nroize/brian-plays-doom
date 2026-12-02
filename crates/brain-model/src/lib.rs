@@ -73,7 +73,9 @@ pub struct BrainTelemetry {
     pub place_pes_delta: f32,
     pub cereb_pes_delta: f32,
     pub pfc_goals: [f32; 6], // [explore, seek_medkit, engage, retreat, interact, unlock_door]
-    pub vis_features: [f32; NUM_VISUAL_SEMANTIC_CHANNELS], // 18-ch semantic percepts
+    pub vis_features: [f32; NUM_VISUAL_SEMANTIC_CHANNELS], // 30-ch foveated semantic percepts
+    #[serde(default)]
+    pub motor_cmd: [f32; 5], // [fwd, strafe, turn_delta_deg, attack, use]
     pub vram_info: DeviceMemInfo,
     pub estimated_vram_bytes: u64,
 }
@@ -146,6 +148,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             cereb_pes_delta: 0.0,
             pfc_goals: [0.0; 6],
             vis_features: [0.0; NUM_VISUAL_SEMANTIC_CHANNELS],
+            motor_cmd: [0.0; 5],
             vram_info: backend.mem_info(),
             estimated_vram_bytes: budget.estimated_total_vram_bytes,
         };
@@ -472,7 +475,12 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         frame_spikes += self.basal_ganglia.take_frame_telemetry(&self.backend)?;
         frame_spikes += self.motor.take_frame_telemetry(&self.backend)?;
 
-        self.last_vis = self.visual.readout_features(&self.backend)?;
+        let raw_vis = self.visual.readout_features(&self.backend)?;
+        self.last_vis = if self.last_vis.brightness > 0.0 {
+            VisualFeatures::blend_nmda(&self.last_vis, &raw_vis)
+        } else {
+            raw_vis
+        };
         self.last_hipp = self.hippocampus.readout_cues(&self.backend)?;
         self.last_pfc = self.pfc.readout_goals(&self.backend)?;
         self.last_bg = self.basal_ganglia.readout_decision(&self.backend)?;
@@ -509,6 +517,13 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             cereb_pes_delta: self.motor.last_pes_delta,
             pfc_goals: self.last_pfc.as_array(),
             vis_features: self.last_vis.semantic_array(),
+            motor_cmd: [
+                cmd.move_forward,
+                cmd.strafe,
+                cmd.turn_delta_deg,
+                if cmd.attack { 1.0 } else { 0.0 },
+                if cmd.use_action { 1.0 } else { 0.0 },
+            ],
             vram_info: self.backend.mem_info(),
             estimated_vram_bytes: self.budget.estimated_total_vram_bytes,
         };
