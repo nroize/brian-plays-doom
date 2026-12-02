@@ -8,7 +8,9 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32) || defined(__CYGWIN__)
+#if defined(__HIP_DEVICE_COMPILE__)
+  #define NEF_API
+#elif defined(_WIN32) || defined(__CYGWIN__)
   #ifdef NEF_BUILD_DLL
     #define NEF_API __declspec(dllexport)
   #else

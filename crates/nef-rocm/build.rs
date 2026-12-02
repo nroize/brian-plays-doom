@@ -80,11 +80,7 @@ fn main() {
 
     if target_os == "windows" {
         if has_rocfft {
-            if let Some(ref root) = hip_root {
-                cmd.arg(root.join("lib").join("rocfft.lib"));
-            } else {
-                cmd.arg("-lrocfft");
-            }
+            cmd.arg("-lrocfft");
         }
     } else {
         cmd.arg("-fPIC");

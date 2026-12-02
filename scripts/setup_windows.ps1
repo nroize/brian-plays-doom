@@ -139,7 +139,7 @@ if ($hasRocFft) {
 $hipArgs += (Join-Path $KernelsDir "runtime_api.hip")
 $hipArgs += @("-o", $OutDll)
 if ($hasRocFft) {
-    $hipArgs += (Join-Path $HipPathForFlags "lib\rocfft.lib")
+    $hipArgs += "-lrocfft"
 }
 
 Write-Host "[3/6] Compiling HIP kernels ($GpuArch, rocFFT=$hasRocFft) -> $OutDll ..." -ForegroundColor Cyan
