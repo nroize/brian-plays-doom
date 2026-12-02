@@ -305,7 +305,8 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             && meta.forward_vel.abs() < 1.2
         {
             self.interact_stall_frames = self.interact_stall_frames.saturating_add(1);
-            if self.interact_stall_frames == 10 && !self.key_acquired_for_lock {
+            // Allow ~0.7s (24 frames) for standard DOOM sliding doors to rise open before marking locked!
+            if self.interact_stall_frames == 24 && !self.key_acquired_for_lock {
                 record_locked_door_ahead = true;
                 self.locked_door_remembered = true;
                 self.locked_door_cooldown = 90;

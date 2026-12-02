@@ -335,13 +335,13 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             .max(0.84 * enemy_far_r);
         let enemy_eff = enemy_cone_eff;
 
-        // Physical doors/switches ONLY when reasonably close (wall_blocked > 0.30) so open hallways never stall!
-        let door_close_gate = if wall_blocked > 0.30 || vis.door_fovea() > 0.55 { 1.0 } else { 0.25 };
-        let door_eff = ((door_any - 0.36).max(0.0) / 0.64).min(1.0)
+        // Physical doors/switches ONLY when reasonably close (wall_blocked > 0.25) so open hallways never stall!
+        let door_close_gate = if wall_blocked > 0.25 || vis.door_fovea() > 0.40 { 1.0 } else { 0.30 };
+        let door_eff = ((door_any - 0.26).max(0.0) / 0.64).min(1.0)
             * door_close_gate
             * (1.0 - locked_door_suppress);
-        let exit_eff = ((exit_any - 0.32).max(0.0) / 0.68).min(1.0);
-        let interact_eff = exit_eff.max(0.85 * door_eff);
+        let exit_eff = ((exit_any - 0.22).max(0.0) / 0.68).min(1.0);
+        let interact_eff = exit_eff.max(0.92 * door_eff);
 
         self.scan_phase = self.scan_phase.wrapping_add(1);
         // ONLY sweep 360° in truly open circular arenas (like defend_the_center) where ALL 5 columns
@@ -402,18 +402,22 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
             0.28
         };
 
+        // Suppress wall-avoidance turning when approaching an unlocked door or exit switch so
+        // INTERACT_USE presses USE, waits cleanly while the sliding door rises, and walks through!
+        let door_turn_suppress = (1.0 - 0.72 * interact_eff).max(0.25);
+
         // 1: TURN_LEFT
         u[1] = 0.20
-            + 0.94 * wall_turn_drive * (0.30 + 0.70 * open_left)
-            + commit_l
+            + 0.94 * wall_turn_drive * door_turn_suppress * (0.30 + 0.70 * open_left)
+            + commit_l * door_turn_suppress
             + (if turn_bias_sign > 0.0 { scan_boost } else { 0.0 })
             + frontier_turn_scale * hipp.explore_turn_hint.max(0.0)
             + 0.35 * vis.medkit_aim_err().max(0.0) * med_eff;
 
         // 2: TURN_RIGHT
         u[2] = 0.20
-            + 0.94 * wall_turn_drive * (0.30 + 0.70 * open_right)
-            + commit_r
+            + 0.94 * wall_turn_drive * door_turn_suppress * (0.30 + 0.70 * open_right)
+            + commit_r * door_turn_suppress
             + (if turn_bias_sign <= 0.0 { scan_boost } else { 0.0 })
             + frontier_turn_scale * (-hipp.explore_turn_hint).max(0.0)
             + 0.35 * (-vis.medkit_aim_err()).max(0.0) * med_eff;
@@ -442,13 +446,13 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
 
         // 8: INTERACT_USE (approach & activate real physical doors, switches, and exit buttons!)
         let close_wall_door_bonus =
-            if wall_blocked > 0.64 && stall_level > 0.45 && locked_door_suppress < 0.2 && door_any > 0.25 {
-                0.32
+            if wall_blocked > 0.60 && stall_level > 0.40 && locked_door_suppress < 0.2 && door_any > 0.22 {
+                0.35
             } else {
                 0.0
             };
         u[8] = 0.16
-            + (1.20 * exit_eff + 0.96 * door_eff + 0.18 * pfc.interact.max(0.0) + close_wall_door_bonus)
+            + (1.35 * exit_eff + 1.15 * door_eff + 0.18 * pfc.interact.max(0.0) + close_wall_door_bonus)
                 * combat_suppress;
 
         // 9: NAVIGATE_GOAL (only engages when a real episode landmark was memorized & unbound above noise!)

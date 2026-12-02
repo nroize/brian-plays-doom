@@ -23,7 +23,7 @@ import signal
 import time
 from typing import Optional
 
-from doom_spaun.doom_env import make_env
+from doom_spaun.doom_env import DOOM1_CAMPAIGN_MAPS, DOOM_MAP_TITLES, make_env
 from doom_spaun.render_dashboard import DashboardRecorder
 
 
@@ -39,6 +39,11 @@ def main() -> None:
     )
     parser.add_argument("--wad", type=str, default=None, help="Optional custom WAD path (e.g. DOOM1.WAD)")
     parser.add_argument("--map", type=str, default=None, help="Optional DOOM map name (e.g. e1m1, map01)")
+    parser.add_argument(
+        "--campaign",
+        action="store_true",
+        help="Advance sequentially through campaign maps (e1m1 -> e1m2 -> ... -> e1m8) upon level completion",
+    )
     parser.add_argument("--visible", action="store_true", help="Show live ViZDoom window")
     parser.add_argument("--vision-weights", type=Path, default=None, help="Path to offline-trained .dsweights")
     parser.add_argument("--frames", type=int, default=140, help="DOOM frames to simulate (35 frames = 1 sim sec)")
@@ -99,6 +104,9 @@ def main() -> None:
     st = env.reset()
     yield_reason: Optional[str] = None
     levels_cleared = 0
+    cur_map = getattr(env, "current_map", (args.map or args.scenario)).lower()
+    campaign_maps = list(DOOM1_CAMPAIGN_MAPS)
+    campaign_idx = campaign_maps.index(cur_map) if cur_map in campaign_maps else 0
 
     try:
         for frame_idx in range(args.frames):
@@ -115,8 +123,16 @@ def main() -> None:
             if st.done:
                 if st.level_completed:
                     levels_cleared += 1
-                    print(f"  *** LEVEL COMPLETED at frame {frame_idx}! (total clears={levels_cleared}) ***")
-                st = env.reset()
+                    print(f"  *** LEVEL {cur_map.upper()} COMPLETED at frame {frame_idx}! (total clears={levels_cleared}) ***")
+                    if args.campaign and hasattr(env, "set_map"):
+                        campaign_idx = (campaign_idx + 1) % len(campaign_maps)
+                        cur_map = campaign_maps[campaign_idx]
+                        print(f"  >>> ADVANCING CAMPAIGN TO {DOOM_MAP_TITLES.get(cur_map, cur_map.upper())} <<<")
+                        st = env.set_map(cur_map)
+                    else:
+                        st = env.reset()
+                else:
+                    st = env.reset()
                 brain.reset_episode()
 
             rgb_h, rgb_w, _ = st.rgb.shape
@@ -152,6 +168,7 @@ def main() -> None:
                         "kills": st.kills,
                         "armor": st.armor,
                         "items": st.items,
+                        "map_label": DOOM_MAP_TITLES.get(cur_map) if args.wad else None,
                     },
                 )
 

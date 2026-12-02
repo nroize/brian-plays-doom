@@ -347,6 +347,33 @@ class SyntheticDoomMazeEnv:
         pass
 
 
+DOOM_MAP_TITLES: dict[str, str] = {
+    "e1m1": "DOOM E1M1: HANGAR",
+    "e1m2": "DOOM E1M2: NUCLEAR PLANT",
+    "e1m3": "DOOM E1M3: TOXIN REFINERY",
+    "e1m4": "DOOM E1M4: COMMAND CONTROL",
+    "e1m5": "DOOM E1M5: PHOBOS LAB",
+    "e1m6": "DOOM E1M6: CENTRAL PROCESSING",
+    "e1m7": "DOOM E1M7: COMPUTER STATION",
+    "e1m8": "DOOM E1M8: PHOBOS ANOMALY",
+    "e1m9": "DOOM E1M9: MILITARY BASE",
+    "map01": "DOOM II MAP01: ENTRYWAY",
+    "map02": "DOOM II MAP02: UNDERHALLS",
+    "map03": "DOOM II MAP03: THE GANTLET",
+}
+
+DOOM1_CAMPAIGN_MAPS: tuple[str, ...] = (
+    "e1m1",
+    "e1m2",
+    "e1m3",
+    "e1m4",
+    "e1m5",
+    "e1m6",
+    "e1m7",
+    "e1m8",
+)
+
+
 class VizDoomEnv:
     """Real ViZDoom environment wrapper with continuous analog `TURN_LEFT_RIGHT_DELTA` aiming,
     full-level (`freedoom1_e1m1`, `freedoom2_map01`) & custom WAD support, and 30-channel
@@ -404,9 +431,12 @@ class VizDoomEnv:
         "HealthBonus",
         "ArmorBonus",
         "SoulSphere",
+        "Soulsphere",
         "MegaSphere",
         "CustomMedikit",
         "Berserk",
+        "RadSuit",
+        "BlurSphere",
     }
 
     AMMO_KEY_NAMES = {
@@ -442,7 +472,7 @@ class VizDoomEnv:
         visible: bool = False,
         enable_teacher_buffers: bool = False,
         enable_objects_info: bool = False,
-        episode_timeout: int = 4200,
+        episode_timeout: int = 10500,
     ):
         import vizdoom as vzd
 
@@ -489,6 +519,8 @@ class VizDoomEnv:
             self.game.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
             self.game.set_screen_format(vzd.ScreenFormat.RGB24)
 
+        self.resolved_wad = resolved_wad
+        self.current_map = (resolved_map or scenario).lower()
         self.is_full_level = resolved_wad is not None
         self.game.set_window_visible(visible)
         self.game.set_sound_enabled(False)
@@ -680,6 +712,16 @@ class VizDoomEnv:
         reward = float(self.game.make_action(action, 1))
         done = bool(self.game.is_episode_finished())
         return self._read_state(reward, done)
+
+    def set_map(self, doom_map: str) -> EnvStep:
+        """Advance to another map inside the loaded WAD (used for sequential campaign play!)."""
+        self.current_map = doom_map.lower()
+        self.game.set_doom_map(self.current_map)
+        if self.enable_teacher_buffers and self.resolved_wad is not None:
+            from doom_spaun.wad_teacher import WadGeometryTeacher
+
+            self.wad_teacher = WadGeometryTeacher(self.resolved_wad, self.current_map)
+        return self.reset()
 
     def close(self) -> None:
         self.game.close()

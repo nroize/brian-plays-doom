@@ -295,9 +295,20 @@ def export_rate_matched_weights(
     print(f"Exported LIF-calibrated DSWGT004 (30-ch foveated) weights -> {out_path} ({out_path.stat().st_size / 1e3:.1f} KB)")
 
 
-def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int, seed: int = 42):
-    """Collect offline 30-channel foveated teacher-labeled frames (HUD-masked to match Rust runtime!)."""
+def collect_dataset(
+    scenarios: list[str],
+    img_w: int,
+    img_h: int,
+    n_samples: int,
+    seed: int = 42,
+    wad_path: str | None = None,
+    maps: list[str] | None = None,
+):
+    """Collect offline 30-channel foveated teacher-labeled frames (HUD-masked to match Rust runtime!).
+    When `wad_path` & `maps` are provided (e.g. original 1993 DOOM `DOOM1.WAD` E1M1-E1M5), samples
+    both free exploration and 360° camera scans near map monsters, pickups, doors, and exits."""
     from PIL import Image
+    from doom_spaun.doom_env import VizDoomEnv
 
     rng = np.random.default_rng(seed)
     rgbs = np.zeros((n_samples, 3, img_h, img_w), dtype=np.uint8)
@@ -316,40 +327,67 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
         chw[:, hud_y:, :] = 0
         return chw
 
-    per_scen = [n_samples // len(scenarios)] * len(scenarios)
-    for k in range(n_samples % len(scenarios)):
-        per_scen[k] += 1
+    # Build list of (scenario, wad_path, map_name) sources
+    if wad_path is not None and maps:
+        sources = [("wad", wad_path, m) for m in maps]
+    else:
+        sources = [(s, None, None) for s in scenarios]
+
+    per_src = [n_samples // len(sources)] * len(sources)
+    for k in range(n_samples % len(sources)):
+        per_src[k] += 1
 
     write_idx = 0
-    for s_idx, scen in enumerate(scenarios):
-        count = per_scen[s_idx]
+    for s_idx, (scen, w_path, m_name) in enumerate(sources):
+        count = per_src[s_idx]
+        is_full_wad = (w_path is not None) or (scen in VizDoomEnv.FULL_LEVEL_PRESETS)
         env = make_env(
             scenario=scen,
+            wad_path=w_path,
+            doom_map=m_name,
             width=max(img_w, 320) if scen != "synthetic" else img_w,
             height=max(img_h, 200) if scen != "synthetic" else img_h,
             seed=seed + s_idx * 101,
             enable_teacher_buffers=True,
+            enable_objects_info=is_full_wad,
         )
         st = env.reset()
         prev = to_chw_u8(st.rgb)
         turn_dir = 1.0
         wad_landmarks = getattr(getattr(env, "wad_teacher", None), "landmarks", None)
-        exit_landmarks = [lm for lm in wad_landmarks if lm[3]] if wad_landmarks else []
-        door_landmarks = [lm for lm in wad_landmarks if not lm[3]] if wad_landmarks else []
-        warp_start_i = int(count * 0.72) if wad_landmarks else count + 1
-        if wad_landmarks and hasattr(env, "game"):
+        exit_landmarks = [(lm[0], lm[1]) for lm in wad_landmarks if lm[3]] if wad_landmarks else []
+        door_landmarks = [(lm[0], lm[1]) for lm in wad_landmarks if not lm[3]] if wad_landmarks else []
+        enemy_objs: list[tuple[float, float]] = []
+        pickup_objs: list[tuple[float, float]] = []
+        if st.gt_objects:
+            for oname, ox, oy in st.gt_objects:
+                if oname in VizDoomEnv.ENEMY_NAMES:
+                    enemy_objs.append((ox, oy))
+                elif oname in VizDoomEnv.MEDKIT_ARMOR_NAMES or oname in VizDoomEnv.AMMO_KEY_NAMES:
+                    pickup_objs.append((ox, oy))
+
+        has_warps = bool(wad_landmarks or enemy_objs or pickup_objs) and hasattr(env, "game")
+        warp_start_i = int(count * 0.42) if has_warps else count + 1
+        if has_warps:
             env.game.send_game_command("iddqd")
 
         for step_i in range(count):
-            if wad_landmarks and step_i >= warp_start_i and (step_i - warp_start_i) % 16 == 0:
-                use_exit = bool(exit_landmarks) and (
-                    (step_i - warp_start_i) % 32 == 0 or not door_landmarks
-                )
-                pool = exit_landmarks if use_exit else door_landmarks
+            if has_warps and step_i >= warp_start_i and (step_i - warp_start_i) % 16 == 0:
+                r = float(rng.random())
+                if r < 0.40 and enemy_objs:
+                    pool, d_lo, d_hi = enemy_objs, 75.0, 175.0
+                elif r < 0.62 and pickup_objs:
+                    pool, d_lo, d_hi = pickup_objs, 55.0, 135.0
+                elif r < 0.85 and door_landmarks:
+                    pool, d_lo, d_hi = door_landmarks, 56.0, 115.0
+                elif exit_landmarks:
+                    pool, d_lo, d_hi = exit_landmarks, 52.0, 105.0
+                else:
+                    pool, d_lo, d_hi = (door_landmarks or enemy_objs or pickup_objs), 60.0, 130.0
                 if pool:
-                    lm_x, lm_y, _, _ = pool[int(rng.integers(0, len(pool)))]
+                    lm_x, lm_y = pool[int(rng.integers(0, len(pool)))]
                     ang_off = float(rng.uniform(0.0, 2.0 * math.pi))
-                    dist_off = float(rng.uniform(56.0, 115.0))
+                    dist_off = float(rng.uniform(d_lo, d_hi))
                     wx = int(round(lm_x + math.cos(ang_off) * dist_off))
                     wy = int(round(lm_y + math.sin(ang_off) * dist_off))
                     env.game.send_game_command(f"warp {wx} {wy}")
@@ -358,7 +396,7 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
 
             if st.done:
                 st = env.reset()
-                if wad_landmarks and hasattr(env, "game"):
+                if has_warps:
                     env.game.send_game_command("iddqd")
                 prev = to_chw_u8(st.rgb)
             cur = to_chw_u8(st.rgb)
@@ -380,8 +418,8 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
             exit_any = float(np.max(gt[20:25]))
 
             use_now = False
-            if wad_landmarks and step_i >= warp_start_i:
-                # Slow 360° camera pan around warped door/exit landmarks so every foveated column sees them!
+            if has_warps and step_i >= warp_start_i:
+                # Crisp 360° camera pan around warped enemies/items/doors/exits so every foveated column sees them!
                 fwd = 0.0
                 turn = 14.0
             elif (door_any > 0.35 or exit_any > 0.30) and rng.random() < 0.60:
@@ -422,6 +460,13 @@ def main() -> None:
         default="synthetic",
         help="Single scenario or comma-separated list (e.g. my_way_home,deadly_corridor,defend_the_center,freedoom1_e1m1,freedoom2_map01)",
     )
+    parser.add_argument("--wad", type=str, default=None, help="Optional DOOM IWAD path (e.g. wads/DOOM1.WAD)")
+    parser.add_argument(
+        "--maps",
+        type=str,
+        default=None,
+        help="Comma-separated DOOM maps inside --wad (e.g. e1m1,e1m2,e1m3,e1m4,e1m5)",
+    )
     parser.add_argument("--samples", type=int, default=600)
     parser.add_argument("--epochs", type=int, default=24)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -443,9 +488,11 @@ def main() -> None:
         print("Using PyTorch CPU")
 
     scenarios = [s.strip() for s in args.scenario.split(",") if s.strip()]
+    maps = [m.strip() for m in args.maps.split(",") if m.strip()] if args.maps else None
     img_w, img_h, c1, c2, c3 = PRESET_CHANNELS[args.scale]
-    print(f"Collecting {args.samples} 30-ch foveated teacher-labeled frames ({img_w}x{img_h}) from {scenarios}...")
-    rgbs, d6s, targets = collect_dataset(scenarios, img_w, img_h, args.samples)
+    src_desc = f"{args.wad} maps={maps}" if (args.wad and maps) else str(scenarios)
+    print(f"Collecting {args.samples} 30-ch foveated teacher-labeled frames ({img_w}x{img_h}) from {src_desc}...")
+    rgbs, d6s, targets = collect_dataset(scenarios, img_w, img_h, args.samples, wad_path=args.wad, maps=maps)
     pos_enemy = float(np.mean(np.max(targets[:, 0:5], axis=1) > 0.2))
     pos_med = float(np.mean(np.max(targets[:, 5:10], axis=1) > 0.2))
     pos_key = float(np.mean(np.max(targets[:, 10:15], axis=1) > 0.2))
