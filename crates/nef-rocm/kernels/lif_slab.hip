@@ -190,7 +190,7 @@ __global__ void kernel_sparse_decode_auto(
     }
 }
 
-// Block-reduced fast path when output vector is small (<= 64 floats: BG=8, Motor=5, Place=8)
+// Block-reduced fast path when output vector is small (<= 64 floats: BG=10, Critic=8, Actor=40, Motor=5, Place=8)
 __global__ void kernel_sparse_decode_small_auto(
     NefLifSlabDesc slab,
     float* __restrict__ x_out,
@@ -209,7 +209,58 @@ __global__ void kernel_sparse_decode_small_auto(
     uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
 
-    if (count <= slab.active_cap) {
+    // Zero-contention register accumulation when out_len <= 16 (Motor=5, Place=8, Critic=8, BG=10)
+    if (out_len <= 16u) {
+        float reg_out[16];
+        for (uint32_t k = 0; k < out_len; ++k) reg_out[k] = 0.0f;
+
+        if (count <= slab.active_cap) {
+            for (uint64_t idx = tid; idx < static_cast<uint64_t>(count); idx += stride) {
+                uint64_t i = static_cast<uint64_t>(slab.active_ids[idx]);
+                uint64_t ens = i / slab.neurons_per_ens;
+                uint64_t logical = ens % slab.n_logical_dims;
+                if (slab.out_dim == 1) {
+                    reg_out[logical] += slab.decoders[i] * scale;
+                } else {
+                    uint64_t d_off = i * slab.out_dim;
+                    uint64_t o_off = logical * slab.out_dim;
+                    for (uint32_t d = 0; d < slab.out_dim; ++d) {
+                        reg_out[o_off + d] += slab.decoders[d_off + d] * scale;
+                    }
+                }
+            }
+        } else {
+            uint64_t n_words = (slab.n_neurons + 31ull) >> 5;
+            for (uint64_t word_idx = tid; word_idx < n_words; word_idx += stride) {
+                uint32_t w = slab.spikes_bits[word_idx];
+                uint64_t base = word_idx * 32ull;
+                while (w != 0u) {
+                    uint32_t tz = __ffs(static_cast<int>(w)) - 1u;
+                    uint64_t i = base + tz;
+                    if (i < slab.n_neurons) {
+                        uint64_t ens = i / slab.neurons_per_ens;
+                        uint64_t logical = ens % slab.n_logical_dims;
+                        if (slab.out_dim == 1) {
+                            reg_out[logical] += slab.decoders[i] * scale;
+                        } else {
+                            uint64_t d_off = i * slab.out_dim;
+                            uint64_t o_off = logical * slab.out_dim;
+                            for (uint32_t d = 0; d < slab.out_dim; ++d) {
+                                reg_out[o_off + d] += slab.decoders[d_off + d] * scale;
+                            }
+                        }
+                    }
+                    w &= (w - 1u);
+                }
+            }
+        }
+        // Single LDS reduction per slot per thread (zero inner-loop atomics!)
+        for (uint32_t k = 0; k < out_len; ++k) {
+            if (reg_out[k] != 0.0f) {
+                atomicAdd(&s_out[k], reg_out[k]);
+            }
+        }
+    } else if (count <= slab.active_cap) {
         for (uint64_t idx = tid; idx < static_cast<uint64_t>(count); idx += stride) {
             uint64_t i = static_cast<uint64_t>(slab.active_ids[idx]);
             uint64_t ens = i / slab.neurons_per_ens;
@@ -324,10 +375,12 @@ __global__ void kernel_pes_update_inplace(
     float* __restrict__ d_sum_abs_delta
 ) {
     __shared__ float s_abs[256];
-    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     float local_abs = 0.0f;
 
-    if (i < slab.n_neurons) {
+    // Grid-stride loop keeps global atomicAdd(d_sum_abs_delta) <= 2048 blocks instead of 390,000+!
+    for (uint64_t i = tid; i < slab.n_neurons; i += stride) {
         float a_i = slab.pre_filtered[i];
         if (a_i != 0.0f) {
             uint64_t ens = i / slab.neurons_per_ens;
@@ -335,7 +388,7 @@ __global__ void kernel_pes_update_inplace(
             if (slab.out_dim == 1) {
                 float delta = alpha * error[logical] * a_i;
                 slab.decoders[i] += delta;
-                local_abs = fabsf(delta);
+                local_abs += fabsf(delta);
             } else {
                 uint64_t d_off = i * slab.out_dim;
                 uint64_t e_off = logical * slab.out_dim;
@@ -350,9 +403,9 @@ __global__ void kernel_pes_update_inplace(
 
     s_abs[threadIdx.x] = local_abs;
     __syncthreads();
-    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            s_abs[threadIdx.x] += s_abs[threadIdx.x + stride];
+    for (uint32_t s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            s_abs[threadIdx.x] += s_abs[threadIdx.x + s];
         }
         __syncthreads();
     }

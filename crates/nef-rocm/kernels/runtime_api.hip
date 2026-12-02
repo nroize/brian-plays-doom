@@ -390,6 +390,7 @@ NEF_API int32_t nef_hip_sparse_decode(
     if (blocks < 1) blocks = 1;
     if (blocks > 4096) blocks = 4096;
     if (out_len <= 64) {
+        if (blocks > 1024) blocks = 1024;
         hipLaunchKernelGGL(
             kernel_sparse_decode_small_auto,
             dim3(blocks),
@@ -624,6 +625,7 @@ NEF_API int32_t nef_hip_pes_update_inplace(
 #else
     uint32_t threads = 256;
     uint32_t blocks = static_cast<uint32_t>((slab->n_neurons + threads - 1) / threads);
+    if (blocks > 2048u) blocks = 2048u;
     hipLaunchKernelGGL(
         kernel_pes_update_inplace,
         dim3(blocks),
