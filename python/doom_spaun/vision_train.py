@@ -144,6 +144,19 @@ def _lif_rate_norm_torch(x):
     return rate / 200.0
 
 
+def _prep_batch(rgb_t, aux_t, device):
+    """Convert `(rgb, prev_rgb)` uint8 tensors (6x lower RAM!) or legacy float32 `(rgb, d6)`
+    tensors into GPU float32 `(xr, xd)` inputs."""
+    import torch
+
+    if rgb_t.dtype == torch.uint8:
+        xr = rgb_t.to(device, non_blocking=True).float().mul_(1.0 / 255.0)
+        xp = aux_t.to(device, non_blocking=True).float().mul_(1.0 / 255.0)
+        xd = torch.cat([xr, xr - xp], dim=1)
+        return xr, xd
+    return rgb_t.to(device, non_blocking=True), aux_t.to(device, non_blocking=True)
+
+
 def export_rate_matched_weights(
     model,
     all_rgb,
@@ -166,8 +179,7 @@ def export_rate_matched_weights(
     perm_all = torch.randperm(n_tot, generator=g)
     calib_n = min(192, n_tot)
     calib_idx = perm_all[:calib_n]
-    calib_rgb = all_rgb[calib_idx].to(device)
-    calib_d6 = all_d6[calib_idx].to(device)
+    calib_rgb, calib_d6 = _prep_batch(all_rgb[calib_idx], all_d6[calib_idx], device)
 
     def _safe_p995(t) -> float:
         flat = t.reshape(-1)
@@ -205,8 +217,7 @@ def export_rate_matched_weights(
     bs = 64
     with torch.no_grad():
         for start in range(0, all_rgb.shape[0], bs):
-            xr = all_rgb[start : start + bs].to(device)
-            xd = all_d6[start : start + bs].to(device)
+            xr, xd = _prep_batch(all_rgb[start : start + bs], all_d6[start : start + bs], device)
             v = _lif_rate_norm_torch(F.conv2d(xr, rescaled_w[0], rescaled_b[0], stride=1, padding=1))
             v = _lif_rate_norm_torch(F.conv2d(v, rescaled_w[1], rescaled_b[1], stride=2, padding=1))
             v = _lif_rate_norm_torch(F.conv2d(v, rescaled_w[2], rescaled_b[2], stride=2, padding=1))
@@ -281,20 +292,20 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
     from PIL import Image
 
     rng = np.random.default_rng(seed)
-    rgbs = np.zeros((n_samples, 3, img_h, img_w), dtype=np.float32)
-    d6s = np.zeros((n_samples, 6, img_h, img_w), dtype=np.float32)
+    rgbs = np.zeros((n_samples, 3, img_h, img_w), dtype=np.uint8)
+    prev_rgbs = np.zeros((n_samples, 3, img_h, img_w), dtype=np.uint8)
     targets = np.zeros((n_samples, NUM_GT_SALIENCY_CHANNELS), dtype=np.float32)
     hud_y = (img_h * 84) // 100
 
-    def to_chw(rgb: np.ndarray) -> np.ndarray:
+    def to_chw_u8(rgb: np.ndarray) -> np.ndarray:
         if rgb.shape[0] != img_h or rgb.shape[1] != img_w:
             rgb = np.asarray(
                 Image.fromarray(rgb).resize((img_w, img_h), Image.Resampling.BILINEAR),
                 dtype=np.uint8,
             )
-        chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
+        chw = np.ascontiguousarray(np.transpose(rgb, (2, 0, 1)), dtype=np.uint8)
         # Mask bottom 16% DOOM status bar HUD identically to Rust `VisualCortex::ingest_frame`
-        chw[:, hud_y:, :] = 0.0
+        chw[:, hud_y:, :] = 0
         return chw
 
     per_scen = [n_samples // len(scenarios)] * len(scenarios)
@@ -312,7 +323,7 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
             enable_teacher_buffers=True,
         )
         st = env.reset()
-        prev = to_chw(st.rgb)
+        prev = to_chw_u8(st.rgb)
         turn_dir = 1.0
         wad_landmarks = getattr(getattr(env, "wad_teacher", None), "landmarks", None)
         exit_landmarks = [lm for lm in wad_landmarks if lm[3]] if wad_landmarks else []
@@ -335,17 +346,16 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
                     wy = int(round(lm_y + math.sin(ang_off) * dist_off))
                     env.game.send_game_command(f"warp {wx} {wy}")
                     st = env.step(0.0, 0.0, 0.0, False, False)
-                    prev = to_chw(st.rgb)
+                    prev = to_chw_u8(st.rgb)
 
             if st.done:
                 st = env.reset()
                 if wad_landmarks and hasattr(env, "game"):
                     env.game.send_game_command("iddqd")
-                prev = to_chw(st.rgb)
-            cur = to_chw(st.rgb)
+                prev = to_chw_u8(st.rgb)
+            cur = to_chw_u8(st.rgb)
             rgbs[write_idx] = cur
-            d6s[write_idx, :3] = cur
-            d6s[write_idx, 3:] = cur - prev
+            prev_rgbs[write_idx] = prev
             if st.gt_saliency is not None:
                 targets[write_idx] = st.gt_saliency
             gt = targets[write_idx]
@@ -393,7 +403,7 @@ def collect_dataset(scenarios: list[str], img_w: int, img_h: int, n_samples: int
         env.close()
 
     perm = rng.permutation(n_samples)
-    return rgbs[perm], d6s[perm], targets[perm]
+    return rgbs[perm], prev_rgbs[perm], targets[perm]
 
 
 def main() -> None:
@@ -453,7 +463,11 @@ def main() -> None:
         device=device,
     )
 
+    import time
+
     n = args.samples
+    use_bf16 = device.type == "cuda"
+    t_train = time.perf_counter()
     for epoch in range(1, args.epochs + 1):
         model.train()
         perm = torch.randperm(n)
@@ -461,20 +475,27 @@ def main() -> None:
         batches = 0
         for start in range(0, n, args.batch_size):
             idx = perm[start : start + args.batch_size]
-            opt.zero_grad()
-            logits = model.forward_logits(x_rgb[idx].to(device), x_d6[idx].to(device))
-            yb = y_t[idx].to(device)
+            opt.zero_grad(set_to_none=True)
+            xr, xd = _prep_batch(x_rgb[idx], x_d6[idx], device)
+            yb = y_t[idx].to(device, non_blocking=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits = model.forward_logits(xr, xd)
+            logits_f = logits.float()
             loss = (
-                F.binary_cross_entropy_with_logits(logits, yb, pos_weight=conv_pos_w) * 0.45
-                + F.mse_loss(torch.sigmoid(logits), yb) * 1.50
+                F.binary_cross_entropy_with_logits(logits_f, yb, pos_weight=conv_pos_w) * 0.45
+                + F.mse_loss(torch.sigmoid(logits_f), yb) * 1.50
             )
             loss.backward()
             opt.step()
             tot_loss += float(loss.item())
             batches += 1
         sched.step()
-        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
-            print(f"  Epoch {epoch:02d}/{args.epochs} | loss = {tot_loss / max(batches, 1):.5f}")
+        if epoch == 1 or epoch % 2 == 0 or epoch == args.epochs:
+            print(
+                f"  Epoch {epoch:02d}/{args.epochs} | loss = {tot_loss / max(batches, 1):.5f} "
+                f"| elapsed = {time.perf_counter() - t_train:.1f}s",
+                flush=True,
+            )
 
     export_rate_matched_weights(
         model,
