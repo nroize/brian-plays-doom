@@ -61,6 +61,7 @@ Install the AMD HIP SDK for Windows and ensure HIP_PATH is set
 (typically C:\Program Files\AMD\ROCm\<version>), then re-run this script.
 "@
 }
+$HipPath = $HipPath.TrimEnd('\', '/')
 $env:HIP_PATH = $HipPath
 $env:PATH = "$HipPath\bin;$env:PATH"
 
@@ -96,7 +97,8 @@ Write-Host "[2/6] MSVC / Rust toolchain ready." -ForegroundColor Green
 # ----------------------------------------------------------------------------
 # 3. Compile HIP kernels -> target\release\nef_rocm_kernels.dll
 # ----------------------------------------------------------------------------
-$hipcc = Join-Path $HipPath "bin\hipcc.exe"
+$hipcc = Join-Path $HipPath "bin\hipcc.bin.exe"
+if (-not (Test-Path $hipcc)) { $hipcc = Join-Path $HipPath "bin\hipcc.exe" }
 if (-not (Test-Path $hipcc)) { $hipcc = Join-Path $HipPath "bin\hipcc.bat" }
 if (-not (Test-Path $hipcc)) { $hipcc = "hipcc" }
 

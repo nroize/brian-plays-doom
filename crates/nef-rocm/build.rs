@@ -155,7 +155,7 @@ fn find_hip_root(target_os: &str) -> Option<PathBuf> {
 
 fn find_hipcc(hip_root: &Option<PathBuf>, target_os: &str) -> Option<PathBuf> {
     let names: &[&str] = if target_os == "windows" {
-        &["hipcc.exe", "hipcc.bat", "hipcc"]
+        &["hipcc.bin.exe", "hipcc.exe", "hipcc.bat", "hipcc"]
     } else {
         &["hipcc"]
     };
