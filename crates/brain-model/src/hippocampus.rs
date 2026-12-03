@@ -353,9 +353,10 @@ impl<B: ComputeBackend> Hippocampus<B> {
 
         // 2. Bind VISITED ⊛ S(x, y) via FFT circular convolution on device
         backend.circconv(&self.fft_plan, &self.tag_visited, &self.pos_in, &mut self.bind_out, false, false)?;
-        // Long-horizon leaky write into visited_in (0.996 retention handles multi-minute DOOM levels)
-        backend.axpby_vec(&mut self.visited_in, 0.996, &self.visited_mem, 0.0)?;
-        backend.axpby_vec(&mut self.visited_in, 0.12, &self.bind_out, 1.0)?;
+        // Long-horizon leaky write into visited_in (0.9990 retention ≈ 30s episodic spatial memory
+        // so the agent remembers cleared dead-end rooms in multi-minute DOOM levels!)
+        backend.axpby_vec(&mut self.visited_in, 0.9990, &self.visited_mem, 0.0)?;
+        backend.axpby_vec(&mut self.visited_in, 0.08, &self.bind_out, 1.0)?;
 
         // 3. Project visually detected walls, doors, locked doors, medkits, keys, exits, and enemies
         let (sin_a, cos_a) = angle_rad.sin_cos();

@@ -431,12 +431,14 @@ impl<B: ComputeBackend> BasalGangliaThalamus<B> {
         //    snaps ±16°/frame straight onto the strongest enemy and fires ONLY when fovea-locked!)
         u[5] = 0.18 + (1.28 * enemy_cone_eff + 0.16 * pfc.engage.max(0.0) * enemy_eff) * has_ammo;
 
-        // 6: SEEK_MEDKIT (pursues medkits, armor vests, keycards & ammo pickups!)
+        // 6: SEEK_MEDKIT (pursues medkits, armor vests, keycards & ammo pickups; yields cleanly if blocked by a window/pillar!)
         let med_urgency = 1.0 + 0.45 * (1.0 - health_norm);
+        let pickup_stall_suppress = (1.0 - 0.85 * stall_level).max(0.10);
         u[6] = 0.18
             + (1.05 * pickup_eff + 0.20 * hipp.medkit_memory_strength + 0.16 * pfc.seek_medkit.max(0.0))
                 * med_urgency
-                * combat_suppress;
+                * combat_suppress
+                * pickup_stall_suppress;
 
         // 7: RETREAT_DODGE
         u[7] = 0.16

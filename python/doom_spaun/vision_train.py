@@ -367,18 +367,19 @@ def collect_dataset(
                     pickup_objs.append((ox, oy))
 
         has_warps = bool(wad_landmarks or enemy_objs or pickup_objs) and hasattr(env, "game")
-        warp_start_i = int(count * 0.42) if has_warps else count + 1
+        warp_start_i = int(count * 0.35) if has_warps else count + 1
+        warp_target: tuple[float, float] | None = None
         if has_warps:
             env.game.send_game_command("iddqd")
 
         for step_i in range(count):
-            if has_warps and step_i >= warp_start_i and (step_i - warp_start_i) % 16 == 0:
+            if has_warps and step_i >= warp_start_i and (step_i - warp_start_i) % 14 == 0:
                 r = float(rng.random())
-                if r < 0.40 and enemy_objs:
-                    pool, d_lo, d_hi = enemy_objs, 75.0, 175.0
-                elif r < 0.62 and pickup_objs:
-                    pool, d_lo, d_hi = pickup_objs, 55.0, 135.0
-                elif r < 0.85 and door_landmarks:
+                if r < 0.48 and enemy_objs:
+                    pool, d_lo, d_hi = enemy_objs, 75.0, 190.0
+                elif r < 0.68 and pickup_objs:
+                    pool, d_lo, d_hi = pickup_objs, 55.0, 140.0
+                elif r < 0.88 and door_landmarks:
                     pool, d_lo, d_hi = door_landmarks, 56.0, 115.0
                 elif exit_landmarks:
                     pool, d_lo, d_hi = exit_landmarks, 52.0, 105.0
@@ -386,12 +387,24 @@ def collect_dataset(
                     pool, d_lo, d_hi = (door_landmarks or enemy_objs or pickup_objs), 60.0, 130.0
                 if pool:
                     lm_x, lm_y = pool[int(rng.integers(0, len(pool)))]
+                    warp_target = (lm_x, lm_y)
                     ang_off = float(rng.uniform(0.0, 2.0 * math.pi))
                     dist_off = float(rng.uniform(d_lo, d_hi))
                     wx = int(round(lm_x + math.cos(ang_off) * dist_off))
                     wy = int(round(lm_y + math.sin(ang_off) * dist_off))
                     env.game.send_game_command(f"warp {wx} {wy}")
                     st = env.step(0.0, 0.0, 0.0, False, False)
+                    # Orient camera toward the warped target ± 36° so every foveated column sees real sprites/doors!
+                    tgt_deg = math.degrees(math.atan2(lm_y - st.y, lm_x - st.x))
+                    sweep_off = float(rng.uniform(-38.0, 38.0))
+                    err_deg = ((tgt_deg + sweep_off - st.angle_deg + 180.0) % 360.0) - 180.0
+                    # Rotate in bounded 18° increments to face target cleanly
+                    for _ in range(int(abs(err_deg) // 16) + 1):
+                        step_ang = float(np.clip(err_deg, -18.0, 18.0))
+                        st = env.step(0.0, 0.0, step_ang, False, False)
+                        err_deg -= step_ang
+                        if abs(err_deg) < 2.0 or st.done:
+                            break
                     prev = to_chw_u8(st.rgb)
 
             if st.done:
@@ -418,10 +431,11 @@ def collect_dataset(
             exit_any = float(np.max(gt[20:25]))
 
             use_now = False
-            if has_warps and step_i >= warp_start_i:
-                # Crisp 360° camera pan around warped enemies/items/doors/exits so every foveated column sees them!
-                fwd = 0.0
-                turn = 14.0
+            if has_warps and step_i >= warp_start_i and warp_target is not None:
+                # Sweep smoothly back-and-forth across the target's ±40° FOV so all 5 foveated columns see it!
+                phase = (step_i - warp_start_i) % 14
+                fwd = 0.25 if phase < 4 else 0.0
+                turn = 7.5 if phase < 7 else -7.5
             elif (door_any > 0.35 or exit_any > 0.30) and rng.random() < 0.60:
                 fwd = 0.8
                 turn = 8.0 * float((gt[15] + gt[16]) - (gt[18] + gt[19]))
