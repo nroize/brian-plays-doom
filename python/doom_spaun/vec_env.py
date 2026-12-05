@@ -32,11 +32,13 @@ from __future__ import annotations
 import atexit
 from dataclasses import dataclass, field
 import math
-import multiprocessing as mp
+from multiprocessing.connection import Client, Listener
 from multiprocessing.shared_memory import SharedMemory
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import traceback
 from typing import Optional
 import uuid
@@ -842,7 +844,15 @@ def _worker_main(
     envs: list[_SingleManagedEnv] = []
     try:
         for key, name in shm_names.items():
-            shms[key] = SharedMemory(name=name, create=False)
+            shm = SharedMemory(name=name, create=False)
+            shms[key] = shm
+            if sys.platform != "win32":
+                try:
+                    from multiprocessing import resource_tracker
+
+                    resource_tracker.unregister(shm._name, "shared_memory")
+                except Exception:
+                    pass
 
         obs_rgb = np.ndarray((total_envs, 2, RETINA_H, RETINA_W, 3), dtype=np.uint8, buffer=shms["obs_rgb"].buf)
         obs_subtic = np.ndarray((total_envs, frame_skip, SUBTIC_DIM), dtype=np.float32, buffer=shms["obs_subtic"].buf)
@@ -1000,22 +1010,53 @@ class SharedMemoryVecDoomEnv:
             self.truncs = np.ndarray(specs["truncs"][0], dtype=np.uint8, buffer=self._shms["truncs"].buf)
             self.infos = np.ndarray(specs["infos"][0], dtype=np.float32, buffer=self._shms["infos"].buf)
 
-            ctx = mp.get_context("spawn")
-            self._procs: list[mp.Process] = []
+            # Launch strictly `torch`-free workers via `subprocess.Popen` (never `mp.Process` spawn,
+            # which re-imports `__main__` and leaks `torch` + 3 GB ROCm DLLs into every worker on Windows!)
+            self._procs: list[subprocess.Popen] = []
             self._conns = []
+            self._listeners: list[Listener] = []
+            self._sock_paths: list[str] = []
             self.worker_had_torch: list[bool] = []
 
+            family = "AF_PIPE" if sys.platform == "win32" else "AF_UNIX"
+            auth_bytes = os.urandom(16)
+            auth_hex = auth_bytes.hex()
             base = self.num_envs // self.num_workers
             rem = self.num_envs % self.num_workers
             cursor = 0
+            worker_specs = []
             for w in range(self.num_workers):
                 cnt = base + (1 if w < rem else 0)
                 start, end = cursor, cursor + cnt
                 cursor = end
-                p_conn, c_conn = ctx.Pipe(duplex=True)
-                proc = ctx.Process(
-                    target=_worker_main,
-                    args=(
+                if sys.platform == "win32":
+                    addr = rf"\\.\pipe\{tag}_w{w}"
+                else:
+                    addr = str(Path(tempfile.gettempdir()) / f"{tag}_w{w}.sock")
+                    self._sock_paths.append(addr)
+                lst = Listener(address=addr, family=family, authkey=auth_bytes)
+                self._listeners.append(lst)
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "doom_spaun.vec_env",
+                        "--worker-pipe",
+                        addr,
+                        "--worker-auth",
+                        auth_hex,
+                    ],
+                )
+                if proc.pid is not None:
+                    self._job_guard.assign(proc.pid)
+                self._procs.append(proc)
+                worker_specs.append((w, start, end))
+
+            for lst, (w, start, end) in zip(self._listeners, worker_specs):
+                conn = lst.accept()
+                lst.close()
+                conn.send(
+                    (
                         w,
                         start,
                         end,
@@ -1025,16 +1066,10 @@ class SharedMemoryVecDoomEnv:
                         cfg.seed,
                         self.frame_skip,
                         cfg.use_smooth_cmd,
-                        c_conn,
-                    ),
-                    daemon=True,
+                    )
                 )
-                proc.start()
-                c_conn.close()
-                if proc.pid is not None:
-                    self._job_guard.assign(proc.pid)
-                self._procs.append(proc)
-                self._conns.append(p_conn)
+                self._conns.append(conn)
+            self._listeners.clear()
 
             for w, conn in enumerate(self._conns):
                 reply = conn.recv()
@@ -1086,12 +1121,27 @@ class SharedMemoryVecDoomEnv:
                 conn.send(("close",))
             except Exception:
                 pass
+        for lst in getattr(self, "_listeners", []):
+            try:
+                lst.close()
+            except Exception:
+                pass
         for proc in getattr(self, "_procs", []):
             try:
-                proc.join(timeout=3.0)
-                if proc.is_alive():
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
                     proc.terminate()
-                    proc.join(timeout=2.0)
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        for sp in getattr(self, "_sock_paths", []):
+            try:
+                if os.path.exists(sp):
+                    os.unlink(sp)
             except Exception:
                 pass
         for conn in getattr(self, "_conns", []):
@@ -1270,13 +1320,23 @@ if __name__ == "__main__":
     import argparse
     import time
 
-    parser = argparse.ArgumentParser(description="Benchmark SharedMemoryVecDoomEnv (Gate 1.1)")
+    parser = argparse.ArgumentParser(description="Benchmark SharedMemoryVecDoomEnv (Gate 1.1) or run worker")
+    parser.add_argument("--worker-pipe", type=str, default=None)
+    parser.add_argument("--worker-auth", type=str, default=None)
     parser.add_argument("--envs", type=int, default=64)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--steps", type=int, default=120)
     parser.add_argument("--wad", type=str, default=None)
     parser.add_argument("--scenario", type=str, default="multimap")
     args = parser.parse_args()
+
+    if args.worker_pipe is not None:
+        family = "AF_PIPE" if sys.platform == "win32" else "AF_UNIX"
+        auth_b = bytes.fromhex(args.worker_auth) if args.worker_auth else None
+        conn = Client(address=args.worker_pipe, family=family, authkey=auth_b)
+        init_payload = conn.recv()
+        _worker_main(*init_payload, conn)
+        raise SystemExit(0)
 
     if args.scenario == "multimap":
         maps = build_multimap_train_pool(doom1_wad=args.wad, include_freedoom1=True, mid_spawn_prob=0.35)
