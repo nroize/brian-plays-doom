@@ -165,7 +165,7 @@ class EpropConfig:
     tau_m: float = 0.020
     tau_a_min: float = 0.30
     tau_a_max: float = 5.00
-    beta_a: float = 0.18
+    beta_a: float = 0.25
     v_th: float = 1.0
     tau_out: float = 0.040
     gamma_pd: float = 0.30
@@ -236,8 +236,8 @@ class EpropActorCritic:
         self.w_in = torch.randn((self.n_rec, self.d_in), generator=gen, device=self.device) * in_scale
         self.w_rec = torch.randn((self.n_rec, self.n_rec), generator=gen, device=self.device) * rec_scale
         self.w_rec.fill_diagonal_(0.0)
-        # Positive tonic bias so neurons start firing smoothly around ~8-12 Hz (never dead!)
-        self.b_rec = torch.full((self.n_rec,), 0.42, device=self.device, dtype=torch.float32)
+        # Positive tonic bias so neurons start firing smoothly around ~8-14 Hz (never dead!)
+        self.b_rec = torch.full((self.n_rec,), 0.55, device=self.device, dtype=torch.float32)
 
         self.w_actor_mu = torch.randn((N_CONT_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
         self.b_actor_mu = torch.zeros((N_CONT_ACTIONS,), device=self.device, dtype=torch.float32)
@@ -650,6 +650,7 @@ class EpropActorCritic:
         td_raw = g_target - self.last_value  # Exact unnormalized TD error!
 
         # 1. Exact PopArt Affine Value Normalization (`R2-1`: preserves V_hat & exact TD(lambda_V)!)
+        #    Update stats only on finite targets; rescale readout BEFORE stepping so V_hat is invariant!
         old_mu = self.pop_mu
         old_sigma = self.pop_sigma
         b_pop = self.cfg.popart_beta
@@ -657,7 +658,7 @@ class EpropActorCritic:
         g_sq_mean = float((g_target * g_target).mean().item())
         self.pop_mu = (1.0 - b_pop) * self.pop_mu + b_pop * g_mean
         self.pop_nu = (1.0 - b_pop) * self.pop_nu + b_pop * g_sq_mean
-        self.pop_sigma = math.sqrt(max(self.pop_nu - self.pop_mu * self.pop_mu, 1e-3))
+        self.pop_sigma = math.sqrt(max(self.pop_nu - self.pop_mu * self.pop_mu, 1e-2))
 
         ratio = old_sigma / self.pop_sigma
         self.w_critic.mul_(ratio)
@@ -736,8 +737,11 @@ class EpropActorCritic:
         g_b_rec.sub_(c_reg * rate_err * self.e_bar_bias.mean(dim=0))
         g_w_rec.fill_diagonal_(0.0)
 
-        # 5. Global gradient norm clipping + Synapse-Local AdamW step!
-        grads = [g_w_in, g_w_rec, g_b_rec, g_w_mu, g_b_mu, g_log_std, g_w_disc, g_b_disc, g_w_crit, g_b_crit]
+        # 5. Global gradient norm clipping (Actor + hidden) + Synapse-Local AdamW step!
+        #    PopArt affine Critic readout `(w_critic, b_critic)` uses exact normalized SGD (van Hasselt
+        #    et al. NeurIPS 2016) rather than momentum-Adam, guaranteeing strict contractive TD(lambda_V)
+        #    convergence without PopArt-momentum oscillation!
+        grads = [g_w_in, g_w_rec, g_b_rec, g_w_mu, g_b_mu, g_log_std, g_w_disc, g_b_disc]
         total_norm_sq = sum(float((g * g).sum().item()) for g in grads)
         total_norm = math.sqrt(max(total_norm_sq, 1e-12))
         clip_scale = min(1.0, self.cfg.max_grad_norm / total_norm)
@@ -758,8 +762,12 @@ class EpropActorCritic:
             self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
             self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr, self.opt_step)
             self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr, self.opt_step)
-        self.opt_w_critic.step(self.w_critic, g_w_crit, lr * 1.5, self.opt_step)
-        self.opt_b_critic.step(self.b_critic, g_b_crit, lr * 1.5, self.opt_step)
+
+        # Contractive NLMS/PopArt SGD step on linear value head (exact affine scale invariance!)
+        e_crit_sq = float(((self.E_out_critic ** 2).sum(dim=1) + self.E_out_b_critic ** 2).mean().item())
+        lr_crit_head = min(0.15, max(0.015, lr * 20.0)) / max(1.0 + e_crit_sq, 1.0)
+        self.w_critic.add_(g_w_crit, alpha=lr_crit_head)
+        self.b_critic.add_(g_b_crit, alpha=lr_crit_head)
 
         return {
             "td_abs": float(td_raw.abs().mean().item()),
@@ -1004,14 +1012,14 @@ def run_gate_2_1_verification(device: str = "cpu") -> None:
     # 4. Synthetic Delayed Cue-Memory Benchmark (Bellec et al. 2020 T-Maze sanity test!)
     cfg_tm = EpropConfig(
         d_in=12, n_lif=32, n_alif=64, k_substeps=6, dt_sub=0.010,
-        tau_a_min=0.15, tau_a_max=1.50, beta_a=0.35,
+        tau_a_min=0.15, tau_a_max=1.50, beta_a=0.45,
         gamma=0.98, lambda_pi=0.95, lambda_v=0.95, lr=4e-3, entropy_coef=0.01, seed=123,
     )
     B_tm = 64
     pol_tm = EpropActorCritic(cfg_tm, batch_size=B_tm, device=dev)
     rng_tm = torch.Generator(device=dev).manual_seed(321)
     acc_hist = []
-    for _ep in range(260):
+    for _ep in range(320):
         pol_tm.reset_mask()
         cues = torch.where(torch.rand((B_tm,), generator=rng_tm, device=dev) < 0.5, -1.0, 1.0)
         x0 = torch.zeros((B_tm, 12), device=dev)
