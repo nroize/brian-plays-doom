@@ -1103,7 +1103,8 @@ class EpropActorCritic:
         )
         model = cls(cfg, batch_size=batch_size, device=device)
         model.pop_mu = float(pop_mu)
-        model.pop_sigma = float(pop_sigma)
+        model.pop_sigma = max(float(pop_sigma), 0.1)
+        model.pop_nu = model.pop_mu * model.pop_mu + model.pop_sigma * model.pop_sigma
 
         def read_into(dst: torch.Tensor) -> None:
             nonlocal pos

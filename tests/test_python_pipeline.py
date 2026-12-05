@@ -351,7 +351,7 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     assert py_ri[0] == 0.0 and abs(py_ri[4] - 3.0) < 1e-5 and abs(py_ri[5] - 0.0) < 1e-5
 
 
-def test_phase4_v31_warmstart_traces_critic_pfloor_and_heading_corr():
+def test_phase4_v31_warmstart_traces_critic_pfloor_and_heading_corr(tmp_path: Path):
     """Phase 4.3 (`R3-3`, `R3-5`) & Bugfix B verification:
     1. Multi-step recurrent kappa / ALIF rho persistence in `e_bar_in`/`e_bar_rec`
     2. Simultaneous `apply_critic_only_td_update` PopArt convergence without mutating Actor/hidden weights
@@ -407,6 +407,25 @@ def test_phase4_v31_warmstart_traces_critic_pfloor_and_heading_corr():
     assert torch.equal(pol2.w_rec, w_rec_before)
     assert torch.equal(pol2.w_actor_mu, w_mu_before)
     assert torch.equal(pol2.log_std, log_std_before)
+
+    # 2b. Verify load_dsepr001 restores pop_nu = pop_mu^2 + pop_sigma^2 (prevents pop_sigma=0.10 collapse on resume!)
+    ckpt_pop = tmp_path / "pop_resume.dsepr001"
+    pol2.pop_mu = 5.0
+    pol2.pop_sigma = 2.0
+    pol2.pop_nu = 29.0
+    pol2.save_dsepr001(ckpt_pop, c_grid=48)
+    pol_re, _ = EpropActorCritic.load_dsepr001(ckpt_pop, batch_size=4, device="cpu", expected_d_in=32)
+    assert abs(pol_re.pop_nu - 29.0) < 1e-4
+    pol_re.reset_mask()
+    pol_re.forward_step(x0, deterministic=True, update_traces=True, commit_slow=True)
+    _, vn_re, _ = pol_re.forward_step(x0, deterministic=True, update_traces=True, commit_slow=False)
+    pol_re.apply_critic_only_td_update(
+        rewards=torch.full((4,), 0.5),
+        v_next=vn_re,
+        dones=torch.zeros(4, dtype=torch.uint8),
+        truncs=torch.zeros(4, dtype=torch.uint8),
+    )
+    assert pol_re.pop_sigma > 1.5, f"PopArt sigma collapsed after load_dsepr001: {pol_re.pop_sigma}"
 
     # 3. Verify heading-aligned `compute_visited_map_correlation` (`Bugfix B`: 90 deg north spawn!)
     g = 32
