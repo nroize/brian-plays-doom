@@ -909,6 +909,7 @@ class EpropActorCritic:
         w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu
         w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
         L_sup = err_mu @ w_mu_fb + err_disc @ w_disc_fb
+        L_sup = L_sup - L_sup.mean(dim=1, keepdim=True)
 
         g_w_mu = torch.einsum("ba,bj->aj", err_mu, self.z_filt) * inv_b
         g_b_mu = err_mu.mean(dim=0)
@@ -919,29 +920,36 @@ class EpropActorCritic:
         g_b_rec = (L_sup * self.e_bar_bias).mean(dim=0)
         g_w_rec.fill_diagonal_(0.0)
 
-        f_target = self.cfg.target_rate_hz * self.cfg.dt_sub
-        rate_err = self.rate_ema - f_target
-        g_w_in.sub_(self.cfg.reg_rate_coef * rate_err.unsqueeze(1) * self.e_bar_in.mean(dim=0))
-        g_w_rec.sub_(self.cfg.reg_rate_coef * rate_err.unsqueeze(1) * self.e_bar_rec.mean(dim=0))
-        g_b_rec.sub_(self.cfg.reg_rate_coef * rate_err * self.e_bar_bias.mean(dim=0))
+        # Deadband intrinsic excitability homeostasis on `b_rec` ONLY (zero contamination of `w_in`!)
+        f_lo = 6.0 * self.cfg.dt_sub
+        f_hi = 16.0 * self.cfg.dt_sub
+        rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
+        self.b_rec.sub_(rate_excess, alpha=max(self.cfg.reg_rate_coef, 0.12)).clamp_(-1.5, 2.0)
 
-        grads = [g_w_in, g_w_rec, g_b_rec, g_w_mu, g_b_mu, g_w_disc, g_b_disc]
-        norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in grads), 1e-12))
-        sc = min(1.0, self.cfg.max_grad_norm / norm)
-        if sc < 1.0:
-            for g in grads:
-                g.mul_(sc)
+        hid_grads = [g_w_in, g_w_rec, g_b_rec]
+        out_grads = [g_w_mu, g_b_mu, g_w_disc, g_b_disc]
+        hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
+        out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
+        if hid_norm > self.cfg.max_grad_norm:
+            sc_h = self.cfg.max_grad_norm / hid_norm
+            for g in hid_grads:
+                g.mul_(sc_h)
+        if out_norm > self.cfg.max_grad_norm:
+            sc_o = self.cfg.max_grad_norm / out_norm
+            for g in out_grads:
+                g.mul_(sc_o)
 
         self.opt_step += 1
-        lr = self.cfg.lr * lr_scale
-        self.opt_w_in.step(self.w_in, g_w_in, lr, self.opt_step)
-        self.opt_w_rec.step(self.w_rec, g_w_rec, lr, self.opt_step)
+        lr_out = self.cfg.lr * lr_scale
+        lr_hid = lr_out * self.cfg.lr_hidden_mult
+        self.opt_w_in.step(self.w_in, g_w_in, lr_hid, self.opt_step, eps=1e-6)
+        self.opt_w_rec.step(self.w_rec, g_w_rec, lr_hid, self.opt_step, eps=1e-6)
         self.w_rec.fill_diagonal_(0.0)
-        self.opt_b_rec.step(self.b_rec, g_b_rec, lr, self.opt_step)
-        self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr, self.opt_step)
-        self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr, self.opt_step)
-        self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr, self.opt_step)
-        self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr, self.opt_step)
+        self.opt_b_rec.step(self.b_rec, g_b_rec, lr_hid, self.opt_step, eps=1e-6)
+        self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr_out, self.opt_step, eps=1e-6)
+        self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr_out, self.opt_step, eps=1e-6)
+        self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr_out, self.opt_step, eps=1e-6)
+        self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr_out, self.opt_step, eps=1e-6)
         return float(((tgt_cont - pred_cont) ** 2).mean().item() + ((target_actions[:, 3:6] - disc_probs) ** 2).mean().item())
 
     # -----------------------------------------------------------------------

@@ -44,7 +44,7 @@ from typing import Optional
 import uuid
 import numpy as np
 
-from doom_spaun.wad_teacher import WadSpawnSampler
+from doom_spaun.wad_teacher import WadGeometryTeacher, WadSpawnSampler
 
 # ---------------------------------------------------------------------------
 # Canonical Shared Constants (Single Source of Truth across Phases 1–3)
@@ -125,6 +125,7 @@ class VecEnvConfig:
     seed: int = 2026
     frame_skip: int = FRAME_SKIP
     use_smooth_cmd: bool = True
+    compute_teacher_actions: bool = False  # Strictly offline warm-start ONLY (never RL/eval!)
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +288,8 @@ class _SingleManagedEnv:
         rng: np.random.Generator,
         frame_skip: int = FRAME_SKIP,
         use_smooth_cmd: bool = True,
+        teachers: Optional[dict[tuple[str, str], WadGeometryTeacher]] = None,
+        compute_teacher_actions: bool = False,
     ) -> None:
         import vizdoom as vzd
 
@@ -294,6 +297,13 @@ class _SingleManagedEnv:
         self.env_idx = env_idx
         self.maps = maps
         self.samplers = samplers
+        self.teachers = teachers or {}
+        self.compute_teacher_actions = compute_teacher_actions
+        self.offline_teacher = None
+        if compute_teacher_actions:
+            from doom_spaun.offline_teacher import OfflineMultiMapTeacher
+
+            self.offline_teacher = OfflineMultiMapTeacher(rng=rng)
         self.rng = rng
         self.frame_skip = frame_skip
         self.use_smooth_cmd = use_smooth_cmd
@@ -382,6 +392,9 @@ class _SingleManagedEnv:
         g.set_render_screen_flashes(True)
         g.set_window_visible(False)
         g.set_sound_enabled(False)
+        if self.compute_teacher_actions:
+            g.set_depth_buffer_enabled(True)
+            g.set_labels_buffer_enabled(True)
 
         g.set_available_buttons(
             [
@@ -514,6 +527,7 @@ class _SingleManagedEnv:
         ego_slot: np.ndarray,
         info_slot: np.ndarray,
         force_map_idx: Optional[int] = None,
+        teacher_slot: Optional[np.ndarray] = None,
     ) -> None:
         if force_map_idx is not None:
             self.cur_map_idx = int(force_map_idx) % len(self.maps)
@@ -615,6 +629,16 @@ class _SingleManagedEnv:
             [0.0, 0.0, float(kills), float(items), hp, float(self.cur_map_idx), float(sel_wpn), 0.0],
             dtype=np.float32,
         )
+        if self.offline_teacher is not None:
+            wt = None
+            if self.cur_entry.wad_path and self.cur_entry.doom_map:
+                wt = self.teachers.get((self.cur_entry.wad_path, self.cur_entry.doom_map.upper()))
+            self.offline_teacher.reset(wt, x, y)
+            if teacher_slot is not None:
+                owned_wpns = np.array([float(st.game_variables[i]) for i in range(14, 21)], dtype=np.float32)
+                teacher_slot[:] = self.offline_teacher.compute_action(
+                    st, x, y, ang, hp, sel_wpn, ammo_pools, owned_wpns, self.acquired_key_mask
+                )
 
     def step(
         self,
@@ -624,6 +648,7 @@ class _SingleManagedEnv:
         ego_slot: np.ndarray,
         info_slot: np.ndarray,
         reward_parts_slot: np.ndarray,
+        teacher_slot: Optional[np.ndarray] = None,
     ) -> tuple[float, bool, bool]:
         assert self.game is not None
         self.step_count += 1
@@ -810,7 +835,7 @@ class _SingleManagedEnv:
         if terminated or truncated:
             # Preserve terminal info_slot while auto-resetting observation buffers for next episode!
             term_info = info_slot.copy()
-            self.reset(rgb_slot, subtic_slot, ego_slot, info_slot)
+            self.reset(rgb_slot, subtic_slot, ego_slot, info_slot, teacher_slot=teacher_slot)
             info_slot[:] = term_info
             return reward, terminated, truncated
 
@@ -827,6 +852,11 @@ class _SingleManagedEnv:
         ego_slot[:] = self._build_ego(
             subtic_slot, hp, armor, d_hp, d_armor, d_kills, d_items, ammo_pools, sel_wpn, key_patches
         )
+        if teacher_slot is not None and self.offline_teacher is not None and last_st is not None:
+            owned_wpns = np.array([float(last_st.game_variables[i]) for i in range(14, 21)], dtype=np.float32)
+            teacher_slot[:] = self.offline_teacher.compute_action(
+                last_st, _x, _y, _ang, hp, sel_wpn, ammo_pools, owned_wpns, self.acquired_key_mask
+            )
         return reward, False, False
 
     def close(self) -> None:
@@ -852,6 +882,7 @@ def _worker_main(
     seed: int,
     frame_skip: int,
     use_smooth_cmd: bool,
+    compute_teacher_actions: bool,
     conn,
 ) -> None:
     _enable_linux_pdeathsig()
@@ -889,14 +920,24 @@ def _worker_main(
         dones = np.ndarray((total_envs,), dtype=np.uint8, buffer=shms["dones"].buf)
         truncs = np.ndarray((total_envs,), dtype=np.uint8, buffer=shms["truncs"].buf)
         infos = np.ndarray((total_envs, INFO_DIM), dtype=np.float32, buffer=shms["infos"].buf)
+        teacher_actions = (
+            np.ndarray((total_envs, ACT_DIM), dtype=np.float32, buffer=shms["teacher_actions"].buf)
+            if "teacher_actions" in shms
+            else None
+        )
 
         # Parse each unique (wad_path, map_name) once per worker
         samplers: dict[tuple[str, str], WadSpawnSampler] = {}
+        teachers: dict[tuple[str, str], WadGeometryTeacher] = {}
         for m in maps:
             if m.wad_path and m.doom_map and (m.kind == "door_switch_micro" or m.mid_spawn_prob > 0.0):
                 k = (m.wad_path, m.doom_map.upper())
                 if k not in samplers:
                     samplers[k] = WadSpawnSampler(m.wad_path, m.doom_map)
+            if compute_teacher_actions and m.wad_path and m.doom_map:
+                k = (m.wad_path, m.doom_map.upper())
+                if k not in teachers:
+                    teachers[k] = WadGeometryTeacher(m.wad_path, m.doom_map)
 
         for idx in range(env_start, env_end):
             rng = np.random.default_rng(seed + 1009 * idx + 31 * worker_id)
@@ -908,6 +949,8 @@ def _worker_main(
                     rng=rng,
                     frame_skip=frame_skip,
                     use_smooth_cmd=use_smooth_cmd,
+                    teachers=teachers,
+                    compute_teacher_actions=compute_teacher_actions,
                 )
             )
 
@@ -929,7 +972,11 @@ def _worker_main(
             elif cmd == "reset":
                 for local_i, env in enumerate(envs):
                     b = env_start + local_i
-                    env.reset(obs_rgb[b], obs_subtic[b], obs_ego[b], infos[b], force_map_idx=b % len(maps))
+                    t_slot = teacher_actions[b] if teacher_actions is not None else None
+                    env.reset(
+                        obs_rgb[b], obs_subtic[b], obs_ego[b], infos[b],
+                        force_map_idx=b % len(maps), teacher_slot=t_slot,
+                    )
                     rewards[b] = 0.0
                     reward_parts[b].fill(0.0)
                     dones[b] = 0
@@ -938,6 +985,7 @@ def _worker_main(
             elif cmd == "step":
                 for local_i, env in enumerate(envs):
                     b = env_start + local_i
+                    t_slot = teacher_actions[b] if teacher_actions is not None else None
                     r, term, trunc = env.step(
                         actions[b],
                         obs_rgb[b],
@@ -945,6 +993,7 @@ def _worker_main(
                         obs_ego[b],
                         infos[b],
                         reward_parts[b],
+                        teacher_slot=t_slot,
                     )
                     rewards[b] = r
                     dones[b] = 1 if term else 0
@@ -1014,6 +1063,8 @@ class SharedMemoryVecDoomEnv:
             "truncs": ((self.num_envs,), np.uint8),
             "infos": ((self.num_envs, INFO_DIM), np.float32),
         }
+        if cfg.compute_teacher_actions:
+            specs["teacher_actions"] = ((self.num_envs, ACT_DIM), np.float32)
 
         self._shms: dict[str, SharedMemory] = {}
         self._shm_names: dict[str, str] = {}
@@ -1035,6 +1086,11 @@ class SharedMemoryVecDoomEnv:
             self.dones = np.ndarray(specs["dones"][0], dtype=np.uint8, buffer=self._shms["dones"].buf)
             self.truncs = np.ndarray(specs["truncs"][0], dtype=np.uint8, buffer=self._shms["truncs"].buf)
             self.infos = np.ndarray(specs["infos"][0], dtype=np.float32, buffer=self._shms["infos"].buf)
+            self.teacher_actions = (
+                np.ndarray(specs["teacher_actions"][0], dtype=np.float32, buffer=self._shms["teacher_actions"].buf)
+                if "teacher_actions" in self._shms
+                else None
+            )
 
             # Launch strictly `torch`-free workers via `subprocess.Popen` (never `mp.Process` spawn,
             # which re-imports `__main__` and leaks `torch` + 3 GB ROCm DLLs into every worker on Windows!)
@@ -1092,6 +1148,7 @@ class SharedMemoryVecDoomEnv:
                         cfg.seed,
                         self.frame_skip,
                         cfg.use_smooth_cmd,
+                        cfg.compute_teacher_actions,
                     )
                 )
                 self._conns.append(conn)
