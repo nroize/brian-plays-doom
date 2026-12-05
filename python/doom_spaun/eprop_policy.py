@@ -714,14 +714,15 @@ class EpropActorCritic:
         self.w_critic.mul_(ratio)
         self.b_critic.mul_(ratio).add_((old_mu - self.pop_mu) / self.pop_sigma)
 
-        # Normalized Critic TD error (`sigma_V` affine scaling -> exact telescoping!)
-        delta_v = (td_raw / max(self.pop_sigma, 0.1)).clamp(-5.0, 5.0)
+        # Smooth biological VTA dopamine saturation (tanh prevents single -100 death spikes
+        # from destabilizing weights while preserving exact linear gradient near zero!)
+        delta_v = 3.0 * torch.tanh(td_raw / (3.0 * max(self.pop_sigma, 0.1)))
 
         # 2. Uncentered EMA-RMS Actor dopamine scaling (`P1-1`: NEVER subtract batch mean!)
         td_sq = float((td_raw * td_raw).mean().item())
         self.td_rms_sq = (1.0 - self.cfg.td_rms_beta) * self.td_rms_sq + self.cfg.td_rms_beta * td_sq
         td_rms = math.sqrt(max(self.td_rms_sq, 1e-2))
-        delta_pi = (td_raw / td_rms).clamp(-5.0, 5.0)
+        delta_pi = 3.0 * torch.tanh(td_raw / (3.0 * td_rms))
 
         inv_b = 1.0 / float(self.B)
         c_v = self.cfg.critic_coef

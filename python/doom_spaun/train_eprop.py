@@ -96,8 +96,6 @@ def _default_beta_nov(mode: str, scenario: str) -> float:
     if mode == "multimap":
         return 0.045
     sc = scenario.lower()
-    if sc == "door_switch_micro":
-        return 0.05
     if sc == "my_way_home":
         return 0.03
     return 0.0
@@ -622,8 +620,9 @@ def train_eprop(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    # Final post-training evaluation
+    # Final post-training evaluation (evaluate final AND best checkpoint if saved!)
     final_eval = None
+    best_eval = None
     if args.eval_episodes > 0:
         final_eval = evaluate_policy(
             vc, policy, eval_maps, num_episodes=args.eval_episodes,
@@ -631,6 +630,14 @@ def train_eprop(args: argparse.Namespace) -> None:
             deterministic=not args.stochastic_eval, device=device,
             seed=args.seed + 99999, label=f"final_{args.scenario if args.mode == 'micro' else 'heldout'}",
         )
+        if best_path.exists():
+            pol_best, _ = EpropActorCritic.load_dsepr001(best_path, batch_size=1, device=device)
+            best_eval = evaluate_policy(
+                vc, pol_best, eval_maps, num_episodes=args.eval_episodes,
+                num_envs=min(16, max(len(eval_maps), 8)), num_workers=min(8, args.workers),
+                deterministic=not args.stochastic_eval, device=device,
+                seed=args.seed + 99999, label=f"best_{args.scenario if args.mode == 'micro' else 'heldout'}",
+            )
 
     if args.metrics_out:
         Path(args.metrics_out).parent.mkdir(parents=True, exist_ok=True)
@@ -645,6 +652,7 @@ def train_eprop(args: argparse.Namespace) -> None:
                     "d_in": d_in,
                     "history": history,
                     "final_eval": final_eval,
+                    "best_eval": best_eval,
                 },
                 indent=2,
             )
