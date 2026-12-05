@@ -20,15 +20,13 @@ from PIL import Image, ImageDraw, ImageFont
 
 ACTION_SHORT = [
     "EXPLORE",
-    "TURN_L",
-    "TURN_R",
-    "STRF_L",
-    "STRF_R",
-    "FIRE",
-    "MEDKIT",
-    "RETREAT",
-    "USE",
     "NAVGOAL",
+    "ENGAGE",
+    "EVADE",
+    "DOOR",
+    "EXIT",
+    "PICKUP",
+    "UNHOOK",
 ]
 
 
@@ -138,9 +136,9 @@ class DashboardRecorder:
         # ------------------------------------------------------------------
         map_label = env_meta.get("map_label")
         p1_title = (
-            f"1. {map_label} — VISUAL CORTEX (30-CH)"
+            f"1. {map_label} — PURE SPAUN v2 VISION (ZERO BACKPROP)"
             if map_label
-            else "1. DOOM VIEWPORT & FOVEATED VISUAL CORTEX (30-CH)"
+            else "1. DOOM VIEWPORT & PURE SPAUN v2 VISUAL CORTEX (90-CH)"
         )
         draw.text((pad, 8), p1_title, fill=(230, 236, 245), font=self.font_md)
         vp_w, vp_h = pw - 2 * pad, ph - 52
@@ -151,27 +149,34 @@ class DashboardRecorder:
         cx, cy = pad + vp_w // 2, 34 + vp_h // 2
         draw.line([(cx - 8, cy), (cx + 8, cy)], fill=(120, 255, 160), width=1)
         draw.line([(cx, cy - 8), (cx, cy + 8)], fill=(120, 255, 160), width=1)
+        if env_meta.get("level_cleared"):
+            by0 = 34 + vp_h // 2 - 26
+            draw.rectangle([pad + 24, by0, pad + vp_w - 24, by0 + 52], fill=(16, 48, 28), outline=(95, 255, 155), width=2)
+            banner = f"{map_label or 'LEVEL'} CLEARED AUTONOMOUSLY!"
+            draw.text((pad + 42, by0 + 15), banner, fill=(140, 255, 180), font=self.font_lg)
         fwd, strf, turn, atk, use_a, act_idx = motor_cmd
         tags = ""
+        if telemetry.get("key_mask", 0):
+            tags += " [KEY]"
         if atk:
             tags += " [FIRE]"
         if use_a:
             tags += " [USE]"
         hud = (
             f"HP:{env_meta.get('health', 0):.0f} AM:{env_meta.get('ammo', 0):.0f} "
-            f"K:{env_meta.get('kills', 0)} I:{env_meta.get('items', 0)} | "
-            f"{telemetry.get('selected_action_name', '?')} FWD:{fwd:+.2f} T:{turn:+.1f}°{tags}"
+            f"K:{env_meta.get('kills', 0)} | "
+            f"{telemetry.get('selected_action_name', '?')} F:{fwd:+.2f} S:{strf:+.2f} T:{turn:+.1f}°{tags}"
         )
         draw.rectangle([pad, 34 + vp_h - 22, pad + vp_w, 34 + vp_h], fill=(10, 12, 18))
         draw.text((pad + 6, 34 + vp_h - 19), hud, fill=(145, 245, 185), font=self.font_xs)
 
         # ------------------------------------------------------------------
-        # Panel 2 (Top-Right): Live Decoded Hippocampal 2D SSP Cognitive Map
+        # Panel 2 (Top-Right): Live Decoded Hippocampal Zero-GPS HexSSP-SLAM Map
         # ------------------------------------------------------------------
         x0 = pw + pad
         draw.text(
             (x0, 8),
-            "2. LIVE HIPPOCAMPAL 2D SSP COGNITIVE MAP (FROM SPIKES)",
+            "2. ZERO-GPS HEXSSP-SLAM COGNITIVE MAP (FROM SPIKES)",
             fill=(110, 230, 255),
             font=self.font_md,
         )
@@ -227,12 +232,12 @@ class DashboardRecorder:
             draw.text((lx + 20, ly), label, fill=(210, 220, 235), font=self.font_sm)
 
         # ------------------------------------------------------------------
-        # Panel 3 (Bottom-Left): Basal Ganglia 10-Action WTA + VTA Dopamine TD
+        # Panel 3 (Bottom-Left): Basal Ganglia 8-Option WTA + VTA Dopamine TD
         # ------------------------------------------------------------------
         y0 = ph + 8
         draw.text(
             (pad, y0),
-            "3. BASAL GANGLIA 10-ACTION WTA & 3-FACTOR TD(lambda) DOPAMINE",
+            "3. BASAL GANGLIA 8-OPTION SPA WTA & 3-FACTOR TD(lambda)",
             fill=(255, 195, 95),
             font=self.font_md,
         )
@@ -243,9 +248,9 @@ class DashboardRecorder:
 
         bar_x = pad + 64
         bar_max_w = pw - pad * 2 - 190
-        row_h = 20
+        row_h = 24
         for i in range(n_act):
-            by = ph + 32 + i * row_h
+            by = ph + 34 + i * row_h
             is_sel = i == sel
             label_col = (255, 220, 90) if is_sel else (180, 192, 210)
             draw.text((pad, by + 2), ACTION_SHORT[i], fill=label_col, font=self.font_xs)
@@ -302,28 +307,42 @@ class DashboardRecorder:
         sp_label = f"{sp_sec / 1e9:.2f}B/s" if sp_sec >= 1e9 else f"{sp_sec / 1e6:.2f}M/s"
         vram = telemetry.get("vram_info", {})
         est_vram_gb = float(telemetry.get("estimated_vram_bytes", 0)) / 1e9
-        tot_vram_gib = float(vram.get("total_bytes", 0)) / (1024**3)
         used_vram_gib = float(vram.get("used_bytes", 0)) / (1024**3)
+        backend_raw = str(telemetry.get("backend_name", telemetry.get("device_name", "GPU")))
+        backend_low = backend_raw.lower()
+        if "rocm" in backend_low or "hip" in backend_low:
+            backend_str = "GPU (ROCm / HIP)"
+        elif "metal" in backend_low:
+            backend_str = "GPU (Apple Metal)"
+        elif "cpu" in backend_low:
+            backend_str = "CPU (Rayon SIMD)"
+        else:
+            backend_str = "Spiking Compute Backend"
         vram_str = (
-            f"{used_vram_gib:.1f} / {tot_vram_gib:.1f} GiB VRAM"
-            if tot_vram_gib > 0.1
+            f"Est. {est_vram_gb:.2f} GB pure-f32 ({used_vram_gib:.1f} GiB active)"
+            if used_vram_gib > 0.05
             else f"Est. {est_vram_gb:.2f} GB pure-f32"
         )
 
-        pfc = list(telemetry.get("pfc_goals", [0, 0, 0, 0, 0, 0]))
-        while len(pfc) < 6:
+        pfc = list(telemetry.get("pfc_goals", [0.0] * 8))
+        while len(pfc) < 8:
             pfc.append(0.0)
+        lmu = list(telemetry.get("lmu_state", [0, 0, 0, 0, 0, 0]))
+        while len(lmu) < 6:
+            lmu.append(0.0)
+        key_str = "KEY:YES" if telemetry.get("key_mask", 0) else "KEY:NO"
         lines = [
             f"Scale        : {telemetry.get('scale_preset', '?').upper()} ({n_label} LIF Neurons)",
-            f"Device       : {telemetry.get('device_name', '?')}",
+            f"Backend      : {backend_str} (100% Pure SPAUN v2)",
             f"Memory       : {vram_str}",
             f"Spike Rate   : {sp_label}  (frame spikes: {telemetry.get('last_frame_spikes', 0):,})",
             f"Step Latency : {telemetry.get('ms_per_brain_tick', 0.0):.2f} ms / 1ms tick  ({telemetry.get('last_frame_wall_ms', 0.0):.1f} ms/frame)",
-            f"Sim Clock    : Frame #{telemetry.get('total_frames', 0)}  |  Brain Tick #{telemetry.get('total_ticks', 0):,}",
-            f"PFC Subgoals : EXP={pfc[0]:.2f} MED={pfc[1]:.2f} ENG={pfc[2]:.2f} RET={pfc[3]:.2f} USE={pfc[4]:.2f} UNLK={pfc[5]:.2f}",
+            f"Sim Clock    : Frame #{telemetry.get('total_frames', 0)} | Brain Tick #{telemetry.get('total_ticks', 0):,} | {key_str}",
+            f"PFC Goals    : EXP={pfc[0]:.2f} ENG={pfc[2]:.2f} USE={pfc[4]:.2f} EX={pfc[5]:.2f} KEY={pfc[6]:.2f} UNL={pfc[7]:.2f}",
+            f"Spiking LMU  : DR={lmu[0]:.2f} RF={lmu[1]:.2f} ST={max(lmu[2], lmu[3]):.2f} TC={lmu[4]:+.2f} PN={lmu[5]:.2f}",
         ]
         for idx, text in enumerate(lines):
-            draw.text((x0, ph + 36 + idx * 25), text, fill=(220, 232, 245), font=self.font_xs)
+            draw.text((x0, ph + 34 + idx * 24), text, fill=(220, 232, 245), font=self.font_xs)
 
         draw.rectangle([x0, sy0, w - pad, sy1], fill=(20, 26, 36), outline=(55, 68, 90))
         draw.text((x0 + 6, sy0 + 4), "Population Firing Throughput (spikes / sim-sec)", fill=(165, 225, 255), font=self.font_xs)

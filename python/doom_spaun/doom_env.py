@@ -2,17 +2,21 @@
   1. Real `ViZDoom` scenarios (`my_way_home`, `deadly_corridor`, `basic`, `defend_the_center`,
      `health_gathering`), built-in full DOOM levels (`freedoom1_e1m1`, `freedoom2_map01`),
      and custom `--wad` + `--map` files — using continuous analog `TURN_LEFT_RIGHT_DELTA`
-     for sub-degree biological oculomotor/head aiming!
+     for sub-degree biological oculomotor/head aiming and egocentric self-motion `(forward_vel, strafe_vel, turn_vel)`.
   2. Built-in zero-dependency 3D First-Person Raycaster DOOM Arena (`synthetic`).
 
-30-Channel Foveated Visual Cortex Semantic Layout (`DSWGT004`, 6 concepts x 5 foveated columns):
-  Columns: [0: far_L [0..24%), 1: near_L [24..43%), 2: fovea [43..57%), 3: near_R [57..76%), 4: far_R [76..100%]]
-    0..5  : enemy       (living monsters & fireballs)
-    5..10 : medkit/armor(medkits, stimpacks, armor vests, soulspheres)
-   10..15 : ammo/key    (keycards, skull keys, weapons, ammo pickups)
-   15..20 : door/switch (physical pressable doors & switches via offline WAD teacher)
-   20..25 : exit/goal   (level exit switches/doors via offline WAD teacher)
-   25..30 : wall_prox   (5-column horizon depth profile for doorway/gap threading!)
+90-Channel Foveated Visual Cortex Semantic Layout (`DSWGT006`, 10 concepts x 9 foveated columns):
+  Columns: [0.00, 0.14, 0.27, 0.38, 0.455, 0.545, 0.62, 0.73, 0.86, 1.00] (center fovea = col 4!)
+     0..9  : enemy        (living monsters)
+     9..18 : projectile   (Imp/Baron/Cacodemon fireballs & rockets!)
+    18..27 : medkit       (medkits, stimpacks, armor vests, soulspheres, radsuits)
+    27..36 : ammo_weapon  (weapons: Shotgun/Chaingun/etc. & ammo boxes/clips/shells)
+    36..45 : keycard      (Red/Blue/Yellow keycards & skull keys!)
+    45..54 : door         (unlocked sliding doors via offline WAD teacher)
+    54..63 : locked_door  (keyed doors via offline WAD teacher)
+    63..72 : switch       (wall switches & pressable lifts via offline WAD teacher)
+    72..81 : exit_goal    (level exit switches via offline WAD teacher)
+    81..90 : wall         (9-column horizon depth proximity!)
 """
 
 from __future__ import annotations
@@ -23,11 +27,16 @@ from pathlib import Path
 from typing import Optional
 import numpy as np
 
-from doom_spaun.wad_teacher import FOVEA_EDGES, foveated_zone_from_u
+from doom_spaun.wad_teacher import (
+    FOVEA_CENTER,
+    FOVEA_EDGES,
+    NUM_FOVEA_ZONES,
+    foveated_zone_from_u,
+)
 
 
-NUM_FOVEA_ZONES = 5
-NUM_GT_SALIENCY_CHANNELS = 6 * NUM_FOVEA_ZONES  # 30
+NUM_SEMANTIC_CLASSES = 10
+NUM_GT_SALIENCY_CHANNELS = NUM_SEMANTIC_CLASSES * NUM_FOVEA_ZONES  # 90
 
 
 @dataclass
@@ -43,12 +52,13 @@ class EnvStep:
     forward_vel: float
     turn_vel_deg: float
     done: bool
+    strafe_vel: float = 0.0
     armor: float = 0.0
     items: int = 0
     level_completed: bool = False
-    # Ground-truth 30-channel foveated visual saliency (strictly for offline CNN teacher training!)
+    # Ground-truth 90-channel foveated visual saliency (strictly for offline teacher training!)
     gt_saliency: Optional[np.ndarray] = None
-    # Ground-truth world object coordinates (strictly for offline eval_suite map metrics!)
+    # Ground-truth world object coordinates (strictly for offline eval_suite / dataset collection!)
     gt_objects: Optional[list[tuple[str, float, float]]] = None
 
 
@@ -125,6 +135,7 @@ class SyntheticDoomMazeEnv:
             kills=self.kills,
             reward_delta=0.0,
             forward_vel=0.0,
+            strafe_vel=0.0,
             turn_vel_deg=0.0,
             done=False,
             armor=self.armor,
@@ -139,8 +150,9 @@ class SyntheticDoomMazeEnv:
         turn_delta_deg: float,
         attack: bool,
         use_action: bool,
+        weapon_switch: bool = False,
     ) -> EnvStep:
-        del use_action
+        del use_action, weapon_switch
         self.step_count += 1
         prev_x, prev_y = self.x, self.y
         self.angle_deg = (self.angle_deg + float(np.clip(turn_delta_deg, -18.0, 18.0))) % 360.0
@@ -148,8 +160,9 @@ class SyntheticDoomMazeEnv:
         ca, sa = math.cos(rad), math.sin(rad)
 
         speed = 16.0
-        dx = (ca * move_forward - sa * strafe) * speed
-        dy = (sa * move_forward + ca * strafe) * speed
+        # DOOM right vector = (sin, -cos) so positive strafe moves right!
+        dx = (ca * move_forward + sa * strafe) * speed
+        dy = (sa * move_forward - ca * strafe) * speed
 
         nx = self.x + dx
         ny = self.y + dy
@@ -160,6 +173,7 @@ class SyntheticDoomMazeEnv:
             self.y = ny
 
         fwd_vel = (self.x - prev_x) * ca + (self.y - prev_y) * sa
+        strafe_vel = (self.x - prev_x) * sa - (self.y - prev_y) * ca
         reward = 0.01 * max(0.0, fwd_vel / speed)
 
         for mk in self.medkits:
@@ -212,6 +226,7 @@ class SyntheticDoomMazeEnv:
             kills=self.kills,
             reward_delta=float(reward),
             forward_vel=float(fwd_vel),
+            strafe_vel=float(strafe_vel),
             turn_vel_deg=float(turn_delta_deg),
             done=done,
             armor=self.armor,
@@ -283,12 +298,12 @@ class SyntheticDoomMazeEnv:
             img[y0:y1, x, 1] = int(88 * sh)
             img[y0:y1, x, 2] = int(98 * sh)
 
-        # 30-channel foveated ground-truth saliency (`DSWGT004` layout)
+        # 90-channel foveated ground-truth saliency (`DSWGT006` layout)
         gt = np.zeros(NUM_GT_SALIENCY_CHANNELS, dtype=np.float32)
         for z in range(NUM_FOVEA_ZONES):
             c0 = int(round(FOVEA_EDGES[z] * w))
             c1 = max(c0 + 1, int(round(FOVEA_EDGES[z + 1] * w)))
-            gt[25 + z] = float(np.clip(1.0 - np.mean(z_buf[c0:c1]) / 320.0, 0.0, 1.0))
+            gt[81 + z] = float(np.clip(1.0 - np.mean(z_buf[c0:c1]) / 320.0, 0.0, 1.0))
 
         sprites: list[tuple[float, float, float, str]] = []
         for mk in self.medkits:
@@ -318,49 +333,27 @@ class SyntheticDoomMazeEnv:
             for px in range(x0, x1):
                 if dist < z_buf[px]:
                     visible_cols += 1
-                    if kind == "medkit":
-                        img[y0:y1, px, 0] = 40
-                        img[y0:y1, px, 1] = 235
-                        img[y0:y1, px, 2] = 75
-                        cy0 = y0 + (y1 - y0) // 3
-                        cy1 = y1 - (y1 - y0) // 3
-                        if abs(px - cx) <= max(1, spr_w // 6):
-                            img[cy0:cy1, px] = [245, 250, 245]
+                    sh = float(np.clip(1.2 - dist / max_dist, 0.3, 1.0))
+                    if kind == "enemy":
+                        img[y0:y1, px, 0] = int(235 * sh)
+                        img[y0:y1, px, 1] = int(35 * sh)
+                        img[y0:y1, px, 2] = int(35 * sh)
                     else:
-                        img[y0:y1, px, 0] = 230
-                        img[y0:y1, px, 1] = 42
-                        img[y0:y1, px, 2] = 36
-                        ey = y0 + (y1 - y0) // 4
-                        if abs(px - cx) in (max(1, spr_w // 5), max(1, spr_w // 5) + 1):
-                            img[ey : min(h, ey + 2), px] = [255, 220, 40]
+                        img[y0:y1, px, 0] = int(40 * sh)
+                        img[y0:y1, px, 1] = int(235 * sh)
+                        img[y0:y1, px, 2] = int(60 * sh)
             if visible_cols > 0:
-                zone = foveated_zone_from_u(cx / max(float(w), 1.0))
-                strength = float(np.clip(220.0 / dist, 0.25, 1.0))
-                if kind == "enemy":
-                    gt[zone] = max(gt[zone], strength)
-                else:
-                    gt[5 + zone] = max(gt[5 + zone], strength)
+                u = float(np.clip(cx / max(w, 1), 0.0, 1.0))
+                z_col = foveated_zone_from_u(u)
+                strength = float(np.clip(1.15 - dist / 460.0, 0.0, 1.0))
+                base = 0 if kind == "enemy" else 18
+                gt[base + z_col] = max(gt[base + z_col], strength)
 
         return img, gt
 
     def close(self) -> None:
         pass
 
-
-DOOM_MAP_TITLES: dict[str, str] = {
-    "e1m1": "DOOM E1M1: HANGAR",
-    "e1m2": "DOOM E1M2: NUCLEAR PLANT",
-    "e1m3": "DOOM E1M3: TOXIN REFINERY",
-    "e1m4": "DOOM E1M4: COMMAND CONTROL",
-    "e1m5": "DOOM E1M5: PHOBOS LAB",
-    "e1m6": "DOOM E1M6: CENTRAL PROCESSING",
-    "e1m7": "DOOM E1M7: COMPUTER STATION",
-    "e1m8": "DOOM E1M8: PHOBOS ANOMALY",
-    "e1m9": "DOOM E1M9: MILITARY BASE",
-    "map01": "DOOM II MAP01: ENTRYWAY",
-    "map02": "DOOM II MAP02: UNDERHALLS",
-    "map03": "DOOM II MAP03: THE GANTLET",
-}
 
 DOOM1_CAMPAIGN_MAPS: tuple[str, ...] = (
     "e1m1",
@@ -373,10 +366,23 @@ DOOM1_CAMPAIGN_MAPS: tuple[str, ...] = (
     "e1m8",
 )
 
+DOOM_MAP_TITLES: dict[str, str] = {
+    "e1m1": "DOOM E1M1: HANGAR",
+    "e1m2": "DOOM E1M2: NUCLEAR PLANT",
+    "e1m3": "DOOM E1M3: TOXIN REFINERY",
+    "e1m4": "DOOM E1M4: COMMAND CONTROL",
+    "e1m5": "DOOM E1M5: PHOBOS LAB",
+    "e1m6": "DOOM E1M6: CENTRAL PROCESSING",
+    "e1m7": "DOOM E1M7: COMPUTER STATION",
+    "e1m8": "DOOM E1M8: PHOBOS ANOMALY",
+    "e1m9": "DOOM E1M9: MILITARY BASE",
+    "map01": "DOOM II MAP01: ENTRYWAY",
+}
+
 
 class VizDoomEnv:
-    """Real ViZDoom environment wrapper with continuous analog `TURN_LEFT_RIGHT_DELTA` aiming,
-    full-level (`freedoom1_e1m1`, `freedoom2_map01`) & custom WAD support, and 30-channel
+    """Real ViZDoom environment wrapper with continuous analog aiming (`TURN_LEFT_RIGHT_DELTA`),
+    egocentric self-motion `(forward_vel, strafe_vel, turn_vel)`, weapon switching, and 90-ch
     foveated offline teacher supervision."""
 
     SCENARIO_CFG = {
@@ -399,13 +405,10 @@ class VizDoomEnv:
         "ShotgunGuy",
         "ChaingunGuy",
         "DoomImp",
-        "DoomImpBall",
         "Demon",
         "Spectre",
         "Cacodemon",
-        "CacodemonBall",
         "BaronOfHell",
-        "BaronBall",
         "HellKnight",
         "Revenant",
         "Archvile",
@@ -421,6 +424,18 @@ class VizDoomEnv:
         "MarinePistol",
         "MarineShotgun",
         "MarineChaingun",
+    }
+
+    PROJECTILE_NAMES = {
+        "DoomImpBall",
+        "BaronBall",
+        "CacodemonBall",
+        "ArachnotronPlasma",
+        "FatShot",
+        "RevenantTracer",
+        "Rocket",
+        "PlasmaBall",
+        "BFGBall",
     }
 
     MEDKIT_ARMOR_NAMES = {
@@ -439,13 +454,16 @@ class VizDoomEnv:
         "BlurSphere",
     }
 
-    AMMO_KEY_NAMES = {
+    KEYCARD_NAMES = {
         "BlueCard",
         "RedCard",
         "YellowCard",
         "BlueSkull",
         "RedSkull",
         "YellowSkull",
+    }
+
+    AMMO_WEAPON_NAMES = {
         "Shotgun",
         "SuperShotgun",
         "Chaingun",
@@ -464,6 +482,9 @@ class VizDoomEnv:
         "Backpack",
     }
 
+    # Backwards-compatible union alias
+    AMMO_KEY_NAMES = KEYCARD_NAMES | AMMO_WEAPON_NAMES
+
     def __init__(
         self,
         scenario: str = "my_way_home",
@@ -472,7 +493,7 @@ class VizDoomEnv:
         visible: bool = False,
         enable_teacher_buffers: bool = False,
         enable_objects_info: bool = False,
-        episode_timeout: int = 10500,
+        episode_timeout: int = 21000,
     ):
         import vizdoom as vzd
 
@@ -496,6 +517,7 @@ class VizDoomEnv:
             self.game.set_doom_map(resolved_map)
             self.game.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
             self.game.set_screen_format(vzd.ScreenFormat.RGB24)
+            self.game.set_render_hud(True)
             self.game.set_doom_skill(2)
             self.game.set_episode_timeout(episode_timeout)
         elif self.scenario_name in self.FULL_LEVEL_PRESETS:
@@ -508,6 +530,7 @@ class VizDoomEnv:
             self.game.set_doom_map(resolved_map)
             self.game.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
             self.game.set_screen_format(vzd.ScreenFormat.RGB24)
+            self.game.set_render_hud(True)
             self.game.set_doom_skill(2)
             self.game.set_episode_timeout(episode_timeout)
         else:
@@ -534,8 +557,7 @@ class VizDoomEnv:
         if enable_objects_info:
             self.game.set_objects_info_enabled(True)
 
-        # Continuous analog yaw (`TURN_LEFT_RIGHT_DELTA`) + WASD + ATTACK + edge-triggered USE!
-        # Empirically verified: positive TURN_LEFT_RIGHT_DELTA turns RIGHT (ANGLE decreases).
+        # Continuous analog yaw (`TURN_LEFT_RIGHT_DELTA`) + WASD + ATTACK + USE + SELECT_NEXT_WEAPON
         self.buttons = [
             vzd.Button.MOVE_FORWARD,
             vzd.Button.MOVE_BACKWARD,
@@ -544,6 +566,7 @@ class VizDoomEnv:
             vzd.Button.TURN_LEFT_RIGHT_DELTA,
             vzd.Button.ATTACK,
             vzd.Button.USE,
+            vzd.Button.SELECT_NEXT_WEAPON,
         ]
         self.game.set_available_buttons(self.buttons)
         self.game.set_available_game_variables(
@@ -569,7 +592,11 @@ class VizDoomEnv:
         st = self.game.get_state()
         if st is None:
             level_completed = bool(
-                done and self.is_full_level and self.last_health > 0.0 and self.step_count < self.episode_timeout
+                done
+                and self.is_full_level
+                and (not self.game.is_player_dead())
+                and self.last_health > 0.0
+                and self.step_count < self.episode_timeout
             )
             return EnvStep(
                 rgb=np.zeros((200, 320, 3), dtype=np.uint8),
@@ -581,6 +608,7 @@ class VizDoomEnv:
                 kills=0,
                 reward_delta=float(reward_delta + (5.0 if level_completed else 0.0)),
                 forward_vel=0.0,
+                strafe_vel=0.0,
                 turn_vel_deg=0.0,
                 done=True,
                 armor=0.0,
@@ -602,7 +630,11 @@ class VizDoomEnv:
         self.last_health = hp
 
         rad = math.radians(ang)
-        fwd_vel = (x - self.prev_x) * math.cos(rad) + (y - self.prev_y) * math.sin(rad)
+        ca, sa = math.cos(rad), math.sin(rad)
+        dx = x - self.prev_x
+        dy = y - self.prev_y
+        fwd_vel = dx * ca + dy * sa
+        strafe_vel = dx * sa - dy * ca  # Body-frame right-positive!
         turn_vel = ((ang - self.prev_angle + 180.0) % 360.0) - 180.0
         self.prev_x, self.prev_y, self.prev_angle = x, y, ang
 
@@ -610,7 +642,7 @@ class VizDoomEnv:
         if self.enable_teacher_buffers:
             h, w, _ = rgb.shape
             gt = np.zeros(NUM_GT_SALIENCY_CHANNELS, dtype=np.float32)
-            # 1. 5-column foveated wall proximity in horizon band [22%..66%]
+            # 1. 9-column foveated wall proximity in horizon band [22%..66%]
             if st.depth_buffer is not None:
                 y0, y1 = int(h * 0.22), int(h * 0.66)
                 depth_band = st.depth_buffer[y0:y1, :].astype(np.float32)
@@ -618,40 +650,58 @@ class VizDoomEnv:
                     c0 = int(round(FOVEA_EDGES[z] * w))
                     c1 = max(c0 + 1, int(round(FOVEA_EDGES[z + 1] * w)))
                     med_d = float(np.percentile(depth_band[:, c0:c1], 35))
-                    gt[25 + z] = float(np.clip(math.exp(-med_d / 20.0), 0.0, 1.0))
-            # 2. Live enemies, medkits/armor, and ammo/keycards in 5 foveated columns
-            #    (Also stamp bounding-box span when a close enemy overlaps the fovea!)
+                    gt[81 + z] = float(np.clip(math.exp(-med_d / 20.0), 0.0, 1.0))
+
+            # 2. Live sprites across 5 distinct object classes in 9 foveated columns!
             if st.labels:
                 for lb in st.labels:
                     name = lb.object_name
                     if name.startswith("Dead") or name.startswith("Gib") or name == "DoomPlayer":
                         continue
-                    is_enemy = name in self.ENEMY_NAMES
-                    is_med = name in self.MEDKIT_ARMOR_NAMES
-                    is_ammo_key = name in self.AMMO_KEY_NAMES
-                    if not (is_enemy or is_med or is_ammo_key):
+                    if name in self.ENEMY_NAMES:
+                        base = 0
+                        min_w, min_h, base_str = 4, 5, 0.72
+                    elif name in self.PROJECTILE_NAMES:
+                        base = 9
+                        min_w, min_h, base_str = 2, 2, 0.86
+                    elif name in self.MEDKIT_ARMOR_NAMES:
+                        base = 18
+                        min_w, min_h, base_str = 4, 4, 0.72
+                    elif name in self.AMMO_WEAPON_NAMES:
+                        base = 27
+                        min_w, min_h, base_str = 4, 4, 0.72
+                    elif name in self.KEYCARD_NAMES:
+                        base = 36
+                        min_w, min_h, base_str = 2, 3, 0.90
+                    else:
                         continue
-                    # Ignore tiny 1-3px sub-pixel specks; give visible distant enemies strong [0.70..1.0] supervision
-                    if lb.width < 4 or lb.height < 5:
+                    if lb.width < min_w or lb.height < min_h:
                         continue
                     u_c = (lb.x + 0.5 * lb.width) / max(float(w), 1.0)
                     u_lo = lb.x / max(float(w), 1.0)
                     u_hi = (lb.x + lb.width) / max(float(w), 1.0)
-                    strength = float(np.clip(0.70 + 0.30 * (lb.height / max(h * 0.32, 1.0)), 0.70, 1.0))
-                    base = 0 if is_enemy else (5 if is_med else 10)
+                    strength = float(
+                        np.clip(
+                            base_str + (1.0 - base_str) * (lb.height / max(h * 0.28, 1.0)),
+                            base_str,
+                            1.0,
+                        )
+                    )
                     z_c = foveated_zone_from_u(u_c)
                     gt[base + z_c] = max(gt[base + z_c], strength)
-                    # If target's horizontal hitbox overlaps the central crosshair fovea [0.43..0.57],
-                    # activate the fovea slot so close/wide enemies register dead-on-crosshair!
-                    if u_lo <= 0.55 and u_hi >= 0.45:
-                        gt[base + 2] = max(gt[base + 2], strength)
-            # 3. Physical pressable doors, switches & exit switches from offline WAD geometry teacher!
+                    # If target hitbox overlaps central ±4° crosshair fovea [0.455..0.545], lock fovea!
+                    if u_lo <= 0.545 and u_hi >= 0.455:
+                        gt[base + FOVEA_CENTER] = max(gt[base + FOVEA_CENTER], strength)
+
+            # 3. Offline WAD geometry teacher: door, locked_door, switch, exit_goal!
             if self.wad_teacher is not None:
-                door_s, exit_s = self.wad_teacher.project_saliency(
+                door_s, locked_s, switch_s, exit_s = self.wad_teacher.project_saliency(
                     x, y, ang, depth_buffer=st.depth_buffer
                 )
-                gt[15:20] = door_s
-                gt[20:25] = exit_s
+                gt[45:54] = door_s
+                gt[54:63] = locked_s
+                gt[63:72] = switch_s
+                gt[72:81] = exit_s
             gt_saliency = gt
 
         gt_objects: Optional[list[tuple[str, float, float]]] = None
@@ -672,6 +722,7 @@ class VizDoomEnv:
             kills=kills,
             reward_delta=float(reward_delta),
             forward_vel=float(fwd_vel),
+            strafe_vel=float(strafe_vel),
             turn_vel_deg=float(turn_vel),
             done=done,
             armor=armor,
@@ -687,6 +738,10 @@ class VizDoomEnv:
         self.game.new_episode()
         st = self._read_state(0.0, False)
         self.prev_x, self.prev_y, self.prev_angle = st.x, st.y, st.angle_deg
+        # Zero frame-0 self-motion so zero-GPS SSP-SLAM starts cleanly at (0, 0, 0)!
+        st.forward_vel = 0.0
+        st.strafe_vel = 0.0
+        st.turn_vel_deg = 0.0
         return st
 
     def step(
@@ -696,6 +751,7 @@ class VizDoomEnv:
         turn_delta_deg: float,
         attack: bool,
         use_action: bool,
+        weapon_switch: bool = False,
     ) -> EnvStep:
         self.step_count += 1
         # Motor Cortex `turn_delta_deg > 0` = turn LEFT; ViZDoom `TURN_LEFT_RIGHT_DELTA > 0` = turn RIGHT!
@@ -708,6 +764,7 @@ class VizDoomEnv:
             yaw_delta,
             1.0 if attack else 0.0,
             1.0 if use_action else 0.0,
+            1.0 if weapon_switch else 0.0,
         ]
         reward = float(self.game.make_action(action, 1))
         done = bool(self.game.is_episode_finished())

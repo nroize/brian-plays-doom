@@ -35,8 +35,10 @@ pub struct BrainMutableSnapshot {
     pub header_base: CheckpointBaseMeta,
     pub conv_states: Vec<ConvMutableState>,
     pub hipp_ssp_states: Vec<SlabMutableState>,
+    pub hipp_hd_state: SlabMutableState,
     pub place_state: SlabMutableState,
     pub pfc_states: Vec<SlabMutableState>,
+    pub lmu_state: SlabMutableState,
     pub bg_states: Vec<SlabMutableState>,
     pub cereb_state: SlabMutableState,
     pub motor_state: SlabMutableState,
@@ -115,10 +117,12 @@ pub fn save_snapshot_mmap(path: &Path, snap: &BrainMutableSnapshot) -> Result<u6
     for (i, s) in snap.hipp_ssp_states.iter().enumerate() {
         collect_slab_slices(&format!("hipp.ssp.{i}"), s, &mut slices);
     }
+    collect_slab_slices("hipp.hd", &snap.hipp_hd_state, &mut slices);
     collect_slab_slices("hipp.place", &snap.place_state, &mut slices);
     for (i, s) in snap.pfc_states.iter().enumerate() {
         collect_slab_slices(&format!("pfc.{i}"), s, &mut slices);
     }
+    collect_slab_slices("pfc.lmu", &snap.lmu_state, &mut slices);
     for (i, s) in snap.bg_states.iter().enumerate() {
         collect_slab_slices(&format!("bg.{i}"), s, &mut slices);
     }
@@ -281,6 +285,7 @@ pub fn load_snapshot_mmap(path: &Path) -> Result<BrainMutableSnapshot> {
     for i in 0..n_hipp {
         hipp_ssp_states.push(take_slab(&mut map, &format!("hipp.ssp.{i}"))?);
     }
+    let hipp_hd_state = take_slab(&mut map, "hipp.hd")?;
     let place_state = take_slab(&mut map, "hipp.place")?;
 
     let n_pfc = header.config.pfc_specs().len();
@@ -288,6 +293,7 @@ pub fn load_snapshot_mmap(path: &Path) -> Result<BrainMutableSnapshot> {
     for i in 0..n_pfc {
         pfc_states.push(take_slab(&mut map, &format!("pfc.{i}"))?);
     }
+    let lmu_state = take_slab(&mut map, "pfc.lmu")?;
 
     let n_bg = header.config.basal_ganglia_specs().len();
     let mut bg_states = Vec::with_capacity(n_bg);
@@ -313,8 +319,10 @@ pub fn load_snapshot_mmap(path: &Path) -> Result<BrainMutableSnapshot> {
         },
         conv_states,
         hipp_ssp_states,
+        hipp_hd_state,
         place_state,
         pfc_states,
+        lmu_state,
         bg_states,
         cereb_state,
         motor_state,

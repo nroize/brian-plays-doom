@@ -15,5 +15,5 @@ pub use slab::{
     ConvLayerSpec, ConvMutableState, DecoderTarget, EncoderInit, PlasticMode, SlabMutableState,
     SlabSpec,
 };
-pub use ssp::{SspSpace, Vocabulary};
+pub use ssp::{SspSpace, SspSpectrum, Vocabulary};
 pub use synapse::LowpassCoeffs;

@@ -77,7 +77,9 @@ impl PyDoomSpaunBrain {
 
     /// Coarse 35 Hz step: runs `n_brain_ticks` inner `dt = 1 ms` spiking ticks and returns
     /// `(move_forward, strafe, turn_delta_deg, attack, use_action, selected_action)`.
-    #[pyo3(signature = (n_brain_ticks, rgb_frame, src_w, src_h, x, y, angle_deg, health, ammo, kills, reward_delta, forward_vel=0.0, turn_vel_deg=0.0, armor=0.0, items=0))]
+    /// Note: `x`, `y`, and `angle_deg` are ignored inside the brain (100% zero-GPS `SSP-SLAM`!);
+    /// pass egocentric self-motion `(forward_vel, strafe_vel, turn_vel_deg)`.
+    #[pyo3(signature = (n_brain_ticks, rgb_frame, src_w, src_h, x, y, angle_deg, health, ammo, kills, reward_delta, forward_vel=0.0, turn_vel_deg=0.0, armor=0.0, items=0, strafe_vel=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn step_frame(
         &mut self,
@@ -97,6 +99,7 @@ impl PyDoomSpaunBrain {
         turn_vel_deg: f32,
         armor: f32,
         items: u32,
+        strafe_vel: f32,
     ) -> PyResult<(f32, f32, f32, bool, bool, usize)> {
         let meta = FrameMeta {
             x,
@@ -107,6 +110,7 @@ impl PyDoomSpaunBrain {
             kills,
             reward_delta,
             forward_vel,
+            strafe_vel,
             turn_vel_deg,
             armor,
             items,
@@ -125,6 +129,17 @@ impl PyDoomSpaunBrain {
             cmd.use_action,
             cmd.selected_action,
         ))
+    }
+
+    /// Whether the spiking Motor Cortex requested a weapon switch on the most recent frame.
+    #[getter]
+    fn last_weapon_switch(&self) -> bool {
+        let tel = match &self.inner {
+            BrainInstance::Cpu(b) => b.telemetry(),
+            BrainInstance::Metal(b) => b.telemetry(),
+            BrainInstance::Hip(b) => b.telemetry(),
+        };
+        tel.motor_cmd[5] > 0.5
     }
 
     /// Query the live decoded 4-channel 2-D Hippocampal SSP cognitive map directly from spikes.

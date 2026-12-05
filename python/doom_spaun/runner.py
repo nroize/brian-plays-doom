@@ -22,6 +22,7 @@ from pathlib import Path
 import signal
 import time
 from typing import Optional
+import numpy as np
 
 from doom_spaun.doom_env import DOOM1_CAMPAIGN_MAPS, DOOM_MAP_TITLES, make_env
 from doom_spaun.render_dashboard import DashboardRecorder
@@ -32,6 +33,13 @@ def main() -> None:
     parser.add_argument("--scale", choices=["tiny", "dev", "realtime", "flex"], default="tiny")
     parser.add_argument("--backend", choices=["auto", "cpu", "metal", "rocm"], default="auto")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=20260003, help="Spiking brain initialization seed")
+    parser.add_argument("--env-seed", type=int, default=42, help="DOOM environment RNG seed")
+    parser.add_argument(
+        "--stop-on-clear",
+        action="store_true",
+        help="Stop cleanly (after a short 2s banner hold if recording) once the level completes",
+    )
     parser.add_argument(
         "--scenario",
         default="synthetic",
@@ -73,7 +81,7 @@ def main() -> None:
 
     print(f"Building DOOM-SPAUN brain [scale={args.scale}, backend={args.backend}]...")
     t0 = time.perf_counter()
-    brain = rs.DoomSpaunBrain(scale=args.scale, backend=args.backend, device=args.device)
+    brain = rs.DoomSpaunBrain(scale=args.scale, backend=args.backend, device=args.device, seed=args.seed)
     print(brain.budget_table())
     print(f"Brain built in {time.perf_counter() - t0:.2f}s on {brain.backend_name}")
 
@@ -94,6 +102,7 @@ def main() -> None:
         width=max(img_w, 320) if args.record_video else img_w,
         height=max(img_h, 200) if args.record_video else img_h,
         visible=args.visible,
+        seed=args.env_seed,
     )
     recorder: Optional[DashboardRecorder] = (
         DashboardRecorder(args.record_video, fps=35) if args.record_video else None
@@ -101,6 +110,7 @@ def main() -> None:
     log_f = open(args.log_jsonl, "w", encoding="utf-8") if args.log_jsonl else None
 
     start_wall = time.perf_counter()
+    brain.reset_episode()
     st = env.reset()
     yield_reason: Optional[str] = None
     levels_cleared = 0
@@ -136,51 +146,53 @@ def main() -> None:
                 brain.reset_episode()
 
             rgb_h, rgb_w, _ = st.rgb.shape
+            rgb_bytes = np.ascontiguousarray(st.rgb, dtype=np.uint8).tobytes()
             cmd = brain.step_frame(
                 args.ticks,
-                st.rgb.tobytes(),
+                rgb_bytes,
                 rgb_w,
                 rgb_h,
-                st.x,
-                st.y,
-                st.angle_deg,
-                st.health,
-                st.ammo,
-                st.kills,
-                st.reward_delta,
-                st.forward_vel,
-                st.turn_vel_deg,
-                st.armor,
-                st.items,
+                float(st.x),
+                float(st.y),
+                float(st.angle_deg),
+                float(st.health),
+                float(st.ammo),
+                int(st.kills),
+                float(st.reward_delta),
+                float(st.forward_vel),
+                float(st.turn_vel_deg),
+                float(st.armor),
+                int(st.items),
+                float(getattr(st, "strafe_vel", 0.0)),
             )
+            weapon_sw = bool(getattr(brain, "last_weapon_switch", False))
             tel = json.loads(brain.telemetry_json())
+            frame_meta = {
+                "health": st.health,
+                "ammo": st.ammo,
+                "kills": st.kills,
+                "armor": st.armor,
+                "items": st.items,
+                "map_label": DOOM_MAP_TITLES.get(cur_map) if args.wad else None,
+            }
 
             if recorder is not None:
                 hipp_map = brain.query_hippocampal_map(args.map_res)
-                recorder.write(
-                    st.rgb,
-                    hipp_map,
-                    tel,
-                    cmd,
-                    {
-                        "health": st.health,
-                        "ammo": st.ammo,
-                        "kills": st.kills,
-                        "armor": st.armor,
-                        "items": st.items,
-                        "map_label": DOOM_MAP_TITLES.get(cur_map) if args.wad else None,
-                    },
-                )
+                recorder.write(st.rgb, hipp_map, tel, cmd, frame_meta)
 
             if log_f is not None:
                 log_f.write(json.dumps(tel) + "\n")
 
             if frame_idx == 0 or (frame_idx + 1) % 20 == 0 or frame_idx + 1 == args.frames:
+                lmu = tel.get("lmu_state", [0.0] * 6)
+                key_tag = " [KEY]" if tel.get("key_mask", 0) else ""
                 print(
                     f"  Frame {frame_idx + 1:4d}/{args.frames} | "
                     f"{tel['last_frame_wall_ms']:6.1f} ms/frame ({tel['ms_per_brain_tick']:5.2f} ms/tick) | "
-                    f"pos=({st.x:6.1f},{st.y:6.1f}) HP={st.health:3.0f} K={st.kills} I={st.items} | "
-                    f"act={tel['selected_action_name']:<13} | V={tel['critic_value']:+.2f} TD={tel['vta_dopamine_td']:+.2f}"
+                    f"pos=({st.x:6.1f},{st.y:6.1f}) HP={st.health:3.0f} K={st.kills} I={st.items}{key_tag} "
+                    f"LMU(dr={lmu[0]:.2f},st={max(lmu[2], lmu[3]):.2f}) | "
+                    f"act={tel['selected_action_name']:<14} | V={tel['critic_value']:+.2f} TD={tel['vta_dopamine_td']:+.2f}",
+                    flush=True,
                 )
 
             if (
@@ -190,10 +202,23 @@ def main() -> None:
             ):
                 ts = time.perf_counter()
                 nbytes = brain.save_checkpoint(str(args.save_checkpoint))
-                print(f"  [Checkpoint] Saved {nbytes / 1e6:.1f} MB in {time.perf_counter() - ts:.2f}s")
+                print(f"  [Checkpoint] Saved {nbytes / 1e6:.1f} MB in {time.perf_counter() - ts:.2f}s", flush=True)
 
             fwd, strf, turn, atk, use_a, _ = cmd
-            st = env.step(fwd, strf, turn, atk, use_a)
+            prev_rgb = st.rgb
+            st = env.step(fwd, strf, turn, atk, use_a, weapon_sw)
+            if st.level_completed and args.stop_on_clear:
+                levels_cleared += 1
+                print(
+                    f"  *** LEVEL {cur_map.upper()} COMPLETED AUTONOMOUSLY at frame {frame_idx + 1}! ***",
+                    flush=True,
+                )
+                if recorder is not None:
+                    hipp_map = brain.query_hippocampal_map(args.map_res)
+                    outro_meta = dict(frame_meta, level_cleared=True)
+                    for _ in range(70):
+                        recorder.write(prev_rgb, hipp_map, tel, cmd, outro_meta)
+                break
 
         if yield_reason:
             print(f"\n[YieldGuard] Yielding GPU cleanly: {yield_reason}")

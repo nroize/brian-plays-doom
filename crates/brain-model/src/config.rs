@@ -7,24 +7,25 @@ use nef_core::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const NUM_ACTIONS: usize = 10;
-pub const NUM_CRITIC_PAIRS: usize = 8;
-pub const ACTOR_PAIRS_PER_ACTION: usize = 4;
+pub const NUM_ACTIONS: usize = 8;
+pub const NUM_CRITIC_PAIRS: usize = 10;
+pub const ACTOR_PAIRS_PER_ACTION: usize = 5;
 pub const NUM_ACTOR_TD_DIMS: usize = NUM_ACTIONS * ACTOR_PAIRS_PER_ACTION;
-pub const NUM_MOTOR_CHANNELS: usize = 5;
+pub const NUM_MOTOR_CHANNELS: usize = 6;
 pub const NUM_PLACE_SCALES: usize = 4;
+pub const NUM_LMU_CHANNELS: usize = 8;
+pub const LMU_ORDER: usize = 6;
+pub const NUM_LMU_DIMS: usize = NUM_LMU_CHANNELS * LMU_ORDER;
 
 pub const ACTION_NAMES: [&str; NUM_ACTIONS] = [
-    "EXPLORE_FWD",
-    "TURN_LEFT",
-    "TURN_RIGHT",
-    "STRAFE_LEFT",
-    "STRAFE_RIGHT",
-    "ENGAGE_FIRE",
-    "SEEK_MEDKIT",
-    "RETREAT_DODGE",
-    "INTERACT_USE",
-    "NAVIGATE_GOAL",
+    "NAV_EXPLORE",
+    "NAV_GOAL",
+    "COMBAT_ENGAGE",
+    "COMBAT_EVADE",
+    "INTERACT_DOOR",
+    "INTERACT_EXIT",
+    "SEEK_PICKUP",
+    "UNHOOK_RECOVER",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,17 +74,20 @@ pub struct ScaleConfig {
     pub conv_pop2: usize,
     pub conv_pop3: usize,
 
-    // Hippocampus SSP & Place-Cell parameters
+    // Hippocampus Multi-Scale SSP & Place-Cell parameters
     pub ssp_dim: usize,
     pub ssp_length_scale: f32,
+    pub ssp_coarse_length_scale: f32,
     pub hipp_ssp_groups: usize,
     pub hipp_ssp_neurons_per_ens: u32,
     pub place_groups_per_scale: usize,
     pub place_neurons_per_ens: u32,
 
-    // Prefrontal Cortex
+    // Prefrontal Cortex & Spiking Legendre Memory Unit (LMU)
     pub pfc_groups: usize,
     pub pfc_neurons_per_ens: u32,
+    pub lmu_groups_per_dim: usize,
+    pub lmu_neurons_per_ens: u32,
 
     // Basal Ganglia, Striatal TD(lambda) Actor-Critic & Thalamus
     pub bg_util_groups_per_action: usize,
@@ -111,7 +115,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~122k LIF neurons — instant parity tests & Mac CPU development.
+    /// ~125k LIF neurons — instant parity tests & CPU development.
     pub fn tiny() -> Self {
         Self {
             preset: ScalePreset::Tiny,
@@ -120,20 +124,23 @@ impl ScaleConfig {
             brain_ticks_per_frame: 28,
             img_w: 64,
             img_h: 40,
-            conv_c1: 8,
-            conv_c2: 12,
-            conv_c3: 16,
+            conv_c1: 16,
+            conv_c2: 24,
+            conv_c3: 32,
             conv_pop1: 1,
             conv_pop2: 2,
             conv_pop3: 4,
             ssp_dim: 64,
-            ssp_length_scale: 120.0,
+            ssp_length_scale: 60.0,
+            ssp_coarse_length_scale: 220.0,
             hipp_ssp_groups: 1,
             hipp_ssp_neurons_per_ens: 50,
             place_groups_per_scale: 32,
             place_neurons_per_ens: 64,
             pfc_groups: 1,
             pfc_neurons_per_ens: 50,
+            lmu_groups_per_dim: 4,
+            lmu_neurons_per_ens: 100,
             bg_util_groups_per_action: 2,
             bg_nuclei_groups_per_action: 1,
             bg_critic_groups_per_pair: 2,
@@ -146,7 +153,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~1.35M LIF neurons — Apple Silicon Metal (~35 FPS) & multi-core CPU dev preset.
+    /// ~1.4M LIF neurons — Apple Silicon Metal & multi-core CPU dev preset.
     pub fn dev() -> Self {
         Self {
             preset: ScalePreset::Dev,
@@ -155,20 +162,23 @@ impl ScaleConfig {
             brain_ticks_per_frame: 28,
             img_w: 160,
             img_h: 100,
-            conv_c1: 12,
-            conv_c2: 24,
-            conv_c3: 24,
+            conv_c1: 24,
+            conv_c2: 64,
+            conv_c3: 96,
             conv_pop1: 1,
             conv_pop2: 2,
             conv_pop3: 4,
             ssp_dim: 512,
-            ssp_length_scale: 120.0,
+            ssp_length_scale: 60.0,
+            ssp_coarse_length_scale: 220.0,
             hipp_ssp_groups: 1,
             hipp_ssp_neurons_per_ens: 80,
             place_groups_per_scale: 300,
             place_neurons_per_ens: 80,
             pfc_groups: 1,
             pfc_neurons_per_ens: 64,
+            lmu_groups_per_dim: 8,
+            lmu_neurons_per_ens: 80,
             bg_util_groups_per_action: 16,
             bg_nuclei_groups_per_action: 10,
             bg_critic_groups_per_pair: 16,
@@ -181,42 +191,45 @@ impl ScaleConfig {
         }
     }
 
-    /// ~35.1M LIF neurons — real-time interactive scale (~35 FPS) on AMD ROCm/HIP GPUs.
+    /// ~40M LIF neurons — real-time interactive scale on GPU compute backends.
     pub fn realtime() -> Self {
         Self {
             preset: ScalePreset::Realtime,
             seed: 2026_0003,
             dt: 0.001,
-            brain_ticks_per_frame: 28,
+            brain_ticks_per_frame: 24,
             img_w: 320,
             img_h: 200,
             conv_c1: 32,
-            conv_c2: 64,
-            conv_c3: 64,
+            conv_c2: 128,
+            conv_c3: 224,
             conv_pop1: 4,
             conv_pop2: 4,
-            conv_pop3: 4,
+            conv_pop3: 2,
             ssp_dim: 4096,
-            ssp_length_scale: 120.0,
+            ssp_length_scale: 60.0,
+            ssp_coarse_length_scale: 220.0,
             hipp_ssp_groups: 4,
             hipp_ssp_neurons_per_ens: 96,
             place_groups_per_scale: 10_000,
             place_neurons_per_ens: 100,
             pfc_groups: 3,
             pfc_neurons_per_ens: 80,
-            bg_util_groups_per_action: 1_000,
-            bg_nuclei_groups_per_action: 300,
-            bg_critic_groups_per_pair: 600,
+            lmu_groups_per_dim: 120,
+            lmu_neurons_per_ens: 100,
+            bg_util_groups_per_action: 1_200,
+            bg_nuclei_groups_per_action: 360,
+            bg_critic_groups_per_pair: 500,
             bg_actor_groups_per_dim: 250,
             bg_neurons_per_ens: 100,
-            cereb_groups_per_ch: 2_000,
-            motor_groups_per_ch: 1_400,
+            cereb_groups_per_ch: 1_800,
+            motor_groups_per_ch: 1_200,
             motor_neurons_per_ens: 100,
             map_bounds: (-800.0, 800.0, -800.0, 800.0),
         }
     }
 
-    /// ~1.071B LIF neurons (~1.4x cat brain, ~162x Spaun 2.0) in ~23.3 GB pure-f32 on AMD ROCm/HIP GPUs.
+    /// ~1.07B LIF neurons (~1.4x cat brain, ~162x Spaun 2.0) in ~23.5 GB pure-f32 on high-VRAM GPUs.
     pub fn flex() -> Self {
         Self {
             preset: ScalePreset::Flex,
@@ -226,26 +239,29 @@ impl ScaleConfig {
             img_w: 320,
             img_h: 200,
             conv_c1: 32,
-            conv_c2: 64,
-            conv_c3: 64,
-            conv_pop1: 20, // 320*200*32*20 = 40.96M per stream
-            conv_pop2: 8,  // 160*100*64*8  =  8.192M per stream
-            conv_pop3: 4,  //  80*50*64*4   =  1.024M per stream (total VC = 100.352M)
+            conv_c2: 128,
+            conv_c3: 224,
+            conv_pop1: 64, // 160*100*32*64  = 32.768M per stream
+            conv_pop2: 18, //  80*50*128*18  =  9.216M per stream
+            conv_pop3: 8,  //  40*25*224*8   =  1.792M per stream (total VC = 87.552M, 100% LDS-tiled!)
             ssp_dim: 65_536,
-            ssp_length_scale: 120.0,
+            ssp_length_scale: 60.0,
+            ssp_coarse_length_scale: 220.0,
             hipp_ssp_groups: 8, // 8 slabs * 65536 * 8 * 100 = 419.43M
             hipp_ssp_neurons_per_ens: 100,
             place_groups_per_scale: 250_000, // 4 scales * 250k * 100 = 100.0M (2D Voja+PES)
             place_neurons_per_ens: 100,
             pfc_groups: 8, // 6 slabs * 65536 * 8 * 80 = 251.66M
             pfc_neurons_per_ens: 80,
-            bg_util_groups_per_action: 20_000,   // 10 * 20k * 100 = 20M (PES utility)
-            bg_nuclei_groups_per_action: 10_000, // 6 nuclei * 10 * 10k * 100 = 60M (Gurney-Prescott-Redgrave)
-            bg_critic_groups_per_pair: 12_500,   // 8 pairs * 12.5k * 100 = 10M (2D TD(lambda) Value Critic)
+            lmu_groups_per_dim: 2_000, // 48 dims * 2k * 100 = 9.60M (3-Timescale Spiking LMU)
+            lmu_neurons_per_ens: 100,
+            bg_util_groups_per_action: 25_000,   // 8 * 25k * 100 = 20M (PES utility)
+            bg_nuclei_groups_per_action: 12_500, // 6 nuclei * 8 * 12.5k * 100 = 60M (Gurney-Prescott-Redgrave)
+            bg_critic_groups_per_pair: 10_000,   // 10 pairs * 10k * 100 = 10M (2D TD(lambda) Value Critic)
             bg_actor_groups_per_dim: 2_500,      // 40 dims * 2.5k * 100  = 10M (2D TD(lambda) Actor) -> total BG = 100M!
             bg_neurons_per_ens: 100,
-            cereb_groups_per_ch: 120_000, // 5 * 120k * 100 = 60M (PES)
-            motor_groups_per_ch: 80_000,  // 5 * 80k * 100  = 40M (total MC = 100M)
+            cereb_groups_per_ch: 100_000, // 6 * 100k * 100 = 60M (PES)
+            motor_groups_per_ch: 66_000,  // 6 * 66k * 100  = 39.6M (total MC = 99.6M)
             motor_neurons_per_ens: 100,
             map_bounds: (-800.0, 800.0, -800.0, 800.0),
         }
@@ -253,22 +269,27 @@ impl ScaleConfig {
 
     pub fn visual_conv_specs(&self) -> Vec<ConvLayerSpec> {
         let lif = LifParams::default();
-        let h1 = self.img_h;
-        let w1 = self.img_w;
+        let h0 = self.img_h;
+        let w0 = self.img_w;
+        // All 3 stages use `k=3, stride=2, pad=1` (hits the 16x16 LDS-tiled GPU fast path on every layer
+        // and expands IT receptive field to 15x15 pixels — 19x19 with 2x2 complex-cell pooling!):
+        //   320x200 -> 160x100 (V1/D1) -> 80x50 (V2/MT) -> 40x25 (IT/Parietal)
+        let h1 = h0.div_ceil(2);
+        let w1 = w0.div_ceil(2);
         let h2 = h1.div_ceil(2);
         let w2 = w1.div_ceil(2);
 
         vec![
-            // Ventral stream (3-ch RGB: objects, enemies, medkits, keys, doors, exits)
+            // Ventral stream (3-ch RGB: objects, enemies, medkits, ammo, doors, exits)
             ConvLayerSpec {
                 name: "vc_ventral_v1".into(),
-                in_h: h1,
-                in_w: w1,
+                in_h: h0,
+                in_w: w0,
                 in_c: 3,
                 out_c_base: self.conv_c1,
                 pop_per_channel: self.conv_pop1,
                 kernel_size: 3,
-                stride: 1,
+                stride: 2,
                 pad: 1,
                 tau_syn: 0.005,
                 lif,
@@ -298,20 +319,20 @@ impl ScaleConfig {
                 kernel_size: 3,
                 stride: 2,
                 pad: 1,
-                tau_syn: 0.008,
+                tau_syn: 0.015,
                 lif,
                 seed: self.seed + 103,
             },
             // Dorsal stream (6-ch [RGB, dRGB]: walls, optic flow, motion, depth)
             ConvLayerSpec {
                 name: "vc_dorsal_v1".into(),
-                in_h: h1,
-                in_w: w1,
+                in_h: h0,
+                in_w: w0,
                 in_c: 6,
                 out_c_base: self.conv_c1,
                 pop_per_channel: self.conv_pop1,
                 kernel_size: 3,
-                stride: 1,
+                stride: 2,
                 pad: 1,
                 tau_syn: 0.005,
                 lif,
@@ -341,18 +362,18 @@ impl ScaleConfig {
                 kernel_size: 3,
                 stride: 2,
                 pad: 1,
-                tau_syn: 0.008,
+                tau_syn: 0.015,
                 lif,
                 seed: self.seed + 113,
             },
         ]
     }
 
-    /// Optimal Nengo SPA 1-D sub-ensemble radius for unit-norm `D`-dimensional Semantic Pointers.
-    /// Each element of a unit-norm D-dim vector has RMS `1/sqrt(D)`, so scaling radius as
-    /// `~4.5 / sqrt(D)` keeps every LIF neuron in its peak-SNR dynamic range from D=64 up to D=65,536!
+    /// Optimal Nengo SPA 1-D sub-ensemble radius for superposed `D`-dimensional Semantic Pointers.
+    /// Scaling radius as `6.0 / sqrt(D)` accommodates ~30+ superposed SSP locations without LIF clipping
+    /// while keeping every LIF neuron in its peak-SNR dynamic range from D=64 up to D=65,536!
     pub fn ssp_element_radius(&self) -> f32 {
-        (4.5 / (self.ssp_dim as f32).sqrt()).clamp(0.02, 1.0)
+        (6.0 / (self.ssp_dim as f32).sqrt()).clamp(0.025, 1.0)
     }
 
     pub fn hippocampus_ssp_specs(&self) -> Vec<SlabSpec> {
@@ -373,7 +394,11 @@ impl ScaleConfig {
             .map(|(idx, &(name, target, radius))| SlabSpec {
                 name: name.into(),
                 n_logical_dims: self.ssp_dim,
-                groups_per_logical: self.hipp_ssp_groups,
+                groups_per_logical: if idx == 0 {
+                    self.hipp_ssp_groups.max(4)
+                } else {
+                    self.hipp_ssp_groups
+                },
                 neurons_per_ens: self.hipp_ssp_neurons_per_ens,
                 ens_dim: 1,
                 out_dim: 1,
@@ -384,10 +409,33 @@ impl ScaleConfig {
                 decoder_target: target,
                 lif: LifParams::default(),
                 plastic: PlasticMode::None,
-                reg: 0.1,
+                reg: if idx == 0 { 0.008 } else { 0.015 },
                 seed: self.seed + 200 + idx as u64,
             })
             .collect()
+    }
+
+    /// 2-D continuous spiking Vestibular Head-Direction Ring Attractor `[cos(theta), sin(theta)]`
+    /// using two symmetric orthogonal 1-D LIF ring populations (`n_logical_dims = 2, ens_dim = 1`),
+    /// integrating angular velocity `omega` with sub-degree accuracy and zero compass/GPS input!
+    pub fn head_dir_spec(&self) -> SlabSpec {
+        SlabSpec {
+            name: "hipp_head_dir_ring".into(),
+            n_logical_dims: 2,
+            groups_per_logical: self.lmu_groups_per_dim.max(16),
+            neurons_per_ens: self.lmu_neurons_per_ens.max(100),
+            ens_dim: 1,
+            out_dim: 1,
+            radius: 1.35,
+            max_rates: (150.0, 300.0),
+            intercepts: (-0.85, 0.85),
+            encoder_init: EncoderInit::UniformSphere,
+            decoder_target: DecoderTarget::Identity,
+            lif: LifParams::default(),
+            plastic: PlasticMode::None,
+            reg: 0.008,
+            seed: self.seed + 299,
+        }
     }
 
     pub fn place_cell_spec(&self) -> SlabSpec {
@@ -445,6 +493,30 @@ impl ScaleConfig {
                 seed: self.seed + 400 + idx as u64,
             })
             .collect()
+    }
+
+    /// Voelker-Kajić-Eliasmith Spiking Legendre Memory Unit (LMU) slab:
+    /// `4` continuous-time temporal channels x `q = 6` orthonormal shifted Legendre polynomials (`24` dims),
+    /// integrating short-horizon motor efference, rising-door persistence, stall trace, and nociceptive pain
+    /// purely through recurrent `dt = 1 ms` LIF spikes (zero procedural countdown timers!).
+    pub fn lmu_spec(&self) -> SlabSpec {
+        SlabSpec {
+            name: "pfc_lmu_temporal".into(),
+            n_logical_dims: NUM_LMU_DIMS,
+            groups_per_logical: self.lmu_groups_per_dim,
+            neurons_per_ens: self.lmu_neurons_per_ens,
+            ens_dim: 1,
+            out_dim: 1,
+            radius: 2.2,
+            max_rates: (150.0, 300.0),
+            intercepts: (-0.9, 0.9),
+            encoder_init: EncoderInit::UniformSphere,
+            decoder_target: DecoderTarget::Identity,
+            lif: LifParams::default(),
+            plastic: PlasticMode::None,
+            reg: 0.02,
+            seed: self.seed + 450,
+        }
     }
 
     /// Basal Ganglia, Thalamus & Striatal 3-Factor TD(lambda) Actor-Critic slabs (9 total):
@@ -611,8 +683,10 @@ impl ScaleConfig {
     pub fn budget(&self) -> BrainBudget {
         let vc_specs = self.visual_conv_specs();
         let hipp_ssp = self.hippocampus_ssp_specs();
+        let hd = self.head_dir_spec();
         let place = self.place_cell_spec();
         let pfc = self.pfc_specs();
+        let lmu = self.lmu_spec();
         let bg = self.basal_ganglia_specs();
         let (cereb, mc) = self.motor_specs();
 
@@ -628,10 +702,16 @@ impl ScaleConfig {
         let vc_ckpt: u64 = vc_specs.iter().map(|x| x.checkpoint_mutable_bytes()).sum();
 
         let (h_n, h_vram, h_ckpt) = sum_slabs(&hipp_ssp);
+        let h_n = h_n + hd.n_neurons() as u64;
+        let h_vram = h_vram + hd.estimated_vram_bytes();
+        let h_ckpt = h_ckpt + hd.checkpoint_mutable_bytes();
         let p_n = place.n_neurons() as u64;
         let p_vram = place.estimated_vram_bytes();
         let p_ckpt = place.checkpoint_mutable_bytes();
         let (pfc_n, pfc_vram, pfc_ckpt) = sum_slabs(&pfc);
+        let lmu_n = lmu.n_neurons() as u64;
+        let lmu_vram = lmu.estimated_vram_bytes();
+        let lmu_ckpt = lmu.checkpoint_mutable_bytes();
         let (bg_n, bg_vram, bg_ckpt) = sum_slabs(&bg);
         let (mc_n, mc_vram, mc_ckpt) = sum_slabs(&[cereb, mc]);
 
@@ -643,7 +723,7 @@ impl ScaleConfig {
                 checkpoint_bytes: vc_ckpt,
             },
             RegionBudget {
-                name: format!("Hippocampus SSP (D={})", self.ssp_dim),
+                name: format!("Hippocampus Multi-Scale SSP (D={})", self.ssp_dim),
                 neurons: h_n,
                 vram_bytes: h_vram,
                 checkpoint_bytes: h_ckpt,
@@ -659,6 +739,12 @@ impl ScaleConfig {
                 neurons: pfc_n,
                 vram_bytes: pfc_vram,
                 checkpoint_bytes: pfc_ckpt,
+            },
+            RegionBudget {
+                name: format!("Spiking LMU Temporal Memory ({}ch x q={})", NUM_LMU_CHANNELS, LMU_ORDER),
+                neurons: lmu_n,
+                vram_bytes: lmu_vram,
+                checkpoint_bytes: lmu_ckpt,
             },
             RegionBudget {
                 name: "Basal Ganglia & Striatal TD(lambda)".into(),

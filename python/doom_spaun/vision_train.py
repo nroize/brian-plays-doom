@@ -241,7 +241,7 @@ def export_rate_matched_weights(
     # while keeping background false positives < 0.05!
     n_out = y_all.shape[1]
     ro_pos_w = torch.tensor(
-        [1.6] * 5 + [1.8] * 5 + [1.8] * 5 + [1.6] * 5 + [2.0] * 5 + [1.0] * 5,
+        [1.5] * 5 + [1.7] * 5 + [2.4] * 5 + [2.2] * 5 + [2.4] * 5 + [1.0] * 5,
         device=device,
     )
     readout = nn.Linear(f_lif.shape[1], n_out).to(device)
@@ -259,20 +259,28 @@ def export_rate_matched_weights(
     with torch.no_grad():
         val_pred = torch.sigmoid(readout(f_va)).cpu().numpy()
         val_true = y_va.cpu().numpy()
-        mae_enemy = float(np.mean(np.abs(val_pred[:, 0:5] - val_true[:, 0:5])))
-        mae_med = float(np.mean(np.abs(val_pred[:, 5:10] - val_true[:, 5:10])))
-        mae_key = float(np.mean(np.abs(val_pred[:, 10:15] - val_true[:, 10:15])))
-        mae_door = float(np.mean(np.abs(val_pred[:, 15:20] - val_true[:, 15:20])))
-        mae_exit = float(np.mean(np.abs(val_pred[:, 20:25] - val_true[:, 20:25])))
+
+        def _cls_stats(lo: int, hi: int) -> tuple[float, float, float]:
+            vp, vt = val_pred[:, lo:hi], val_true[:, lo:hi]
+            mae = float(np.mean(np.abs(vp - vt)))
+            neg = vp[vt < 0.05]
+            pos = vp[vt > 0.25]
+            return mae, (float(np.mean(neg)) if neg.size else 0.0), (float(np.mean(pos)) if pos.size else 0.0)
+
+        mae_enemy, en_neg, en_pos = _cls_stats(0, 5)
+        mae_med, med_neg, med_pos = _cls_stats(5, 10)
+        mae_key, key_neg, key_pos = _cls_stats(10, 15)
+        mae_door, door_neg, door_pos = _cls_stats(15, 20)
+        mae_exit, ex_neg, ex_pos = _cls_stats(20, 25)
         mae_wall = float(np.mean(np.abs(val_pred[:, 25:30] - val_true[:, 25:30])))
-        # Also print precision/recall diagnostic on fovea enemy channel!
-        en_neg = val_pred[:, 0:5][val_true[:, 0:5] < 0.05]
-        en_pos = val_pred[:, 0:5][val_true[:, 0:5] > 0.30]
-        neg_mean = float(np.mean(en_neg)) if en_neg.size > 0 else 0.0
-        pos_mean = float(np.mean(en_pos)) if en_pos.size > 0 else 0.0
         print(
-            f"  [LIF-Calibrated 30-ch Foveated Val MAE] enemy={mae_enemy:.3f} (neg={neg_mean:.3f}, pos={pos_mean:.3f}), "
-            f"med={mae_med:.3f}, key={mae_key:.3f}, door={mae_door:.3f}, exit={mae_exit:.3f}, wall={mae_wall:.3f}"
+            f"  [LIF-Calibrated 30-ch Val] "
+            f"enemy={mae_enemy:.3f}(neg={en_neg:.3f},pos={en_pos:.3f}) "
+            f"med={mae_med:.3f}(pos={med_pos:.3f}) "
+            f"key={mae_key:.3f}(pos={key_pos:.3f}) "
+            f"door={mae_door:.3f}(neg={door_neg:.3f},pos={door_pos:.3f}) "
+            f"exit={mae_exit:.3f}(neg={ex_neg:.3f},pos={ex_pos:.3f}) "
+            f"wall={mae_wall:.3f}"
         )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -355,50 +363,86 @@ def collect_dataset(
         prev = to_chw_u8(st.rgb)
         turn_dir = 1.0
         wad_landmarks = getattr(getattr(env, "wad_teacher", None), "landmarks", None)
-        exit_landmarks = [(lm[0], lm[1]) for lm in wad_landmarks if lm[3]] if wad_landmarks else []
-        door_landmarks = [(lm[0], lm[1]) for lm in wad_landmarks if not lm[3]] if wad_landmarks else []
-        enemy_objs: list[tuple[float, float]] = []
-        pickup_objs: list[tuple[float, float]] = []
-        if st.gt_objects:
-            for oname, ox, oy in st.gt_objects:
-                if oname in VizDoomEnv.ENEMY_NAMES:
-                    enemy_objs.append((ox, oy))
-                elif oname in VizDoomEnv.MEDKIT_ARMOR_NAMES or oname in VizDoomEnv.AMMO_KEY_NAMES:
-                    pickup_objs.append((ox, oy))
+        # (mx, my, nx, ny, is_two_sided)
+        exit_landmarks = [(lm[0], lm[1], lm[4], lm[5], lm[6]) for lm in wad_landmarks if lm[3]] if wad_landmarks else []
+        door_landmarks = [(lm[0], lm[1], lm[4], lm[5], lm[6]) for lm in wad_landmarks if not lm[3]] if wad_landmarks else []
+        KEYCARD_NAMES = {"BlueCard", "RedCard", "YellowCard", "BlueSkull", "RedSkull", "YellowSkull"}
 
-        has_warps = bool(wad_landmarks or enemy_objs or pickup_objs) and hasattr(env, "game")
-        warp_start_i = int(count * 0.35) if has_warps else count + 1
+        def _live_pools(cur_st):
+            enemies: list[tuple[float, float]] = []
+            keycards: list[tuple[float, float]] = []
+            pickups: list[tuple[float, float]] = []
+            if cur_st.gt_objects:
+                for oname, ox, oy in cur_st.gt_objects:
+                    if oname.startswith("Dead") or oname.startswith("Gib"):
+                        continue
+                    if oname in VizDoomEnv.ENEMY_NAMES:
+                        enemies.append((ox, oy))
+                    elif oname in KEYCARD_NAMES:
+                        keycards.append((ox, oy))
+                    elif oname in VizDoomEnv.MEDKIT_ARMOR_NAMES or oname in VizDoomEnv.AMMO_KEY_NAMES:
+                        pickups.append((ox, oy))
+            return enemies, keycards, pickups
+
+        enemy_objs, keycard_objs, pickup_objs = _live_pools(st)
+        has_warps = bool(wad_landmarks or enemy_objs or keycard_objs or pickup_objs) and hasattr(env, "game")
+        warp_start_i = int(count * 0.30) if has_warps else count + 1
         warp_target: tuple[float, float] | None = None
         if has_warps:
-            env.game.send_game_command("iddqd")
+            env.game.send_game_command("god")
 
         for step_i in range(count):
-            if has_warps and step_i >= warp_start_i and (step_i - warp_start_i) % 14 == 0:
+            if has_warps and step_i >= warp_start_i and (step_i - warp_start_i) % 12 == 0:
+                enemy_objs, keycard_objs, pickup_objs = _live_pools(st)
                 r = float(rng.random())
-                if r < 0.48 and enemy_objs:
-                    pool, d_lo, d_hi = enemy_objs, 75.0, 190.0
+                # Choose category & target channel slice (lo, hi) for visibility verification
+                cat = "door"
+                if r < 0.42 and enemy_objs:
+                    cat, ch_lo, ch_hi = "enemy", 0, 5
+                elif r < 0.56 and keycard_objs:
+                    cat, ch_lo, ch_hi = "key", 10, 15
                 elif r < 0.68 and pickup_objs:
-                    pool, d_lo, d_hi = pickup_objs, 55.0, 140.0
-                elif r < 0.88 and door_landmarks:
-                    pool, d_lo, d_hi = door_landmarks, 56.0, 115.0
+                    cat, ch_lo, ch_hi = "pickup", 5, 15
+                elif r < 0.86 and door_landmarks:
+                    cat, ch_lo, ch_hi = "door", 15, 20
                 elif exit_landmarks:
-                    pool, d_lo, d_hi = exit_landmarks, 52.0, 105.0
+                    cat, ch_lo, ch_hi = "exit", 20, 25
+                elif enemy_objs:
+                    cat, ch_lo, ch_hi = "enemy", 0, 5
                 else:
-                    pool, d_lo, d_hi = (door_landmarks or enemy_objs or pickup_objs), 60.0, 130.0
-                if pool:
-                    lm_x, lm_y = pool[int(rng.integers(0, len(pool)))]
+                    cat, ch_lo, ch_hi = "door", 15, 20
+
+                # Try up to 4 warp placements around chosen target so we land on the visible front side!
+                for _attempt in range(4):
+                    if cat in ("door", "exit"):
+                        pool_lm = exit_landmarks if cat == "exit" else door_landmarks
+                        if not pool_lm:
+                            break
+                        lm_x, lm_y, nx, ny, two_s = pool_lm[int(rng.integers(0, len(pool_lm)))]
+                        side = (1.0 if rng.random() < 0.5 else -1.0) if two_s else 1.0
+                        base_ang = math.atan2(side * ny, side * nx)
+                        if cat == "exit":
+                            ang_off = base_ang + float(rng.uniform(-0.55, 0.55))
+                            dist_off = float(rng.uniform(34.0, 76.0))
+                        else:
+                            ang_off = base_ang + float(rng.uniform(-0.80, 0.80))
+                            dist_off = float(rng.uniform(42.0, 125.0))
+                    else:
+                        pool_obj = enemy_objs if cat == "enemy" else (keycard_objs if cat == "key" else pickup_objs)
+                        if not pool_obj:
+                            break
+                        lm_x, lm_y = pool_obj[int(rng.integers(0, len(pool_obj)))]
+                        ang_off = float(rng.uniform(0.0, 2.0 * math.pi))
+                        d_lo, d_hi = (75.0, 210.0) if cat == "enemy" else (48.0, 130.0)
+                        dist_off = float(rng.uniform(d_lo, d_hi))
                     warp_target = (lm_x, lm_y)
-                    ang_off = float(rng.uniform(0.0, 2.0 * math.pi))
-                    dist_off = float(rng.uniform(d_lo, d_hi))
                     wx = int(round(lm_x + math.cos(ang_off) * dist_off))
                     wy = int(round(lm_y + math.sin(ang_off) * dist_off))
                     env.game.send_game_command(f"warp {wx} {wy}")
                     st = env.step(0.0, 0.0, 0.0, False, False)
-                    # Orient camera toward the warped target ± 36° so every foveated column sees real sprites/doors!
                     tgt_deg = math.degrees(math.atan2(lm_y - st.y, lm_x - st.x))
-                    sweep_off = float(rng.uniform(-38.0, 38.0))
+                    sweep_off = float(rng.uniform(-32.0, 32.0))
                     err_deg = ((tgt_deg + sweep_off - st.angle_deg + 180.0) % 360.0) - 180.0
-                    # Rotate in bounded 18° increments to face target cleanly
                     for _ in range(int(abs(err_deg) // 16) + 1):
                         step_ang = float(np.clip(err_deg, -18.0, 18.0))
                         st = env.step(0.0, 0.0, step_ang, False, False)
@@ -406,11 +450,13 @@ def collect_dataset(
                         if abs(err_deg) < 2.0 or st.done:
                             break
                     prev = to_chw_u8(st.rgb)
+                    if st.gt_saliency is not None and float(np.max(st.gt_saliency[ch_lo:ch_hi])) > 0.20:
+                        break
 
             if st.done:
                 st = env.reset()
                 if has_warps:
-                    env.game.send_game_command("iddqd")
+                    env.game.send_game_command("god")
                 prev = to_chw_u8(st.rgb)
             cur = to_chw_u8(st.rgb)
             rgbs[write_idx] = cur
@@ -432,30 +478,36 @@ def collect_dataset(
 
             use_now = False
             if has_warps and step_i >= warp_start_i and warp_target is not None:
-                # Sweep smoothly back-and-forth across the target's ±40° FOV so all 5 foveated columns see it!
-                phase = (step_i - warp_start_i) % 14
-                fwd = 0.25 if phase < 4 else 0.0
-                turn = 7.5 if phase < 7 else -7.5
-            elif (door_any > 0.35 or exit_any > 0.30) and rng.random() < 0.60:
+                # Sweep smoothly back-and-forth across the target's ±35° FOV so all 5 foveated columns see it!
+                phase = (step_i - warp_start_i) % 12
+                fwd = 0.0
+                turn = 7.0 if phase < 6 else -7.0
+            elif (door_any > 0.35 or exit_any > 0.30) and rng.random() < 0.55:
                 fwd = 0.8
                 turn = 8.0 * float((gt[15] + gt[16]) - (gt[18] + gt[19]))
-                use_now = (step_i % 2) == 0
+                use_now = (step_i % 30) == 0
             elif wall_c > 0.55:
                 fwd = float(rng.uniform(-0.1, 0.25))
                 turn = 11.0 if wall_l < wall_r else -11.0
                 if rng.random() < 0.25:
                     turn = turn_dir * 13.0
-                use_now = (step_i % 3) == 0
+                use_now = (step_i % 35) == 0
             else:
                 fwd = float(rng.uniform(0.45, 1.0))
                 turn = float(rng.uniform(-9.0, 9.0)) + 4.5 * (wall_r - wall_l)
 
+            # On full WADs: fire ONLY when NO enemy is visible (`gt[0:5] < 0.05`) so live monsters stay alive
+            # AND the Visual Cortex learns to ignore Doomguy's own pistol/shotgun muzzle flash (`enemy = 0.0`)!
+            if is_full_wad:
+                do_attack = bool(float(np.max(gt[0:5])) < 0.05 and rng.random() < 0.18)
+            else:
+                do_attack = bool(gt[2] > 0.35 or rng.random() < 0.06)
             for sub_i in range(2):
                 st = env.step(
                     move_forward=fwd,
-                    strafe=float(rng.uniform(-0.4, 0.4)),
+                    strafe=float(rng.uniform(-0.4, 0.4)) if not (has_warps and step_i >= warp_start_i) else 0.0,
                     turn_delta_deg=turn,
-                    attack=bool(gt[2] > 0.35 or rng.random() < 0.06),
+                    attack=do_attack,
                     use_action=bool(use_now and sub_i == 0),
                 )
                 if st.done:

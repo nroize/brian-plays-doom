@@ -1,13 +1,18 @@
-"""Offline DOOM WAD geometry teacher for Visual Cortex supervision (`DSWGT004`).
+"""Offline DOOM WAD geometry teacher for 9-column x 10-class Visual Cortex supervision (`DSWGT006`).
 
-Parses standard DOOM `IWAD`/`PWAD` `VERTEXES` and `LINEDEFS` lumps for a given map
-(`E1M1`, `MAP01`, etc.) to identify 2-D segments corresponding to **physically pressable**
-interactive doors, locked doors, switches (`door_switch[5]`), and level exits (`exit_goal[5]`).
-Excludes invisible walk-over floor trigger linedefs so the Visual Cortex only learns real
-visible doors, switches, and exit buttons!
+Parses standard DOOM `IWAD`/`PWAD` `VERTEXES` and `LINEDEFS` lumps for any map (`E1M1`..`E1M8`,
+`MAP01`..`MAP32`) to identify 2-D segments corresponding to **physically pressable** interactive
+features across 4 distinct semantic classes:
+  - `door`        : unlocked sliding doors (`DR`/`D1`: specials 1, 31, 117, 118)
+  - `locked_door` : keycard/skull-locked doors (specials 26, 27, 28, 32, 33, 34, 99, 133, 135, 137)
+  - `switch`      : wall switches & pressable lifts (`S1`/`SR`)
+  - `exit`        : level exit switches & walkovers (specials 11, 51, 52, 124)
+
+Excludes invisible walk-over floor triggers (`W1`/`WR`) so Visual Cortex only learns real visible
+interactive geometry!
 
 STRICT BIOLOGICAL PURITY BOUNDARY:
-  Used ONLY offline during supervised Visual Cortex dataset collection (`vision_train.py`).
+  Used ONLY offline during dataset collection (`spaun_vision_train.py`).
   NEVER loaded or called during live gameplay or evaluation (100% pure RGB at runtime).
 """
 
@@ -15,47 +20,46 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 import struct
 from typing import Optional
 import numpy as np
 
 
-# ONLY physically visible, player-pressable doors (`D1`/`DR`) and wall switches (`S1`/`SR`)!
-# Excludes invisible walk-over triggers (`W1`/`WR`: 2, 19, 88, 90, 97, 120, etc.)
-DOOR_AND_SWITCH_SPECIALS: frozenset[int] = frozenset(
+# 4 distinct physically visible interactive linedef categories
+UNLOCKED_DOOR_SPECIALS: frozenset[int] = frozenset({1, 31, 117, 118})
+LOCKED_DOOR_SPECIALS: frozenset[int] = frozenset({26, 27, 28, 32, 33, 34, 99, 133, 135, 137})
+SWITCH_SPECIALS: frozenset[int] = frozenset(
     {
-        # Direct doors (DR / D1 / locked / blazing)
-        1, 26, 27, 28, 31, 32, 33, 34, 99, 117, 118, 133, 135, 137,
-        # Wall switches (S1 / SR)
         7, 14, 15, 18, 20, 21, 23, 29, 41, 42, 49, 50, 61, 62, 63, 64, 65, 66,
         67, 68, 69, 70, 71, 101, 102, 103, 111, 112, 113, 114, 115, 116, 122,
         123, 127, 131, 132, 138, 139, 140,
     }
 )
-
-# Level exit switches & exit walkovers
 EXIT_SPECIALS: frozenset[int] = frozenset({11, 51, 52, 124})
+DOOR_AND_SWITCH_SPECIALS: frozenset[int] = (
+    UNLOCKED_DOOR_SPECIALS | LOCKED_DOOR_SPECIALS | SWITCH_SPECIALS
+)
 
-# Foveated 5-column horizontal boundaries in normalized screen x in [0, 1]:
-#   0: far_L   [0.00, 0.24)  (-45°..-24°)
-#   1: near_L  [0.24, 0.43)  (-24°.. -6°)
-#   2: fovea   [0.43, 0.57)  ( -6°.. +6° — crosshair lock!)
-#   3: near_R  [0.57, 0.76)  ( +6°..+24°)
-#   4: far_R   [0.76, 1.00]  (+24°..+45°)
-FOVEA_EDGES: tuple[float, ...] = (0.0, 0.24, 0.43, 0.57, 0.76, 1.0)
+# 9 foveated horizontal boundaries in normalized screen x in [0, 1] matching Rust `FOVEA_EDGES_9`:
+#   0: [0.000, 0.140)   1: [0.140, 0.270)   2: [0.270, 0.380)   3: [0.380, 0.455)
+#   4: [0.455, 0.545)  (±4° crosshair fovea!)
+#   5: [0.545, 0.620)   6: [0.620, 0.730)   7: [0.730, 0.860)   8: [0.860, 1.000]
+NUM_FOVEA_ZONES: int = 9
+FOVEA_CENTER: int = 4
+FOVEA_EDGES: tuple[float, ...] = (
+    0.00, 0.14, 0.27, 0.38, 0.455, 0.545, 0.62, 0.73, 0.86, 1.00,
+)
+
+_MAP_MARKER_RE = re.compile(r"^(E\dM\d|MAP\d\d)$")
 
 
 def foveated_zone_from_u(u: float) -> int:
-    """Map normalized screen x `u in [0, 1]` to foveated column index `0..4`."""
-    if u < 0.24:
-        return 0
-    if u < 0.43:
-        return 1
-    if u < 0.57:
-        return 2
-    if u < 0.76:
-        return 3
-    return 4
+    """Map normalized screen x `u in [0, 1]` to 9-column foveated index `0..8`."""
+    for z in range(NUM_FOVEA_ZONES - 1):
+        if u < FOVEA_EDGES[z + 1]:
+            return z
+    return NUM_FOVEA_ZONES - 1
 
 
 def _segments_intersect(
@@ -78,14 +82,17 @@ def _segments_intersect(
 
 
 class WadGeometryTeacher:
-    """Offline projector from physical WAD door/switch/exit linedefs into 5-col foveated saliency."""
+    """Offline projector from physical WAD doors, locked doors, switches & exits into 9-col saliency."""
 
     def __init__(self, wad_path: Path | str, map_name: str):
         self.wad_path = Path(wad_path)
         self.map_name = map_name.upper()
         self.solid_walls: list[tuple[float, float, float, float]] = []
-        # (mx, my, half_len, is_exit)
-        self.landmarks: list[tuple[float, float, float, bool]] = []
+        # (ax, ay, bx, by, mx, my, half_len, kind, nx, ny, is_two_sided)
+        # where kind in {"door", "locked_door", "switch", "exit"}
+        self.landmarks: list[
+            tuple[float, float, float, float, float, float, float, str, float, float, bool]
+        ] = []
         self._parse()
 
     def _parse(self) -> None:
@@ -115,6 +122,8 @@ class WadGeometryTeacher:
         verts: list[tuple[float, float]] = []
         linedefs: list[tuple[int, int, int, int]] = []
         for nm, fpos, fsize in lumps[map_idx + 1 : min(len(lumps), map_idx + 14)]:
+            if _MAP_MARKER_RE.match(nm):
+                break
             if nm == "VERTEXES":
                 for k in range(0, fsize - 3, 4):
                     vx, vy = struct.unpack_from("<hh", data, fpos + k)
@@ -123,7 +132,7 @@ class WadGeometryTeacher:
                 for k in range(0, fsize - 13, 14):
                     v1, v2, _flags, special, _tag, _s1, s2 = struct.unpack_from("<HHHHHHH", data, fpos + k)
                     linedefs.append((v1, v2, special, s2))
-            elif nm in ("E1M2", "MAP02") or (len(verts) > 0 and len(linedefs) > 0 and nm == "BLOCKMAP"):
+            elif len(verts) > 0 and len(linedefs) > 0 and nm == "BLOCKMAP":
                 break
 
         for v1, v2, special, s2 in linedefs:
@@ -133,11 +142,38 @@ class WadGeometryTeacher:
             bx, by = verts[v2]
             if s2 == 0xFFFF:
                 self.solid_walls.append((ax, ay, bx, by))
-            if special in EXIT_SPECIALS or special in DOOR_AND_SWITCH_SPECIALS:
-                mx = 0.5 * (ax + bx)
-                my = 0.5 * (ay + by)
-                half_len = 0.5 * math.hypot(bx - ax, by - ay)
-                self.landmarks.append((mx, my, half_len, special in EXIT_SPECIALS))
+
+            if special in EXIT_SPECIALS:
+                kind = "exit"
+            elif special in LOCKED_DOOR_SPECIALS:
+                kind = "locked_door"
+            elif special in UNLOCKED_DOOR_SPECIALS:
+                kind = "door"
+            elif special in SWITCH_SPECIALS:
+                kind = "switch"
+            else:
+                continue
+
+            mx = 0.5 * (ax + bx)
+            my = 0.5 * (ay + by)
+            seg_len = math.hypot(bx - ax, by - ay)
+            half_len = 0.5 * seg_len
+            if seg_len > 1e-4:
+                # DOOM front side is always the right-hand normal of v1 -> v2
+                nx = (by - ay) / seg_len
+                ny = -(bx - ax) / seg_len
+            else:
+                nx, ny = 1.0, 0.0
+            is_two_sided = s2 != 0xFFFF
+            self.landmarks.append((ax, ay, bx, by, mx, my, half_len, kind, nx, ny, is_two_sided))
+
+    def landmarks_by_kind(self, kind: str) -> list[tuple[float, float, float, float, bool]]:
+        """Return `(mx, my, nx, ny, is_two_sided)` tuples for a given semantic landmark kind."""
+        return [
+            (lm[4], lm[5], lm[8], lm[9], lm[10])
+            for lm in self.landmarks
+            if lm[7] == kind
+        ]
 
     def _has_line_of_sight(self, x0: float, y0: float, x1: float, y1: float) -> bool:
         dx = x1 - x0
@@ -165,13 +201,15 @@ class WadGeometryTeacher:
         y: float,
         angle_deg: float,
         depth_buffer: Optional[np.ndarray] = None,
-        max_dist: float = 250.0,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Project nearby visible physical doors/switches and exits into 5-col foveated saliency `[0, 1]`."""
-        door_s = np.zeros(5, dtype=np.float32)
-        exit_s = np.zeros(5, dtype=np.float32)
+        max_dist: float = 280.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Project visible doors, locked doors, switches & exits into 4 x 9-col saliency arrays."""
+        door_s = np.zeros(NUM_FOVEA_ZONES, dtype=np.float32)
+        locked_s = np.zeros(NUM_FOVEA_ZONES, dtype=np.float32)
+        switch_s = np.zeros(NUM_FOVEA_ZONES, dtype=np.float32)
+        exit_s = np.zeros(NUM_FOVEA_ZONES, dtype=np.float32)
         if not self.landmarks:
-            return door_s, exit_s
+            return door_s, locked_s, switch_s, exit_s
 
         rad = math.radians(angle_deg)
         fov_half = math.radians(45.0)
@@ -179,40 +217,66 @@ class WadGeometryTeacher:
         if has_depth:
             dh, dw = depth_buffer.shape
             y0, y1 = int(dh * 0.25), int(dh * 0.65)
+            ym0, ym1 = int(dh * 0.35), int(dh * 0.60)
 
-        for mx, my, half_len, is_exit in self.landmarks:
-            dx = mx - x
-            dy = my - y
-            dist = math.hypot(dx, dy)
-            limit = 340.0 if is_exit else max_dist
-            if dist < 10.0 or dist > limit:
+        for ax, ay, bx, by, mx, my, half_len, kind, nx, ny, is_two_sided in self.landmarks:
+            dx_m = mx - x
+            dy_m = my - y
+            dist_m = math.hypot(dx_m, dy_m)
+            limit = 400.0 if kind == "exit" else (320.0 if kind == "locked_door" else max_dist)
+            if dist_m < 8.0 or dist_m > limit + half_len:
                 continue
-            bearing = math.atan2(dy, dx) - rad
-            rel = (bearing + math.pi) % (2.0 * math.pi) - math.pi
-            if abs(rel) > fov_half:
-                continue
-            if not self._has_line_of_sight(x, y, mx, my):
+            # For 1-sided switches/exits, only visible from front normal side
+            if not is_two_sided and ((-dx_m) * nx + (-dy_m) * ny <= 0.0):
                 continue
 
-            u = 0.5 - (math.tan(rel) / math.tan(fov_half)) * 0.5
-            if u < 0.0 or u > 1.0:
-                continue
-
-            if has_depth:
-                col = min(dw - 1, max(0, int(u * dw)))
-                c_lo = max(0, col - 4)
-                c_hi = min(dw, col + 5)
-                col_depth = float(np.percentile(depth_buffer[y0:y1, c_lo:c_hi], 60))
-                if col_depth * 7.5 + 48.0 < dist:
+            # Sample 3 points along wide doors (`t = 0.25, 0.50, 0.75`) so wide doors span
+            # all occupied foveated columns cleanly!
+            ts = (0.25, 0.50, 0.75) if half_len >= 28.0 else (0.50,)
+            for t in ts:
+                px = ax + t * (bx - ax)
+                py = ay + t * (by - ay)
+                dx = px - x
+                dy = py - y
+                dist = math.hypot(dx, dy)
+                if dist < 8.0 or dist > limit:
+                    continue
+                bearing = math.atan2(dy, dx) - rad
+                rel = (bearing + math.pi) % (2.0 * math.pi) - math.pi
+                if abs(rel) > fov_half:
+                    continue
+                if not self._has_line_of_sight(x, y, px, py):
                     continue
 
-            zone = foveated_zone_from_u(u)
-            prox = math.exp(-dist / 160.0)
-            width_boost = min(0.20, half_len / 128.0)
-            strength = float(np.clip(0.25 + 0.80 * prox + width_boost, 0.25, 1.0))
-            if is_exit:
-                exit_s[zone] = max(exit_s[zone], strength)
-            else:
-                door_s[zone] = max(door_s[zone], strength)
+                u = 0.5 - (math.tan(rel) / math.tan(fov_half)) * 0.5
+                if u < 0.0 or u > 1.0:
+                    continue
 
-        return door_s, exit_s
+                if has_depth:
+                    col = min(dw - 1, max(0, int(u * dw)))
+                    c_lo = max(0, col - 3)
+                    c_hi = min(dw, col + 4)
+                    col_depth = float(np.percentile(depth_buffer[y0:y1, c_lo:c_hi], 60))
+                    if col_depth * 8.5 + 48.0 < dist:
+                        continue
+                    # For 2-sided sliding doors (unlocked or locked): if center band sees straight
+                    # through into a far room behind the linedef, the door is ALREADY OPEN!
+                    if is_two_sided and kind in ("door", "locked_door"):
+                        mid_depth = float(np.percentile(depth_buffer[ym0:ym1, c_lo:c_hi], 50))
+                        if mid_depth * 7.5 > dist + 95.0:
+                            continue
+
+                zone = foveated_zone_from_u(u)
+                prox = math.exp(-dist / 165.0)
+                width_boost = min(0.18, half_len / 128.0)
+                strength = float(np.clip(0.32 + 0.76 * prox + width_boost, 0.32, 1.0))
+                if kind == "exit":
+                    exit_s[zone] = max(exit_s[zone], strength)
+                elif kind == "locked_door":
+                    locked_s[zone] = max(locked_s[zone], strength)
+                elif kind == "switch":
+                    switch_s[zone] = max(switch_s[zone], strength)
+                else:
+                    door_s[zone] = max(door_s[zone], strength)
+
+        return door_s, locked_s, switch_s, exit_s
