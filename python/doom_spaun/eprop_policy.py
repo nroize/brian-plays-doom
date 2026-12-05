@@ -486,39 +486,45 @@ class EpropActorCritic:
                 c1_lif.add_(psi_lif, alpha=self.c1_alphas[s])
                 c2_lif.add_(psi_lif, alpha=self.c2_alphas[s])
 
-                # 2. Recurrent eligibility `e_bar_rec` (all 768 rows, rank-1 for LIF, ALIF uses eps_a_rec)
+                # 2. Recurrent eligibility `e_bar_rec` (fused in-place `addcmul_`, zero temporary mallocs!)
                 self.e_bar_rec.mul_(kappa)
-                self.e_bar_rec[:, :n_lif, :].add_(
-                    psi_lif.unsqueeze(2) * self.eps_v_rec.unsqueeze(1), alpha=one_m_k
+                self.e_bar_rec[:, :n_lif, :].addcmul_(
+                    psi_lif.unsqueeze(2), self.eps_v_rec.unsqueeze(1), value=one_m_k
                 )
 
-                # 3. ALIF-only adaptation & local eligibility (`n_alif` rows only — R2-5!)
+                # 3. ALIF-only adaptation & local eligibility (`n_alif` rows only — R2-5, zero temp buffers!)
                 if n_alif > 0:
                     psi_a = psi[:, n_lif:]  # [B, n_alif]
-                    rho_eff = self.rho_alif.unsqueeze(0) - psi_a * beta_a  # [B, n_alif]
+                    psi_a_u = psi_a.unsqueeze(2)  # [B, n_alif, 1]
+                    rho_eff_u = (self.rho_alif.unsqueeze(0) - psi_a * beta_a).unsqueeze(2)
 
-                    # Local instantaneous eligibility e_ji^s = psi_j^s * (eps_v_i^s - beta * eps_a_ji^{s-1})
-                    # Input ALIF
-                    e_inst_in = psi_a.unsqueeze(2) * (self.eps_v_in.unsqueeze(1) - beta_a * self.eps_a_in)
-                    self.e_bar_in[:, n_lif:, :].mul_(kappa).add_(e_inst_in, alpha=one_m_k)
-                    self.eps_a_in.mul_(rho_eff.unsqueeze(2)).add_(psi_a.unsqueeze(2) * self.eps_v_in.unsqueeze(1))
+                    # Input ALIF: e_bar = k*e_bar + (1-k)*psi*eps_v - (1-k)*beta*psi*eps_a
+                    e_bar_a_in = self.e_bar_in[:, n_lif:, :]
+                    e_bar_a_in.mul_(kappa)
+                    e_bar_a_in.addcmul_(psi_a_u, self.eps_v_in.unsqueeze(1), value=one_m_k)
+                    e_bar_a_in.addcmul_(psi_a_u, self.eps_a_in, value=-one_m_k * beta_a)
+                    self.eps_a_in.mul_(rho_eff_u).addcmul_(psi_a_u, self.eps_v_in.unsqueeze(1))
 
                     # Recurrent ALIF
-                    e_inst_rec = psi_a.unsqueeze(2) * (self.eps_v_rec.unsqueeze(1) - beta_a * self.eps_a_rec)
-                    self.e_bar_rec[:, n_lif:, :].add_(e_inst_rec, alpha=one_m_k)
-                    self.eps_a_rec.mul_(rho_eff.unsqueeze(2)).add_(psi_a.unsqueeze(2) * self.eps_v_rec.unsqueeze(1))
+                    e_bar_a_rec = self.e_bar_rec[:, n_lif:, :]
+                    e_bar_a_rec.addcmul_(psi_a_u, self.eps_v_rec.unsqueeze(1), value=one_m_k)
+                    e_bar_a_rec.addcmul_(psi_a_u, self.eps_a_rec, value=-one_m_k * beta_a)
+                    self.eps_a_rec.mul_(rho_eff_u).addcmul_(psi_a_u, self.eps_v_rec.unsqueeze(1))
 
                     # Bias ALIF
-                    e_inst_b = psi_a * (self.eps_v_bias.unsqueeze(1) - beta_a * self.eps_a_bias)
-                    self.e_bar_bias[:, n_lif:].mul_(kappa).add_(e_inst_b, alpha=one_m_k)
-                    self.eps_a_bias.mul_(rho_eff).add_(psi_a * self.eps_v_bias.unsqueeze(1))
+                    e_bar_a_b = self.e_bar_bias[:, n_lif:]
+                    e_bar_a_b.mul_(kappa)
+                    e_bar_a_b.addcmul_(psi_a, self.eps_v_bias.unsqueeze(1), value=one_m_k)
+                    e_bar_a_b.addcmul_(psi_a, self.eps_a_bias, value=-one_m_k * beta_a)
+                    self.eps_a_bias.mul_(rho_eff_u.squeeze(2)).addcmul_(psi_a, self.eps_v_bias.unsqueeze(1))
 
-        # Finalize exact rank-2 LIF input & bias `e_bar` ONCE after all 12 sub-steps!
+        # Finalize exact rank-2 LIF input & bias `e_bar` ONCE after all 12 sub-steps (in-place)!
         if update_traces:
-            self.e_bar_in[:, :n_lif, :].add_(
-                c1_lif.unsqueeze(2) * eps_v_in_start.unsqueeze(1) + c2_lif.unsqueeze(2) * x.unsqueeze(1)
-            )
-            self.e_bar_bias[:, :n_lif].add_(c1_lif * eps_v_bias_start.unsqueeze(1) + c2_lif)
+            e_bar_l_in = self.e_bar_in[:, :n_lif, :]
+            e_bar_l_in.addcmul_(c1_lif.unsqueeze(2), eps_v_in_start.unsqueeze(1))
+            e_bar_l_in.addcmul_(c2_lif.unsqueeze(2), x.unsqueeze(1))
+            e_bar_l_b = self.e_bar_bias[:, :n_lif]
+            e_bar_l_b.addcmul_(c1_lif, eps_v_bias_start.unsqueeze(1)).add_(c2_lif)
             # Enforce zero diagonal on recurrent eligibility (no self-connections)
             diag_idx = torch.arange(self.n_rec, device=self.device)
             self.e_bar_rec[:, diag_idx, diag_idx] = 0.0
@@ -597,19 +603,19 @@ class EpropActorCritic:
         gl_pi = self.cfg.gamma * self.cfg.lambda_pi
         gl_v = self.cfg.gamma * self.cfg.lambda_v
 
-        self.E_pi_in.mul_(gl_pi).add_(L_pi.unsqueeze(2) * self.e_bar_in)
-        self.E_pi_rec.mul_(gl_pi).add_(L_pi.unsqueeze(2) * self.e_bar_rec)
-        self.E_pi_bias.mul_(gl_pi).add_(L_pi * self.e_bar_bias)
+        self.E_pi_in.mul_(gl_pi).addcmul_(L_pi.unsqueeze(2), self.e_bar_in)
+        self.E_pi_rec.mul_(gl_pi).addcmul_(L_pi.unsqueeze(2), self.e_bar_rec)
+        self.E_pi_bias.mul_(gl_pi).addcmul_(L_pi, self.e_bar_bias)
 
-        self.E_V_in.mul_(gl_v).add_(L_V.unsqueeze(2) * self.e_bar_in)
-        self.E_V_rec.mul_(gl_v).add_(L_V.unsqueeze(2) * self.e_bar_rec)
-        self.E_V_bias.mul_(gl_v).add_(L_V * self.e_bar_bias)
+        self.E_V_in.mul_(gl_v).addcmul_(L_V.unsqueeze(2), self.e_bar_in)
+        self.E_V_rec.mul_(gl_v).addcmul_(L_V.unsqueeze(2), self.e_bar_rec)
+        self.E_V_bias.mul_(gl_v).addcmul_(L_V, self.e_bar_bias)
 
-        self.E_out_mu.mul_(gl_pi).add_(self.pending_g_mu.unsqueeze(2) * self.z_filt.unsqueeze(1))
+        self.E_out_mu.mul_(gl_pi).addcmul_(self.pending_g_mu.unsqueeze(2), self.z_filt.unsqueeze(1))
         self.E_out_b_mu.mul_(gl_pi).add_(self.pending_g_mu)
         self.E_out_log_std.mul_(gl_pi).add_(self.pending_g_log_std)
 
-        self.E_out_disc.mul_(gl_pi).add_(self.pending_g_disc.unsqueeze(2) * self.z_filt.unsqueeze(1))
+        self.E_out_disc.mul_(gl_pi).addcmul_(self.pending_g_disc.unsqueeze(2), self.z_filt.unsqueeze(1))
         self.E_out_b_disc.mul_(gl_pi).add_(self.pending_g_disc)
 
         self.E_out_critic.mul_(gl_v).add_(self.z_filt)
@@ -690,9 +696,10 @@ class EpropActorCritic:
             g_w_disc = torch.zeros_like(self.w_actor_disc)
             g_b_disc = torch.zeros_like(self.b_actor_disc)
 
-            # Hidden weights receive Critic + firing-rate homeostasis ONLY during Critic warmup
-            g_w_in = torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_in) * inv_b
-            g_w_rec = torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_rec) * inv_b
+            # Hidden weights receive Critic + firing-rate homeostasis ONLY during Critic warmup (BLAS SGEMV!)
+            dv_row = (c_v * inv_b) * delta_v.unsqueeze(0)
+            g_w_in = (dv_row @ self.E_V_in.view(self.B, -1)).view(self.n_rec, self.d_in)
+            g_w_rec = (dv_row @ self.E_V_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
             g_b_rec = (c_v * delta_v.unsqueeze(1) * self.E_V_bias).sum(dim=0) * inv_b
         else:
             # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1`!)
@@ -713,16 +720,19 @@ class EpropActorCritic:
             w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
             L_ent = self.pending_ent_disc @ w_disc_fb  # [B, N_rec]
 
+            dpi_row = inv_b * delta_pi.unsqueeze(0)
+            dv_row = (c_v * inv_b) * delta_v.unsqueeze(0)
             g_w_in = (
-                torch.einsum("b,bji->ji", delta_pi, self.E_pi_in)
-                + torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_in)
-                + c_h * torch.einsum("bj,bji->ji", L_ent, self.e_bar_in)
-            ) * inv_b
+                (dpi_row @ self.E_pi_in.view(self.B, -1)).view(self.n_rec, self.d_in)
+                + (dv_row @ self.E_V_in.view(self.B, -1)).view(self.n_rec, self.d_in)
+            )
             g_w_rec = (
-                torch.einsum("b,bji->ji", delta_pi, self.E_pi_rec)
-                + torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_rec)
-                + c_h * torch.einsum("bj,bji->ji", L_ent, self.e_bar_rec)
-            ) * inv_b
+                (dpi_row @ self.E_pi_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
+                + (dv_row @ self.E_V_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
+            )
+            if c_h > 0.0:
+                g_w_in.add_(torch.einsum("bj,bji->ji", L_ent, self.e_bar_in), alpha=c_h * inv_b)
+                g_w_rec.add_(torch.einsum("bj,bji->ji", L_ent, self.e_bar_rec), alpha=c_h * inv_b)
             g_b_rec = (
                 (delta_pi.unsqueeze(1) * self.E_pi_bias).sum(dim=0)
                 + (c_v * delta_v.unsqueeze(1) * self.E_V_bias).sum(dim=0)
