@@ -361,6 +361,12 @@ class _SingleManagedEnv:
             g.set_episode_timeout(entry.episode_timeout_tics)
             g.set_episode_start_time(14)
             g.set_objects_info_enabled(True)
+        elif entry.kind == "weapon_switch_micro":
+            cfg_path = Path(vzd.scenarios_path) / "defend_the_center.cfg"
+            if not cfg_path.exists():
+                raise FileNotFoundError(f"ViZDoom scenario cfg not found: {cfg_path}")
+            g.load_config(str(cfg_path))
+            g.set_episode_timeout(entry.episode_timeout_tics)
         else:
             cfg_path = Path(vzd.scenarios_path) / f"{entry.name}.cfg"
             if not cfg_path.exists():
@@ -523,7 +529,22 @@ class _SingleManagedEnv:
         self.door_goal = None
 
         # Optional mid-level WAD warp spawn or door_switch_micro spawn
-        if self.cur_entry.kind == "door_switch_micro" and self.cur_entry.wad_path and self.cur_entry.doom_map:
+        if self.cur_entry.kind == "weapon_switch_micro":
+            # Spawn facing enemies in a simple arena with Fist (W1) selected + loaded Shotgun (W3) in inventory
+            # (take pistol so DOOM never auto-switches off Fist, and 1 pulse of SELECT_NEXT_WEAPON equips W3!)
+            self.game.send_game_command("sv_cheats 1")
+            self.game.send_game_command("give fist")
+            self.game.send_game_command("give shotgun")
+            self.game.send_game_command("give shellbox")
+            self.game.send_game_command("take pistol")
+            self.game.make_action([0.0] * 8, 2)
+            self.game.send_game_command("use fist")
+            for _ in range(26):
+                self.game.make_action([0.0] * 8, 1)
+                st_f = self.game.get_state()
+                if st_f is not None and int(round(float(st_f.game_variables[9]))) == 1:
+                    break
+        elif self.cur_entry.kind == "door_switch_micro" and self.cur_entry.wad_path and self.cur_entry.doom_map:
             sampler = self.samplers.get((self.cur_entry.wad_path, self.cur_entry.doom_map.upper()))
             if sampler is not None and sampler.door_anchors:
                 idx = int(self.rng.integers(0, len(sampler.door_anchors)))
@@ -1190,6 +1211,15 @@ def _bundled_wad(filename: str) -> str:
 
 def build_micro_pool(scenario: str, wad_path: Optional[str] = None) -> list[MapEntry]:
     sc = scenario.lower()
+    if sc == "weapon_switch_micro":
+        return [
+            MapEntry(
+                kind="weapon_switch_micro",
+                name="weapon_switch_micro",
+                episode_timeout_tics=1050,
+                use_native_reward=False,
+            )
+        ]
     if sc == "door_switch_micro":
         wad = wad_path if (wad_path and Path(wad_path).exists()) else _bundled_wad("freedoom1.wad")
         return [
