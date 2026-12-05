@@ -516,7 +516,7 @@ def train_eprop(args: argparse.Namespace) -> None:
 
             # 7. Phase 2 of online TD(lambda): broadcast step `t` dopamine TD update using step `t` traces!
             frac = float(step_i) / float(total_steps)
-            lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.85 + 0.15 if args.cosine_lr else 1.0
+            lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.92 + 0.08 if args.cosine_lr else 1.0
             freeze_actor = step_i <= warmup_steps
 
             # Compute unnormalized TD error for next step's positive-only M_salient beacon

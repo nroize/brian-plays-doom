@@ -715,8 +715,11 @@ class _SingleManagedEnv:
         elif finished and is_full_wad and (not died) and self.last_health > 0.0 and self.step_count < self.max_steps:
             level_completed = True
 
-        truncated = bool((finished or self.step_count >= self.max_steps) and (not died) and (not level_completed))
-        terminated = bool(died or level_completed or (finished and not truncated))
+        # Only genuine horizon timeouts are truncations; any early ViZDoom episode completion
+        # (monster killed in basic, vest reached in my_way_home/deadly_corridor, level exit, death) is terminal!
+        hit_timeout = self.step_count >= self.max_steps
+        truncated = bool(hit_timeout and (not died) and (not level_completed))
+        terminated = bool((died or level_completed or finished) and not truncated)
 
         reward_parts_slot.fill(0.0)
         if last_st is not None:
