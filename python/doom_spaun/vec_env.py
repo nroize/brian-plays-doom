@@ -358,6 +358,8 @@ class _SingleManagedEnv:
             g.set_doom_map(entry.doom_map)
             skill = int(self.rng.integers(entry.skill_min, entry.skill_max + 1))
             g.set_doom_skill(skill)
+            if entry.kind == "door_switch_micro":
+                g.add_game_args("-nomonsters")
             g.set_episode_timeout(entry.episode_timeout_tics)
             g.set_episode_start_time(14)
             g.set_objects_info_enabled(True)
