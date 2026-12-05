@@ -828,6 +828,15 @@ def _worker_main(
 ) -> None:
     _enable_linux_pdeathsig()
     init_ppid = os.getppid()
+    win_timer = False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            if ctypes.WinDLL("winmm").timeBeginPeriod(1) == 0:
+                win_timer = True
+        except Exception:
+            pass
 
     shms: dict[str, SharedMemory] = {}
     envs: list[_SingleManagedEnv] = []
@@ -922,6 +931,13 @@ def _worker_main(
             conn.close()
         except Exception:
             pass
+        if win_timer and sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.WinDLL("winmm").timeEndPeriod(1)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------

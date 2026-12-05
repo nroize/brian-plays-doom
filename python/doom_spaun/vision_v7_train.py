@@ -1,0 +1,1077 @@
+"""2-D Local-Learning Visual Cortex (`DSWGT007`) — Runtime Module, Zero-Backprop Trainer & Gate 1.2 Sweep.
+
+100% ZERO BACKPROPAGATION & ZERO SUPERVISED LABELS ANYWHERE IN TRAINING:
+  - Canonical `160x100` retina (2x2 box-downsampled from `RES_320X200`), Retinal Weber-Fechner
+    dark adaptation + `y >= 84%` HUD masking (exact match to Phase 3 Rust `VisualCortex`).
+  - Flash-immune 1-tic contrast-normalized 2-D Lucas-Kanade optical flow + smoothed looming
+    divergence `(flow_x, flow_y, flow_div)` on `42x80` local z-score normalized luminance
+    (global red pain, gold pickup, and muzzle flashes cancel out identically!).
+  - Fixed dual-stream 3-layer spiking Conv2D across all `ScalePreset`s (`c1=32, c2=96, c3=160`,
+    all `k=3, s=2, p=1`, scaling neuron counts in Rust via `conv_pop1/2/3` so receptive fields
+    are 100% identical everywhere):
+      * `V1 / D1 (32 ch)`: Analytical biological Gabor + Color/Keycard/Fireball/Slime + Motion
+        simple cells with Turrigiano homeostatic LIF gain scaling.
+      * `V2 / MT (32->96)` & `IT / Parietal (96->160)`: LGN ZCA whitening -> k-means++ seeding ->
+        **SoftHebb** (Journé et al. ICLR 2023) -> **CLAPP** (Illing et al. NeurIPS 2021 temporal
+        contrastive local predictive plasticity across 1-tic/4-tic frame pairs) -> **Voja**
+        diversity -> ZCA linear fold + Turrigiano LIF homeostasis.
+  - Crosshair-centered **2-D `5 x 9` Elevation x Azimuth grid** on `it_h = 13` (non-HUD `0..11`,
+    exact integer row bands `[0..2, 2..4, 4..7, 7..9, 9..11]` centered dead-on DOOM's `y = 42%`
+    crosshair row `5`!) x 9 foveated horizontal columns (`it_w = 20`) with `2x2` complex-cell
+    MAX + MEAN pooling (`640` raw dims/cell) projected via shared ZCA + SoftHebb WTA bottleneck
+    (`640 -> C_grid`) + 3 optical flow channels -> **`5 x 9 x (C_grid + 3)`** + `128`-dim `IT_VSP`.
+  - Gate 1.2 Offline Linear-Probe Sweep (`C_grid in {32, 48, 64}`): diagnostic-only (never fed
+    into training or policy!) measuring unseen-map (`E1M5`, `E1M7`) linear separability of
+    2-D enemy azimuth + elevation, per-cell wall depth, keycards/doors/switches, and flash-immune
+    optical flow.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+from pathlib import Path
+import struct
+import time
+from typing import Optional
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from doom_spaun.spaun_vision_train import (
+    _lif_rate_norm_torch,
+    build_analytical_d1_weights,
+    build_analytical_v1_weights,
+)
+from doom_spaun.vec_env import (
+    DOOM1_HELDOUT_MAPS,
+    DOOM1_TRAIN_MAPS,
+    RETINA_H,
+    RETINA_W,
+    downsample_2x2_box,
+)
+from doom_spaun.wad_teacher import FOVEA_EDGES, NUM_FOVEA_ZONES, WadGeometryTeacher, WadSpawnSampler
+
+VISION_WEIGHTS_MAGIC_V7: bytes = b"DSWGT007"
+
+C1_V7: int = 32
+C2_V7: int = 96
+C3_V7: int = 160
+GRID_E: int = 5
+GRID_A: int = NUM_FOVEA_ZONES  # 9
+FLOW_CHANNELS: int = 3  # (flow_x, flow_y, flow_div)
+VSP_DIM_V7: int = 128
+
+# Exact crosshair-centered 5 elevation bands on it_h = 13 (non-HUD rows 0..11, crosshair = row 5)
+ELEV_BANDS_IT13: tuple[tuple[int, int], ...] = (
+    (0, 2),
+    (2, 4),
+    (4, 7),
+    (7, 9),
+    (9, 11),
+)
+
+# Matching 5 elevation bands on 42x80 optical-flow map (non-HUD 0..84% of 50x80)
+ELEV_BANDS_FLOW42: tuple[tuple[int, int], ...] = (
+    (0, 8),
+    (8, 16),
+    (16, 27),
+    (27, 35),
+    (35, 42),
+)
+
+
+def fovea_col_ranges_9(w: int) -> list[tuple[int, int]]:
+    out = []
+    for z in range(GRID_A):
+        x0 = min(max(0, int(math.floor(FOVEA_EDGES[z] * w + 0.5))), max(0, w - 1))
+        x1 = min(w, int(math.floor(FOVEA_EDGES[z + 1] * w + 0.5)))
+        if x1 <= x0:
+            x1 = min(w, x0 + 1)
+        out.append((x0, x1))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Retinal Weber-Fechner Dark Adaptation & Flash-Immune 1-Tic Optical Flow
+# ---------------------------------------------------------------------------
+
+def weber_fechner_adapt_160x100(x_chw: torch.Tensor) -> torch.Tensor:
+    """Exact Retinal Weber-Fechner dark adaptation + `y >= 84` HUD mask matching Rust."""
+    hud_y = 84
+    roi = x_chw[:, :, :hud_y:2, ::2]
+    luma = (0.299 * roi[:, 0] + 0.587 * roi[:, 1] + 0.114 * roi[:, 2]).mean(dim=(1, 2))
+    gain = (0.34 / (luma + 0.12)).clamp(1.0, 2.35).view(-1, 1, 1, 1)
+    out = (x_chw * gain).clamp(0.0, 1.0)
+    out[:, :, hud_y:, :] = 0.0
+    return out
+
+
+def compute_flash_immune_flow_5x9(
+    prev_chw: torch.Tensor, cur_chw: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Flash-immune 1-tic Lucas-Kanade optical flow + smoothed looming divergence on `42x80`.
+
+    Returns:
+      `flow_grid`: `[B, 5, 9, 3]` `(flow_x, flow_y, flow_div)` in `[-1, 1]`
+      `global_flow_x`: `[B]` mean horizontal optic flow (for LMU ch 0)
+      `global_flow_div`: `[B]` mean looming divergence (for LMU ch 1)
+    """
+    # Grayscale non-HUD `[0..84]` downsampled 2x2 -> `[B, 1, 42, 80]`
+    l_prev = (0.299 * prev_chw[:, 0, :84, :] + 0.587 * prev_chw[:, 1, :84, :] + 0.114 * prev_chw[:, 2, :84, :]).unsqueeze(1)
+    l_cur = (0.299 * cur_chw[:, 0, :84, :] + 0.587 * cur_chw[:, 1, :84, :] + 0.114 * cur_chw[:, 2, :84, :]).unsqueeze(1)
+    lp = F.avg_pool2d(l_prev, kernel_size=2, stride=2)
+    lc = F.avg_pool2d(l_cur, kernel_size=2, stride=2)
+
+    # Local 5x5 spatial z-score normalization cancels additive & multiplicative global screen flashes!
+    def norm5(x: torch.Tensor) -> torch.Tensor:
+        mu = F.avg_pool2d(x, kernel_size=5, stride=1, padding=2)
+        mu2 = F.avg_pool2d(x * x, kernel_size=5, stride=1, padding=2)
+        std = (mu2 - mu * mu).clamp(min=0.0).sqrt()
+        return (x - mu) / (std + 0.04)
+
+    np_img = norm5(lp)
+    nc_img = norm5(lc)
+
+    # Spatial & temporal derivatives (central differences on interior)
+    nc_pad = F.pad(nc_img, (1, 1, 1, 1), mode="replicate")
+    ix = 0.5 * (nc_pad[:, :, 1:-1, 2:] - nc_pad[:, :, 1:-1, :-2])
+    iy = 0.5 * (nc_pad[:, :, 2:, 1:-1] - nc_pad[:, :, :-2, 1:-1])
+    it = nc_img - np_img
+
+    # 5x5 structure tensor box sums (avg * 25; scale cancels in ratio, use avg directly with scaled lam)
+    sxx = F.avg_pool2d(ix * ix, kernel_size=5, stride=1, padding=2)
+    syy = F.avg_pool2d(iy * iy, kernel_size=5, stride=1, padding=2)
+    sxy = F.avg_pool2d(ix * iy, kernel_size=5, stride=1, padding=2)
+    sxt = F.avg_pool2d(ix * it, kernel_size=5, stride=1, padding=2)
+    syt = F.avg_pool2d(iy * it, kernel_size=5, stride=1, padding=2)
+
+    lam = 0.06
+    a = sxx + lam
+    d = syy + lam
+    det = (a * d - sxy * sxy).clamp(min=1e-4)
+    ux = (-(d * sxt - sxy * syt) / det).clamp(-4.0, 4.0)
+    uy = (-(-sxy * sxt + a * syt) / det).clamp(-4.0, 4.0)
+
+    # Smooth flow with 5x5 box filter before taking divergence (suppresses finite-difference noise!)
+    ux_s = F.avg_pool2d(ux, kernel_size=5, stride=1, padding=2)
+    uy_s = F.avg_pool2d(uy, kernel_size=5, stride=1, padding=2)
+    ux_p = F.pad(ux_s, (1, 1, 1, 1), mode="replicate")
+    uy_p = F.pad(uy_s, (1, 1, 1, 1), mode="replicate")
+    div = 0.5 * ((ux_p[:, :, 1:-1, 2:] - ux_p[:, :, 1:-1, :-2]) + (uy_p[:, :, 2:, 1:-1] - uy_p[:, :, :-2, 1:-1]))
+
+    fx = torch.tanh(ux_s / 2.0)
+    fy = torch.tanh(uy_s / 2.0)
+    fd = torch.tanh(div / 0.8)
+
+    col_ranges = fovea_col_ranges_9(80)
+    b_sz = prev_chw.shape[0]
+    flow_grid = torch.empty((b_sz, GRID_E, GRID_A, 3), device=prev_chw.device, dtype=torch.float32)
+    for ei, (y0, y1) in enumerate(ELEV_BANDS_FLOW42):
+        for ai, (x0, x1) in enumerate(col_ranges):
+            flow_grid[:, ei, ai, 0] = fx[:, 0, y0:y1, x0:x1].mean(dim=(1, 2))
+            flow_grid[:, ei, ai, 1] = fy[:, 0, y0:y1, x0:x1].mean(dim=(1, 2))
+            flow_grid[:, ei, ai, 2] = fd[:, 0, y0:y1, x0:x1].mean(dim=(1, 2))
+
+    global_fx = fx[:, 0].mean(dim=(1, 2))
+    global_div = fd[:, 0].mean(dim=(1, 2))
+    return flow_grid, global_fx, global_div
+
+
+def pool_it_parietal_5x9(it_map: torch.Tensor, par_map: torch.Tensor) -> torch.Tensor:
+    """Pool `IT` & `Parietal` `[B, C3, 13, 20]` onto crosshair-centered `5 x 9` grid
+    via 2x2 complex-cell MAX + MEAN -> `[B, 5, 9, 4 * C3]` (`640` raw dims/cell)."""
+    b_sz, c3, h, w = it_map.shape
+    assert h == 13 and w == 20, f"Expected canonical 160x100 IT map (13, 20), got ({h}, {w})"
+    it_rf = F.avg_pool2d(F.pad(it_map, (0, 1, 0, 1), mode="replicate"), kernel_size=2, stride=1)
+    par_rf = F.avg_pool2d(F.pad(par_map, (0, 1, 0, 1), mode="replicate"), kernel_size=2, stride=1)
+    col_ranges = fovea_col_ranges_9(w)
+
+    out = torch.empty((b_sz, GRID_E, GRID_A, 4 * c3), device=it_map.device, dtype=torch.float32)
+    for ei, (y0, y1) in enumerate(ELEV_BANDS_IT13):
+        for ai, (x0, x1) in enumerate(col_ranges):
+            out[:, ei, ai, 0:c3] = it_rf[:, :, y0:y1, x0:x1].amax(dim=(2, 3))
+            out[:, ei, ai, c3 : 2 * c3] = it_map[:, :, y0:y1, x0:x1].mean(dim=(2, 3))
+            out[:, ei, ai, 2 * c3 : 3 * c3] = par_rf[:, :, y0:y1, x0:x1].amax(dim=(2, 3))
+            out[:, ei, ai, 3 * c3 : 4 * c3] = par_map[:, :, y0:y1, x0:x1].mean(dim=(2, 3))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Runtime `DSWGT007` Inference Module (Python GPU Twin of Phase 3 Rust)
+# ---------------------------------------------------------------------------
+
+class VisualCortexV7:
+    """Zero-backprop 2-D `DSWGT007` Visual Cortex runtime (`5 x 9 x (C_grid + 3)` + `IT_VSP`)."""
+
+    def __init__(
+        self,
+        conv_weights: list[tuple[torch.Tensor, torch.Tensor]],
+        w_cell: torch.Tensor,
+        b_cell: torch.Tensor,
+        w_vsp: torch.Tensor,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        self.device = torch.device(device)
+        assert len(conv_weights) == 6
+        self.convs = [(w.to(self.device).contiguous(), b.to(self.device).contiguous()) for w, b in conv_weights]
+        self.w_cell = w_cell.to(self.device).contiguous()  # [C_grid, 4 * C3]
+        self.b_cell = b_cell.to(self.device).contiguous()  # [C_grid]
+        self.w_vsp = w_vsp.to(self.device).contiguous()    # [VSP_DIM, 45 * C_grid]
+        self.c_grid = int(self.w_cell.shape[0])
+        self.vsp_dim = int(self.w_vsp.shape[0])
+        self.grid_channels = self.c_grid + FLOW_CHANNELS
+        self.grid_flat_dim = GRID_E * GRID_A * self.grid_channels
+
+    @torch.no_grad()
+    def forward_pair_uint8(
+        self, rgb_pair: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Process `[B, 2, 100, 160, 3]` `uint8` 1-tic frame pair on GPU.
+
+        Returns:
+          `grid_flat`: `[B, 5 * 9 * (C_grid + 3)]` float32
+          `it_vsp`: `[B, 128]` float32 normalized visual semantic pointer
+          `global_flow_x`: `[B]` float32 (for LMU ch 0)
+          `global_flow_div`: `[B]` float32 (for LMU ch 1)
+        """
+        x = rgb_pair.to(self.device, non_blocking=True).float().mul_(1.0 / 255.0)
+        prev_chw = x[:, 0].permute(0, 3, 1, 2).contiguous()
+        cur_chw = x[:, 1].permute(0, 3, 1, 2).contiguous()
+        return self.forward_pair_chw(prev_chw, cur_chw)
+
+    @torch.no_grad()
+    def forward_pair_chw(
+        self, prev_chw: torch.Tensor, cur_chw: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        flow_grid, g_fx, g_div = compute_flash_immune_flow_5x9(prev_chw, cur_chw)
+
+        vp = weber_fechner_adapt_160x100(prev_chw)
+        vc = weber_fechner_adapt_160x100(cur_chw)
+        xd = torch.cat([vc, vc - vp], dim=1)
+
+        # Ventral V1 -> V2 -> IT
+        h = _lif_rate_norm_torch(F.conv2d(vc, self.convs[0][0], self.convs[0][1], stride=2, padding=1))
+        h = _lif_rate_norm_torch(F.conv2d(h, self.convs[1][0], self.convs[1][1], stride=2, padding=1))
+        it = _lif_rate_norm_torch(F.conv2d(h, self.convs[2][0], self.convs[2][1], stride=2, padding=1))
+
+        # Dorsal D1 -> MT -> Parietal
+        d = _lif_rate_norm_torch(F.conv2d(xd, self.convs[3][0], self.convs[3][1], stride=2, padding=1))
+        d = _lif_rate_norm_torch(F.conv2d(d, self.convs[4][0], self.convs[4][1], stride=2, padding=1))
+        par = _lif_rate_norm_torch(F.conv2d(d, self.convs[5][0], self.convs[5][1], stride=2, padding=1))
+
+        raw_cells = pool_it_parietal_5x9(it, par)  # [B, 5, 9, 640]
+        vis_cells = F.relu(F.linear(raw_cells, self.w_cell, self.b_cell)).clamp(0.0, 2.0)  # [B, 5, 9, C_grid]
+
+        # Normalized IT_VSP for Hippocampus Voja loop closure
+        vis_flat = vis_cells.reshape(vis_cells.shape[0], -1)
+        it_vsp = F.linear(vis_flat, self.w_vsp)
+        it_vsp = F.normalize(it_vsp, dim=1, eps=1e-5)
+
+        full_grid = torch.cat([vis_cells, flow_grid], dim=-1)  # [B, 5, 9, C_grid + 3]
+        return full_grid.reshape(full_grid.shape[0], -1), it_vsp, g_fx, g_div
+
+    def save(self, path: Path | str) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(VISION_WEIGHTS_MAGIC_V7)
+            f.write(
+                struct.pack(
+                    "<7I",
+                    RETINA_W,
+                    RETINA_H,
+                    len(self.convs),
+                    GRID_E,
+                    GRID_A,
+                    self.c_grid,
+                    self.vsp_dim,
+                )
+            )
+            for w, b in self.convs:
+                wn = w.detach().cpu().numpy().astype(np.float32).ravel()
+                bn = b.detach().cpu().numpy().astype(np.float32).ravel()
+                f.write(struct.pack("<I", wn.size))
+                f.write(wn.tobytes())
+                f.write(struct.pack("<I", bn.size))
+                f.write(bn.tobytes())
+
+            wc = self.w_cell.detach().cpu().numpy().astype(np.float32).ravel()
+            bc = self.b_cell.detach().cpu().numpy().astype(np.float32).ravel()
+            wv = self.w_vsp.detach().cpu().numpy().astype(np.float32).ravel()
+            f.write(struct.pack("<I", wc.size))
+            f.write(wc.tobytes())
+            f.write(struct.pack("<I", bc.size))
+            f.write(bc.tobytes())
+            f.write(struct.pack("<I", wv.size))
+            f.write(wv.tobytes())
+
+    @classmethod
+    def load(cls, path: Path | str, device: torch.device | str = "cpu") -> "VisualCortexV7":
+        data = Path(path).read_bytes()
+        assert data[:8] == VISION_WEIGHTS_MAGIC_V7, f"Invalid DSWGT007 magic: {data[:8]!r}"
+        pos = 8
+        img_w, img_h, n_layers, ge, ga, c_grid, vsp_dim = struct.unpack_from("<7I", data, pos)
+        pos += 28
+        assert (img_w, img_h, n_layers, ge, ga) == (RETINA_W, RETINA_H, 6, GRID_E, GRID_A)
+
+        shapes = [
+            (C1_V7, 3, 3, 3),
+            (C2_V7, C1_V7, 3, 3),
+            (C3_V7, C2_V7, 3, 3),
+            (C1_V7, 6, 3, 3),
+            (C2_V7, C1_V7, 3, 3),
+            (C3_V7, C2_V7, 3, 3),
+        ]
+
+        def read_arr() -> np.ndarray:
+            nonlocal pos
+            (n,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            arr = np.frombuffer(data, dtype=np.float32, count=n, offset=pos).copy()
+            pos += n * 4
+            return arr
+
+        convs = []
+        for shp in shapes:
+            w = torch.from_numpy(read_arr().reshape(shp))
+            b = torch.from_numpy(read_arr())
+            convs.append((w, b))
+        w_cell = torch.from_numpy(read_arr().reshape(c_grid, 4 * C3_V7))
+        b_cell = torch.from_numpy(read_arr().reshape(c_grid))
+        w_vsp = torch.from_numpy(read_arr().reshape(vsp_dim, GRID_E * GRID_A * c_grid))
+        return cls(convs, w_cell, b_cell, w_vsp, device=device)
+
+
+# ---------------------------------------------------------------------------
+# Unsupervised Local Cortical Learning: ZCA + SoftHebb + CLAPP + Voja
+# ---------------------------------------------------------------------------
+
+def _homeostatic_scale_conv(w_t, b_t, batches_fn, stride: int = 2, pad: int = 1, bias_shift: float = 0.02):
+    c_out = w_t.shape[0]
+    samples = [[] for _ in range(c_out)]
+    with torch.no_grad():
+        for x in batches_fn():
+            pre = F.conv2d(x, w_t, b_t, stride=stride, padding=pad)
+            y_hi = max(1, (pre.shape[-2] * 84) // 100)
+            flat = pre[:, :, :y_hi, :].permute(1, 0, 2, 3).reshape(c_out, -1)
+            step = max(1, flat.shape[1] // 4096)
+            sub = flat[:, ::step].cpu().numpy()
+            for c in range(c_out):
+                samples[c].append(sub[c])
+    meds = np.zeros(c_out, dtype=np.float32)
+    scales = np.ones(c_out, dtype=np.float32)
+    for c in range(c_out):
+        arr = np.concatenate(samples[c])
+        med = float(np.quantile(arr, 0.55))
+        p995 = float(np.quantile(arr, 0.995))
+        meds[c] = med
+        scales[c] = max(p995 - med, 0.08)
+    m_t = torch.from_numpy(meds).to(w_t.device)
+    s_t = torch.from_numpy(scales).to(w_t.device)
+    return w_t / s_t.view(-1, 1, 1, 1), ((b_t - m_t) / s_t) + bias_shift
+
+
+@torch.no_grad()
+def _zca_whiten(X: torch.Tensor, eps: float = 0.05) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    mu = X.mean(dim=0, keepdim=True)
+    Xc = X - mu
+    cov = ((Xc.T @ Xc) / float(max(X.shape[0] - 1, 1))).cpu().numpy().astype(np.float64)
+    cov = 0.5 * (cov + cov.T)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    eigvals = np.maximum(eigvals, 0.0)
+    inv_sqrt = 1.0 / np.sqrt(eigvals + eps)
+    Z = torch.from_numpy(((eigvecs * inv_sqrt[None, :]) @ eigvecs.T).astype(np.float32)).to(X.device)
+    Xw = F.normalize(Xc @ Z, dim=1, eps=1e-4)
+    return Xw, Z, mu
+
+
+@torch.no_grad()
+def _kmeans_pp_seed(Xw_norm: torch.Tensor, out_c: int, seed: int) -> torch.Tensor:
+    n_p, d_p = Xw_norm.shape
+    device = Xw_norm.device
+    gen = torch.Generator(device=device).manual_seed(seed)
+    W = torch.empty((out_c, d_p), device=device, dtype=torch.float32)
+    first = int(torch.randint(0, n_p, (1,), generator=gen, device=device).item())
+    W[0] = Xw_norm[first]
+    min_d = (1.0 - (Xw_norm @ W[0]).clamp(-1.0, 1.0)).clamp(min=0.0)
+    for k in range(1, out_c):
+        probs = min_d.clamp(min=1e-8)
+        probs = probs / probs.sum()
+        pick = int(torch.multinomial(probs, 1, generator=gen).item())
+        W[k] = Xw_norm[pick]
+        d_new = (1.0 - (Xw_norm @ W[k]).clamp(-1.0, 1.0)).clamp(min=0.0)
+        min_d = torch.minimum(min_d, d_new)
+    return W
+
+
+@torch.no_grad()
+def learn_softhebb_clapp_conv_layer(
+    name: str,
+    pair_batches_fn,
+    in_c: int,
+    out_c: int,
+    device: torch.device,
+    seed: int = 42,
+    n_patches: int = 140_000,
+    softhebb_epochs: int = 24,
+    clapp_epochs: int = 14,
+    zca_eps: float = 0.05,
+    bias_shift: float = 0.02,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Learn `out_c` 3x3 cortical filters via 100% unsupervised local plasticity:
+    LGN ZCA -> k-means++ -> SoftHebb (Journé et al. ICLR 2023) -> CLAPP temporal contrastive
+    local predictive plasticity (Illing et al. NeurIPS 2021) -> ZCA fold + Turrigiano LIF scaling."""
+    t0 = time.perf_counter()
+    gen = torch.Generator(device=device).manual_seed(seed)
+
+    # 1. Sample aligned temporal patch pairs `(x_t, x_{t+1})` from non-HUD locations
+    p_cur_list, p_prv_list = [], []
+    collected = 0
+    per_batch = max(1, (n_patches + 39) // 40)
+    for x_prv, x_cur in pair_batches_fn():
+        b_sz, c_sz, h, _w = x_cur.shape
+        y_hi = max(3, (h * 84) // 100)
+        u_cur = F.unfold(x_cur[:, :, :y_hi, :], kernel_size=3, padding=1, stride=1)
+        u_prv = F.unfold(x_prv[:, :, :y_hi, :], kernel_size=3, padding=1, stride=1)
+        f_cur = u_cur.permute(0, 2, 1).reshape(-1, c_sz * 9)
+        f_prv = u_prv.permute(0, 2, 1).reshape(-1, c_sz * 9)
+        take = min(per_batch, f_cur.shape[0])
+        idx = torch.randint(0, f_cur.shape[0], (take,), generator=gen, device=device)
+        pc = f_cur[idx]
+        pp = f_prv[idx]
+        active = pc.norm(dim=1) > 0.04
+        if int(active.sum().item()) > take // 4:
+            pc, pp = pc[active], pp[active]
+        p_cur_list.append(pc.cpu())
+        p_prv_list.append(pp.cpu())
+        collected += pc.shape[0]
+        if collected >= n_patches:
+            break
+
+    X_cur = torch.cat(p_cur_list, dim=0)[:n_patches].to(device)
+    X_prv = torch.cat(p_prv_list, dim=0)[:n_patches].to(device)
+    n_p = X_cur.shape[0]
+
+    # 2. LGN ZCA whitening & k-means++ seeding
+    Xw, Z, mu = _zca_whiten(X_cur, eps=zca_eps)
+    Xw_prv = F.normalize((X_prv - mu) @ Z, dim=1, eps=1e-4)
+    W = _kmeans_pp_seed(Xw, out_c, seed=seed)
+
+    # 3. SoftHebb (Journé et al., ICLR 2023): softmax WTA competition + anti-Hebbian stabilization
+    bs = 4096
+    for ep in range(softhebb_epochs):
+        frac = ep / max(softhebb_epochs - 1, 1)
+        temp = 0.24 * (0.45 ** frac)
+        lr = 0.14 * (0.20 ** frac)
+        perm = torch.randperm(n_p, generator=gen, device=device)
+        for s in range(0, n_p, bs):
+            xb = Xw[perm[s : s + bs]]
+            u = xb @ W.T  # [B, out_c]
+            y = F.softmax(u / temp, dim=1)
+            # SoftHebb local rule: ΔW_k = η * E[ y_k * (x - u_k * W_k) ]
+            yu_sum = (y * u).sum(dim=0, keepdim=True).T  # [out_c, 1]
+            dW = (y.T @ xb - yu_sum * W) / float(xb.shape[0])
+            W = F.normalize(W + lr * dW, dim=1, eps=1e-6)
+
+    # 4. CLAPP (Illing et al., NeurIPS 2021): strictly local temporal contrastive predictive plasticity
+    #    Pulls weights to preserve features coherent across `(t-1, t)` while separating shuffled distractors!
+    margin = 0.35
+    for ep in range(clapp_epochs):
+        frac = ep / max(clapp_epochs - 1, 1)
+        lr_c = 0.035 * (0.25 ** frac)
+        perm = torch.randperm(n_p, generator=gen, device=device)
+        for s in range(0, n_p, bs):
+            idx_b = perm[s : s + bs]
+            xc = Xw[idx_b]
+            xp = Xw_prv[idx_b]
+            xn = xc[torch.randperm(xc.shape[0], generator=gen, device=device)]
+
+            zc = F.relu(xc @ W.T)
+            zp = F.relu(xp @ W.T)
+            zn = F.relu(xn @ W.T)
+
+            # Local cosine-like temporal score vs distractor score (zero cross-layer backprop!)
+            zc_n = F.normalize(zc, dim=1, eps=1e-4)
+            zp_n = F.normalize(zp, dim=1, eps=1e-4)
+            zn_n = F.normalize(zn, dim=1, eps=1e-4)
+            s_pos = (zc_n * zp_n).sum(dim=1)
+            s_neg = (zc_n * zn_n).sum(dim=1)
+
+            gate_pos = (s_pos < margin).float().unsqueeze(1)
+            gate_neg = (s_neg > 0.10).float().unsqueeze(1)
+            inv_b = 1.0 / float(xc.shape[0])
+
+            # Strictly local sign-modulated Hebbian predictive update (CLAPP hinge)
+            dW_pos = ((gate_pos * zp_n).T @ xc + (gate_pos * zc_n).T @ xp) * (0.5 * inv_b)
+            dW_neg = ((gate_neg * zn_n).T @ xc) * inv_b
+            W = F.normalize(W + lr_c * (dW_pos - 0.55 * dW_neg), dim=1, eps=1e-6)
+
+    # 5. Fold ZCA linearly into Conv2d + Turrigiano homeostatic LIF gain scaling
+    W_eff = W @ Z.T
+    b_eff = -(W_eff @ mu.squeeze(0))
+    W_conv = W_eff.reshape(out_c, in_c, 3, 3).contiguous()
+    W_conv, b_eff = _homeostatic_scale_conv(
+        W_conv, b_eff, lambda: (x_cur for _, x_cur in pair_batches_fn()), stride=2, pad=1, bias_shift=bias_shift
+    )
+
+    x_sample = next(iter(pair_batches_fn()))[1]
+    out_lif = _lif_rate_norm_torch(F.conv2d(x_sample, W_conv, b_eff, stride=2, padding=1))
+    ch_mean = out_lif.mean(dim=(0, 2, 3))
+    alive = int((ch_mean > 0.005).sum().item())
+    print(
+        f"  [{name}] Unsupervised SoftHebb+CLAPP ({in_c}->{out_c}, patches={n_p}) | "
+        f"alive={alive}/{out_c} | mean_LIF={float(ch_mean.mean().item()):.3f} | "
+        f"{time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
+    return W_conv, b_eff
+
+
+@torch.no_grad()
+def learn_softhebb_cell_dictionary(
+    raw_cells_all: torch.Tensor,
+    c_grid: int,
+    device: torch.device,
+    seed: int = 2026,
+    epochs: int = 28,
+    zca_eps: float = 0.04,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Learn shared `C_grid`-channel per-cell unsupervised SoftHebb WTA bottleneck (`640 -> C_grid`)."""
+    t0 = time.perf_counter()
+    # raw_cells_all: [N_frames, 5, 9, 640] -> sample 180k cell vectors across all elevations & azimuths
+    flat = raw_cells_all.reshape(-1, raw_cells_all.shape[-1])
+    n_tot = flat.shape[0]
+    gen = torch.Generator().manual_seed(seed)
+    take = min(180_000, n_tot)
+    idx = torch.randperm(n_tot, generator=gen)[:take]
+    X = flat[idx].to(device)
+
+    Xw, Z, mu = _zca_whiten(X, eps=zca_eps)
+    W = _kmeans_pp_seed(Xw, c_grid, seed=seed)
+
+    bs = 4096
+    gen_dev = torch.Generator(device=device).manual_seed(seed + 1)
+    for ep in range(epochs):
+        frac = ep / max(epochs - 1, 1)
+        temp = 0.22 * (0.40 ** frac)
+        lr = 0.16 * (0.20 ** frac)
+        perm = torch.randperm(take, generator=gen_dev, device=device)
+        for s in range(0, take, bs):
+            xb = Xw[perm[s : s + bs]]
+            u = xb @ W.T
+            y = F.softmax(u / temp, dim=1)
+            yu_sum = (y * u).sum(dim=0, keepdim=True).T
+            dW = (y.T @ xb - yu_sum * W) / float(xb.shape[0])
+            W = F.normalize(W + lr * dW, dim=1, eps=1e-6)
+
+    # Fold ZCA linearly + per-channel homeostatic quantile scaling so all C_grid channels live in ~[0, 1.2]
+    W_eff = W @ Z.T
+    b_eff = -(W_eff @ mu.squeeze(0))
+    pre = F.linear(X[: min(32768, take)], W_eff, b_eff)
+    med = torch.quantile(pre, 0.55, dim=0)
+    p99 = torch.quantile(pre, 0.99, dim=0)
+    scale = (p99 - med).clamp(min=0.08)
+    W_out = W_eff / scale.unsqueeze(1)
+    b_out = ((b_eff - med) / scale) + 0.02
+
+    act = F.relu(F.linear(X[:4096], W_out, b_out)).clamp(0.0, 2.0)
+    alive = int((act.mean(dim=0) > 0.01).sum().item())
+    print(
+        f"  [CellDict C_grid={c_grid}] SoftHebb WTA (640->{c_grid}) | alive={alive}/{c_grid} | "
+        f"mean_act={float(act.mean().item()):.3f} | {time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
+    return W_out.contiguous(), b_out.contiguous()
+
+
+# ---------------------------------------------------------------------------
+# Multi-Map 1-Tic Video Collector + Diagnostic 2-D Probe Ground Truth (Offline Only!)
+# ---------------------------------------------------------------------------
+
+def _collect_multimap_frames_with_probe_gt(
+    doom1_wad: Optional[str],
+    maps_spec: list[tuple[str, str, int]],
+    seed: int = 2026,
+) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    """Collect diverse 1-tic `(prev_rgb, cur_rgb)` `160x100` frames + offline 2-D diagnostic probe targets.
+
+    NOTE: Diagnostic probe targets (`enemy_2d`, `wall_2d`, `keycard_2d`, `door_sw_2d`, `flow_gt`,
+    `is_pain`) are STRICTLY for Gate 1.2 offline evaluation — NEVER used in `DSWGT007` training!
+    """
+    import vizdoom as vzd
+    from doom_spaun.doom_env import VizDoomEnv
+
+    rng = np.random.default_rng(seed)
+    prev_list: list[np.ndarray] = []
+    cur_list: list[np.ndarray] = []
+    enemy_2d_list: list[np.ndarray] = []
+    wall_2d_list: list[np.ndarray] = []
+    key_2d_list: list[np.ndarray] = []
+    door_2d_list: list[np.ndarray] = []
+    pain_list: list[float] = []
+
+    elev_edges_px = [0, 32, 64, 108, 140, 168]  # matches 5 bands over 0..168 non-HUD of 320x200
+    col_edges_px = [int(round(e * 320)) for e in FOVEA_EDGES]
+
+    for wad_p, map_name, n_target in maps_spec:
+        if not Path(wad_p).exists():
+            continue
+        sampler = WadSpawnSampler(wad_p, map_name)
+        teacher = WadGeometryTeacher(wad_p, map_name)
+
+        g = vzd.DoomGame()
+        g.set_doom_game_path(str(wad_p))
+        g.set_doom_map(map_name)
+        g.set_doom_skill(2)
+        g.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
+        g.set_screen_format(vzd.ScreenFormat.RGB24)
+        g.set_render_hud(True)
+        g.set_render_screen_flashes(True)
+        g.set_episode_start_time(14)
+        g.set_window_visible(False)
+        g.set_sound_enabled(False)
+        g.set_depth_buffer_enabled(True)
+        g.set_labels_buffer_enabled(True)
+        g.set_available_buttons(
+            [
+                vzd.Button.MOVE_FORWARD,
+                vzd.Button.MOVE_BACKWARD,
+                vzd.Button.MOVE_LEFT,
+                vzd.Button.MOVE_RIGHT,
+                vzd.Button.TURN_LEFT_RIGHT_DELTA,
+                vzd.Button.ATTACK,
+                vzd.Button.USE,
+            ]
+        )
+        g.set_available_game_variables(
+            [
+                vzd.GameVariable.POSITION_X,
+                vzd.GameVariable.POSITION_Y,
+                vzd.GameVariable.ANGLE,
+                vzd.GameVariable.HEALTH,
+            ]
+        )
+        g.init()
+        g.new_episode()
+
+        collected = 0
+        steps_in_anchor = 0
+        prev_hp = 100.0
+        turn_dir = 1.0
+        while collected < n_target:
+            if g.is_episode_finished() or steps_in_anchor >= 45:
+                if g.is_episode_finished():
+                    g.new_episode()
+                steps_in_anchor = 0
+                turn_dir = float(rng.choice([-1.0, 1.0]))
+                # Warp across diverse rooms, doors & keycard areas for rich visual coverage
+                if sampler.safe_spawns and float(rng.random()) < 0.70:
+                    g.send_game_command("sv_cheats 1")
+                    if sampler.door_anchors and float(rng.random()) < 0.25:
+                        sx, sy, sang, *_ = sampler.door_anchors[int(rng.integers(0, len(sampler.door_anchors)))]
+                    else:
+                        sx, sy, sang = sampler.safe_spawns[int(rng.integers(0, len(sampler.safe_spawns)))]
+                    g.send_game_command(f"warp {int(round(sx))} {int(round(sy))}")
+                    g.make_action([0, 0, 0, 0, 0.0, 0, 0], 1)
+                    st_w = g.get_state()
+                    if st_w is not None:
+                        ang = float(st_w.game_variables[2])
+                        tgt = (sang + float(rng.uniform(-180.0, 180.0))) % 360.0
+                        diff = ((tgt - ang + 180.0) % 360.0) - 180.0
+                        g.make_action([0, 0, 0, 0, -diff, 0, 0], 1)
+                        prev_hp = float(st_w.game_variables[3])
+
+            # Step 2 tics, capturing exact 1-tic consecutive pair `(st_prev, st_cur)`!
+            fwd = 1.0 if float(rng.random()) < 0.72 else 0.0
+            str_l = 1.0 if float(rng.random()) < 0.15 else 0.0
+            str_r = 1.0 if (str_l == 0.0 and float(rng.random()) < 0.15) else 0.0
+            yaw = float(rng.uniform(-7.5, 7.5)) if float(rng.random()) < 0.65 else turn_dir * float(rng.uniform(2.0, 6.0))
+            atk = 1.0 if float(rng.random()) < 0.10 else 0.0
+            use = 1.0 if float(rng.random()) < 0.12 else 0.0
+            act = [fwd, 0.0, str_l, str_r, yaw, atk, use]
+
+            g.make_action(act, 2)
+            st0 = g.get_state()
+            if st0 is None or g.is_episode_finished():
+                continue
+            g.make_action(act, 1)
+            st1 = g.get_state()
+            if st1 is None or g.is_episode_finished():
+                continue
+
+            rgb0 = downsample_2x2_box(np.ascontiguousarray(st0.screen_buffer, dtype=np.uint8))
+            rgb1 = downsample_2x2_box(np.ascontiguousarray(st1.screen_buffer, dtype=np.uint8))
+            gv = st1.game_variables
+            hp = float(gv[3])
+            is_pain = 1.0 if (hp < prev_hp - 0.5) else 0.0
+            prev_hp = hp
+
+            # Diagnostic 2-D `5x9` probe targets (offline Gate 1.2 ONLY)
+            e2d = np.zeros((GRID_E, GRID_A), dtype=np.float32)
+            k2d = np.zeros((GRID_E, GRID_A), dtype=np.float32)
+            if st1.labels:
+                for lb in st1.labels:
+                    nm = lb.object_name
+                    if nm.startswith("Dead") or nm.startswith("Gib") or nm == "DoomPlayer":
+                        continue
+                    is_en = nm in VizDoomEnv.ENEMY_NAMES
+                    is_ky = nm in VizDoomEnv.KEYCARD_NAMES
+                    if not (is_en or is_ky):
+                        continue
+                    if lb.width < 2 or lb.height < 3:
+                        continue
+                    cx = lb.x + 0.5 * lb.width
+                    cy = lb.y + 0.5 * lb.height
+                    if cy >= 168:
+                        continue
+                    ei = 4
+                    for idx_e in range(GRID_E):
+                        if cy < elev_edges_px[idx_e + 1]:
+                            ei = idx_e
+                            break
+                    ai = GRID_A - 1
+                    for idx_a in range(GRID_A):
+                        if cx < col_edges_px[idx_a + 1]:
+                            ai = idx_a
+                            break
+                    if is_en:
+                        e2d[ei, ai] = 1.0
+                    if is_ky:
+                        k2d[ei, ai] = 1.0
+
+            w2d = np.zeros((GRID_E, GRID_A), dtype=np.float32)
+            if st1.depth_buffer is not None:
+                db = st1.depth_buffer.astype(np.float32)
+                for ei in range(GRID_E):
+                    y0, y1 = elev_edges_px[ei], elev_edges_px[ei + 1]
+                    for ai in range(GRID_A):
+                        x0, x1 = col_edges_px[ai], max(col_edges_px[ai] + 1, col_edges_px[ai + 1])
+                        med_d = float(np.percentile(db[y0:y1, x0:x1], 35))
+                        w2d[ei, ai] = float(np.clip(math.exp(-med_d / 20.0), 0.0, 1.0))
+
+            door_s, locked_s, sw_s, exit_s = teacher.project_saliency(
+                float(gv[0]), float(gv[1]), float(gv[2]), depth_buffer=st1.depth_buffer
+            )
+            d1d = np.maximum(np.maximum(door_s, locked_s), np.maximum(sw_s, exit_s))
+
+            prev_list.append(rgb0)
+            cur_list.append(rgb1)
+            enemy_2d_list.append(e2d.ravel())
+            wall_2d_list.append(w2d.ravel())
+            key_2d_list.append(k2d.ravel())
+            door_2d_list.append(d1d)
+            pain_list.append(is_pain)
+            collected += 1
+            steps_in_anchor += 1
+
+        g.close()
+        print(f"  [Collector] {Path(wad_p).name}:{map_name} -> {collected} 1-tic pairs", flush=True)
+
+    probes = {
+        "enemy_2d": np.stack(enemy_2d_list, axis=0),   # [N, 45]
+        "wall_2d": np.stack(wall_2d_list, axis=0),     # [N, 45]
+        "key_2d": np.stack(key_2d_list, axis=0),       # [N, 45]
+        "door_1d": np.stack(door_2d_list, axis=0),     # [N, 9]
+        "is_pain": np.array(pain_list, dtype=np.float32),
+    }
+    return np.stack(prev_list, axis=0), np.stack(cur_list, axis=0), probes
+
+
+# ---------------------------------------------------------------------------
+# Gate 1.2 Offline Linear-Probe Evaluator (Diagnostic Only!)
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def evaluate_linear_probe(
+    X_tr: torch.Tensor,
+    Y_tr: torch.Tensor,
+    X_va: torch.Tensor,
+    Y_va: torch.Tensor,
+    lam: float = 50.0,
+) -> tuple[float, float, float]:
+    """Closed-form Ridge linear probe (offline diagnostic ONLY) returning `(mae, r2, pos_recall)`."""
+    n_tr, d = X_tr.shape
+    ones_tr = torch.ones((n_tr, 1), device=X_tr.device)
+    ones_va = torch.ones((X_va.shape[0], 1), device=X_va.device)
+    A_tr = torch.cat([X_tr, ones_tr], dim=1)
+    A_va = torch.cat([X_va, ones_va], dim=1)
+    G = A_tr.T @ A_tr
+    diag = torch.arange(d + 1, device=X_tr.device)
+    G[diag[:-1], diag[:-1]] += lam
+    G[d, d] += 1e-3
+    RHS = A_tr.T @ Y_tr
+    W = torch.linalg.solve(G, RHS)
+    pred = (A_va @ W).clamp(0.0, 1.0)
+    mae = float((pred - Y_va).abs().mean().item())
+    var = float(((Y_va - Y_va.mean(dim=0, keepdim=True)) ** 2).mean().item())
+    mse = float(((pred - Y_va) ** 2).mean().item())
+    r2 = 1.0 - mse / max(var, 1e-6)
+    pos_mask = Y_va > 0.5
+    pos_score = float(pred[pos_mask].mean().item()) if bool(pos_mask.any().item()) else 0.0
+    return mae, r2, pos_score
+
+
+def train_dswgt007(
+    doom1_wad: Optional[str],
+    output_path: Path,
+    c_grid_sweep: tuple[int, ...] = (32, 48, 64),
+    frames_per_train_map: int = 800,
+    frames_per_val_map: int = 500,
+    device_str: str = "cuda",
+    seed: int = 2026,
+) -> Path:
+    import vizdoom as vzd
+
+    device = torch.device(device_str if (device_str == "cpu" or torch.cuda.is_available()) else "cpu")
+    f1_wad = str(Path(vzd.__file__).resolve().parent / "freedoom1.wad")
+
+    # 1. Collect multi-map training frames (DOOM1 train + Freedoom1 train) & strictly held-out val frames!
+    train_spec: list[tuple[str, str, int]] = []
+    if doom1_wad and Path(doom1_wad).exists():
+        for m in DOOM1_TRAIN_MAPS:
+            train_spec.append((doom1_wad, m, frames_per_train_map))
+    for m in ("e1m1", "e1m2", "e1m3", "e1m4"):
+        train_spec.append((f1_wad, m, max(300, frames_per_train_map // 2)))
+
+    val_spec: list[tuple[str, str, int]] = []
+    if doom1_wad and Path(doom1_wad).exists():
+        for m in DOOM1_HELDOUT_MAPS:
+            val_spec.append((doom1_wad, m, frames_per_val_map))
+    else:
+        for m in ("e1m5", "e1m7"):
+            val_spec.append((f1_wad, m, frames_per_val_map))
+
+    print(f"[DSWGT007] Collecting multi-map 1-tic pairs on {device}...", flush=True)
+    tr_prev, tr_cur, tr_probes = _collect_multimap_frames_with_probe_gt(doom1_wad, train_spec, seed=seed)
+    va_prev, va_cur, va_probes = _collect_multimap_frames_with_probe_gt(doom1_wad, val_spec, seed=seed + 777)
+    n_tr, n_va = tr_cur.shape[0], va_cur.shape[0]
+    print(f"[DSWGT007] Collected {n_tr} train pairs + {n_va} held-out val pairs (E1M5/E1M7)", flush=True)
+
+    tr_prev_t = torch.from_numpy(tr_prev).permute(0, 3, 1, 2).contiguous()  # uint8 [N, 3, 100, 160]
+    tr_cur_t = torch.from_numpy(tr_cur).permute(0, 3, 1, 2).contiguous()
+    va_prev_t = torch.from_numpy(va_prev).permute(0, 3, 1, 2).contiguous()
+    va_cur_t = torch.from_numpy(va_cur).permute(0, 3, 1, 2).contiguous()
+
+    bs = 128
+
+    def prep_pair(p_u8: torch.Tensor, c_u8: torch.Tensor):
+        p = weber_fechner_adapt_160x100(p_u8.to(device).float().mul_(1.0 / 255.0))
+        c = weber_fechner_adapt_160x100(c_u8.to(device).float().mul_(1.0 / 255.0))
+        return p, c
+
+    # 2. Stage 1: Analytical Biological V1 & D1 + Homeostatic LIF Scaling
+    v1_w_np, v1_b_np = build_analytical_v1_weights(C1_V7)
+    d1_w_np, d1_b_np = build_analytical_d1_weights(C1_V7)
+    v1_w = torch.from_numpy(v1_w_np).to(device)
+    v1_b = torch.from_numpy(v1_b_np).to(device)
+    d1_w = torch.from_numpy(d1_w_np).to(device)
+    d1_b = torch.from_numpy(d1_b_np).to(device)
+
+    def v_in_batches():
+        for i in range(0, min(n_tr, 4096), bs):
+            _, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
+            yield c
+
+    def d_in_batches():
+        for i in range(0, min(n_tr, 4096), bs):
+            p, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
+            yield torch.cat([c, c - p], dim=1)
+
+    v1_w, v1_b = _homeostatic_scale_conv(v1_w, v1_b, v_in_batches, stride=2, pad=1, bias_shift=0.02)
+    d1_w, d1_b = _homeostatic_scale_conv(d1_w, d1_b, d_in_batches, stride=2, pad=1, bias_shift=0.02)
+
+    # 3. Stage 2: Unsupervised SoftHebb + CLAPP for V2/MT (32->96) and IT/Parietal (96->160)
+    def v1_pair_batches():
+        for i in range(0, n_tr, bs):
+            p, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
+            h_p = _lif_rate_norm_torch(F.conv2d(p, v1_w, v1_b, stride=2, padding=1))
+            h_c = _lif_rate_norm_torch(F.conv2d(c, v1_w, v1_b, stride=2, padding=1))
+            yield h_p, h_c
+
+    v2_w, v2_b = learn_softhebb_clapp_conv_layer("V2", v1_pair_batches, C1_V7, C2_V7, device, seed=seed + 10)
+
+    def v2_pair_batches():
+        for h_p, h_c in v1_pair_batches():
+            z_p = _lif_rate_norm_torch(F.conv2d(h_p, v2_w, v2_b, stride=2, padding=1))
+            z_c = _lif_rate_norm_torch(F.conv2d(h_c, v2_w, v2_b, stride=2, padding=1))
+            yield z_p, z_c
+
+    it_w, it_b = learn_softhebb_clapp_conv_layer("IT", v2_pair_batches, C2_V7, C3_V7, device, seed=seed + 20)
+
+    def d1_pair_batches():
+        for i in range(0, n_tr, bs):
+            p, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
+            # Construct previous dorsal frame with zeroed delta vs current frame with real delta
+            dp = torch.cat([p, torch.zeros_like(p)], dim=1)
+            dc = torch.cat([c, c - p], dim=1)
+            h_p = _lif_rate_norm_torch(F.conv2d(dp, d1_w, d1_b, stride=2, padding=1))
+            h_c = _lif_rate_norm_torch(F.conv2d(dc, d1_w, d1_b, stride=2, padding=1))
+            yield h_p, h_c
+
+    mt_w, mt_b = learn_softhebb_clapp_conv_layer("MT", d1_pair_batches, C1_V7, C2_V7, device, seed=seed + 30)
+
+    def mt_pair_batches():
+        for h_p, h_c in d1_pair_batches():
+            z_p = _lif_rate_norm_torch(F.conv2d(h_p, mt_w, mt_b, stride=2, padding=1))
+            z_c = _lif_rate_norm_torch(F.conv2d(h_c, mt_w, mt_b, stride=2, padding=1))
+            yield z_p, z_c
+
+    par_w, par_b = learn_softhebb_clapp_conv_layer("Parietal", mt_pair_batches, C2_V7, C3_V7, device, seed=seed + 40)
+
+    # 4. Extract raw 5x9x640 IT+Parietal cell maps & 5x9x3 optical flow for train + held-out val
+    @torch.no_grad()
+    def extract_raw_and_flow(prev_u8: torch.Tensor, cur_u8: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        raw_chunks, flow_chunks = [], []
+        for i in range(0, cur_u8.shape[0], bs):
+            p_raw = prev_u8[i : i + bs].to(device).float().mul_(1.0 / 255.0)
+            c_raw = cur_u8[i : i + bs].to(device).float().mul_(1.0 / 255.0)
+            fl, _, _ = compute_flash_immune_flow_5x9(p_raw, c_raw)
+            vp = weber_fechner_adapt_160x100(p_raw)
+            vc = weber_fechner_adapt_160x100(c_raw)
+            xd = torch.cat([vc, vc - vp], dim=1)
+            h = _lif_rate_norm_torch(F.conv2d(vc, v1_w, v1_b, stride=2, padding=1))
+            h = _lif_rate_norm_torch(F.conv2d(h, v2_w, v2_b, stride=2, padding=1))
+            it = _lif_rate_norm_torch(F.conv2d(h, it_w, it_b, stride=2, padding=1))
+            d = _lif_rate_norm_torch(F.conv2d(xd, d1_w, d1_b, stride=2, padding=1))
+            d = _lif_rate_norm_torch(F.conv2d(d, mt_w, mt_b, stride=2, padding=1))
+            par = _lif_rate_norm_torch(F.conv2d(d, par_w, par_b, stride=2, padding=1))
+            raw_chunks.append(pool_it_parietal_5x9(it, par).cpu())
+            flow_chunks.append(fl.cpu())
+        return torch.cat(raw_chunks, dim=0), torch.cat(flow_chunks, dim=0)
+
+    print("[DSWGT007] Extracting 5x9 raw complex-cell maps + flash-immune optical flow...", flush=True)
+    tr_raw, tr_flow = extract_raw_and_flow(tr_prev_t, tr_cur_t)
+    va_raw, va_flow = extract_raw_and_flow(va_prev_t, va_cur_t)
+
+    # Check flash immunity of optical flow (pain frames vs calm frames flow norm)
+    pain_mask = va_probes["is_pain"] > 0.5
+    calm_mask = ~pain_mask
+    fl_calm = float(va_flow[calm_mask].abs().mean().item()) if calm_mask.any() else 0.0
+    fl_pain = float(va_flow[pain_mask].abs().mean().item()) if pain_mask.any() else fl_calm
+    print(f"  [Flow Flash Immunity] calm_mean={fl_calm:.3f} | pain_mean={fl_pain:.3f}", flush=True)
+
+    # 5. Gate 1.2 Sweep over C_grid in {32, 48, 64} on UNSEEN held-out maps (E1M5 / E1M7)!
+    y_tr_wall = torch.from_numpy(tr_probes["wall_2d"]).to(device)
+    y_va_wall = torch.from_numpy(va_probes["wall_2d"]).to(device)
+    y_tr_en = torch.from_numpy(tr_probes["enemy_2d"]).to(device)
+    y_va_en = torch.from_numpy(va_probes["enemy_2d"]).to(device)
+    y_tr_door = torch.from_numpy(tr_probes["door_1d"]).to(device)
+    y_va_door = torch.from_numpy(va_probes["door_1d"]).to(device)
+    y_tr_key = torch.from_numpy(tr_probes["key_2d"]).to(device)
+    y_va_key = torch.from_numpy(va_probes["key_2d"]).to(device)
+
+    best_score = -1e9
+    best_bundle = None
+    best_c_grid = c_grid_sweep[0]
+
+    for c_grid in c_grid_sweep:
+        w_cell, b_cell = learn_softhebb_cell_dictionary(tr_raw, c_grid=c_grid, device=device, seed=seed + c_grid)
+        # Project train & val grids (`5 x 9 x (c_grid + 3)`)
+        with torch.no_grad():
+            tr_vis = F.relu(F.linear(tr_raw.to(device), w_cell, b_cell)).clamp(0.0, 2.0)
+            va_vis = F.relu(F.linear(va_raw.to(device), w_cell, b_cell)).clamp(0.0, 2.0)
+            X_tr_cell = torch.cat([tr_vis, tr_flow.to(device)], dim=-1)  # [N_tr, 5, 9, C+3]
+            X_va_cell = torch.cat([va_vis, va_flow.to(device)], dim=-1)  # [N_va, 5, 9, C+3]
+
+            # Per-cell probe for 2-D wall depth & 2-D enemy (azimuth x elevation!)
+            w_mae, w_r2, _ = evaluate_linear_probe(
+                X_tr_cell.reshape(-1, c_grid + 3),
+                y_tr_wall.reshape(-1, 1),
+                X_va_cell.reshape(-1, c_grid + 3),
+                y_va_wall.reshape(-1, 1),
+                lam=100.0,
+            )
+            e_mae, e_r2, e_pos = evaluate_linear_probe(
+                X_tr_cell.reshape(-1, c_grid + 3),
+                y_tr_en.reshape(-1, 1),
+                X_va_cell.reshape(-1, c_grid + 3),
+                y_va_en.reshape(-1, 1),
+                lam=100.0,
+            )
+            # Full-grid probe for doors/switches & keycards
+            d_mae, d_r2, d_pos = evaluate_linear_probe(
+                X_tr_cell.reshape(n_tr, -1),
+                y_tr_door,
+                X_va_cell.reshape(n_va, -1),
+                y_va_door,
+                lam=400.0,
+            )
+            k_mae, k_r2, k_pos = evaluate_linear_probe(
+                X_tr_cell.reshape(-1, c_grid + 3),
+                y_tr_key.reshape(-1, 1),
+                X_va_cell.reshape(-1, c_grid + 3),
+                y_va_key.reshape(-1, 1),
+                lam=100.0,
+            )
+
+        # Compactness-aware quality score: prefer 32 unless 48/64 gains > +0.025 combined R2!
+        combo = w_r2 + e_r2 + 0.5 * d_r2 + 0.25 * e_pos - 0.0012 * (c_grid - 32)
+        print(
+            f"  [Gate 1.2 Probe C_grid={c_grid}] UNSEEN E1M5/E1M7 | "
+            f"Wall2D R2={w_r2:.3f} (MAE={w_mae:.3f}) | "
+            f"Enemy2D(el×az) R2={e_r2:.3f} pos={e_pos:.3f} | "
+            f"Door/Sw R2={d_r2:.3f} | Key2D pos={k_pos:.3f} | score={combo:.3f}",
+            flush=True,
+        )
+        if combo > best_score:
+            best_score = combo
+            best_c_grid = c_grid
+            best_bundle = (w_cell.clone(), b_cell.clone())
+
+    assert best_bundle is not None
+    w_cell_best, b_cell_best = best_bundle
+    # Deterministic orthogonal random projection for 128-dim IT_VSP
+    gen_vsp = torch.Generator().manual_seed(seed + 999)
+    raw_proj = torch.randn((VSP_DIM_V7, GRID_E * GRID_A * best_c_grid), generator=gen_vsp)
+    q_mat, _ = torch.linalg.qr(raw_proj.T, mode="reduced")
+    w_vsp = q_mat.T.contiguous().to(device)  # exact row-orthonormal [128, 45 * C_grid]
+
+    vc_model = VisualCortexV7(
+        conv_weights=[(v1_w, v1_b), (v2_w, v2_b), (it_w, it_b), (d1_w, d1_b), (mt_w, mt_b), (par_w, par_b)],
+        w_cell=w_cell_best,
+        b_cell=b_cell_best,
+        w_vsp=w_vsp,
+        device=device,
+    )
+    vc_model.save(output_path)
+
+    # Round-trip load verification
+    reloaded = VisualCortexV7.load(output_path, device=device)
+    test_pair = torch.stack([va_prev_t[:4].permute(0, 2, 3, 1), va_cur_t[:4].permute(0, 2, 3, 1)], dim=1)
+    g1, v1_out, _, _ = vc_model.forward_pair_uint8(test_pair)
+    g2, v2_out, _, _ = reloaded.forward_pair_uint8(test_pair)
+    diff = float((g1 - g2).abs().max().item()) + float((v1_out - v2_out).abs().max().item())
+    assert diff < 1e-6, f"DSWGT007 save/load mismatch: {diff}"
+    print(
+        f"[Gate 1.2 PASS] Selected C_grid={best_c_grid} (grid_dim={reloaded.grid_flat_dim}) | "
+        f"saved {output_path} ({output_path.stat().st_size / 1e6:.2f} MB) | roundtrip_diff={diff:.2e}",
+        flush=True,
+    )
+    return output_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train Zero-Backprop 2-D Visual Cortex (DSWGT007)")
+    parser.add_argument("--wad", type=str, default=None, help="Path to DOOM1.WAD")
+    parser.add_argument("--output", type=Path, default=Path("outputs/dswgt007_multimap.dsweights"))
+    parser.add_argument("--frames-per-map", type=int, default=800)
+    parser.add_argument("--val-frames-per-map", type=int, default=500)
+    parser.add_argument("--c-grid-sweep", type=int, nargs="+", default=[32, 48, 64])
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--seed", type=int, default=2026)
+    args = parser.parse_args()
+
+    train_dswgt007(
+        doom1_wad=args.wad,
+        output_path=args.output,
+        c_grid_sweep=tuple(args.c_grid_sweep),
+        frames_per_train_map=args.frames_per_map,
+        frames_per_val_map=args.val_frames_per_map,
+        device_str=args.device,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()

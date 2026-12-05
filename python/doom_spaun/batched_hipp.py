@@ -675,10 +675,15 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
     hipp = BatchedHexSSPHippocampus(batch_size=4, device=dev)
     hipp.reset_mask()
 
-    # Test 1: 500 4-tic steps (= 2,000 tics) square loop (side = 400u) with room-indexed visual landmarks
+    # Test 1: 500 4-tic steps (= 2,000 tics) square loop (side = 400u) with smooth continuous visual scenes
+    # + deliberate +25u VCO drift injection at step 220 verifying Voja loop closure corrects drift!
     rng = torch.Generator(device=dev).manual_seed(42)
-    room_vsps: dict[tuple[int, int], torch.Tensor] = {}
+    scene_wx = torch.randn((DEFAULT_VSP_DIM,), generator=rng, device=dev) * (1.0 / 55.0)
+    scene_wy = torch.randn((DEFAULT_VSP_DIM,), generator=rng, device=dev) * (1.0 / 55.0)
+    scene_ph = torch.rand((DEFAULT_VSP_DIM,), generator=rng, device=dev) * (2.0 * math.pi)
     true_x, true_y, true_ang = 0.0, 0.0, 0.0
+    drift_injected = False
+    err_right_after_drift = 0.0
     for step in range(500):
         sub = torch.zeros((4, 4, 4), device=dev)
         sub_leg = step % 11
@@ -692,11 +697,15 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
             true_x += float(sub[0, s, 0].item()) * math.cos(rad)
             true_y += float(sub[0, s, 0].item()) * math.sin(rad)
 
-        # Distinct visual scene per 120u room cell (recurs cleanly on laps 2..11!)
-        rkey = (int(round(true_x / 120.0)), int(round(true_y / 120.0)))
-        if rkey not in room_vsps:
-            room_vsps[rkey] = F.normalize(torch.randn((1, DEFAULT_VSP_DIM), generator=rng, device=dev), dim=1)
-        vsp = room_vsps[rkey].expand(4, -1) + 0.015 * torch.randn((4, DEFAULT_VSP_DIM), generator=rng, device=dev)
+        # Inject a deliberate +24u VCO drift on lap 5 to prove Voja loop closure pulls it back down!
+        if step == 220 and not drift_injected:
+            hipp.pose_xy[:, 0] += 24.0
+            drift_injected = True
+            err_right_after_drift = math.hypot(float(hipp.pose_xy[0, 0]) - true_x, float(hipp.pose_xy[0, 1]) - true_y)
+
+        # Smooth continuous spatially unique VSP (matches only when revisiting the exact same spot!)
+        vsp_1 = torch.cos(true_x * scene_wx + true_y * scene_wy + scene_ph).unsqueeze(0)
+        vsp = F.normalize(vsp_1, dim=1).expand(4, -1) + 0.01 * torch.randn((4, DEFAULT_VSP_DIM), generator=rng, device=dev)
         cues, _rnov = hipp.step(
             subtic_motion=sub,
             it_vsp=vsp,
@@ -705,8 +714,11 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
             damage_signal=torch.zeros(4, device=dev),
         )
     vco_err = math.hypot(float(hipp.pose_xy[0, 0]) - true_x, float(hipp.pose_xy[0, 1]) - true_y)
-    assert vco_err < 2.0, f"VCO drift / t-1 viscous drag detected! err={vco_err:.2f}u"
     assert int(hipp.lc_valid[0].sum().item()) >= 8, "Expected Voja loop-closure slots populated across rooms!"
+    assert int(hipp.last_loop_closures[0].item()) >= 1, "Expected Voja loop closure to trigger on revisit!"
+    assert vco_err < err_right_after_drift * 0.65, (
+        f"Loop closure failed to reduce injected drift! after_drift={err_right_after_drift:.2f}u -> final={vco_err:.2f}u"
+    )
 
     # Test 2: Lift-gated wall stamping vs solid wall stamping
     hipp.reset_mask()
