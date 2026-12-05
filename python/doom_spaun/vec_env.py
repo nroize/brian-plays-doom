@@ -940,6 +940,15 @@ class SharedMemoryVecDoomEnv:
         self.frame_skip = int(cfg.frame_skip)
         self._closed = False
         self._job_guard = _Win32JobGuard()
+        self._win_timer_set = False
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                if ctypes.WinDLL("winmm").timeBeginPeriod(1) == 0:
+                    self._win_timer_set = True
+            except Exception:
+                pass
 
         tag = f"ds_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         specs = {
@@ -1084,6 +1093,14 @@ class SharedMemoryVecDoomEnv:
             except Exception:
                 pass
         self._job_guard.close()
+        if getattr(self, "_win_timer_set", False) and sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.WinDLL("winmm").timeEndPeriod(1)
+            except Exception:
+                pass
+            self._win_timer_set = False
 
     def __enter__(self) -> "SharedMemoryVecDoomEnv":
         return self

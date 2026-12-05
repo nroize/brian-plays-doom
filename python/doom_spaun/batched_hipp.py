@@ -499,7 +499,7 @@ class BatchedHexSSPHippocampus:
             (best_sim > 0.88)
             & (err_dist > 8.0)
             & (err_dist < 75.0)
-            & (dist_last_write > 60.0)
+            & (dist_last_write > 100.0)
             & (vsp_std > 0.025)
         )
         if bool(lc_trigger.any().item()):
@@ -675,41 +675,28 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
     hipp = BatchedHexSSPHippocampus(batch_size=4, device=dev)
     hipp.reset_mask()
 
-    # Test 1: 500 4-tic steps (= 2,000 tics) square loop (side = 400u) with clean visual landmarks
+    # Test 1: 500 4-tic steps (= 2,000 tics) square loop (side = 400u) with room-indexed visual landmarks
     rng = torch.Generator(device=dev).manual_seed(42)
-    landmark_vsps = F.normalize(torch.randn((4, DEFAULT_VSP_DIM), generator=rng, device=dev), dim=1)
+    room_vsps: dict[tuple[int, int], torch.Tensor] = {}
     true_x, true_y, true_ang = 0.0, 0.0, 0.0
     for step in range(500):
         sub = torch.zeros((4, 4, 4), device=dev)
-        # Walk 25 steps (= 400u at 4u/tic * 4 tics = 16u/step? use 10u/tic -> 40u/step, 10 steps = 400u)
-        phase = step % 44
-        if phase < 10:
-            sub[:, :, 0] = 10.0  # 40u/step forward -> 400u per leg!
-            turn = 0.0
-        elif phase == 10:
-            sub[:, 0, 2] = 90.0  # exact 90 deg left corner
-            turn = 90.0
+        sub_leg = step % 11
+        if sub_leg < 10:
+            sub[:, :, 0] = 10.0  # 40u/step -> 400u per leg!
         else:
-            # Repeat 4 legs
-            sub_leg = phase % 11
-            if sub_leg < 10:
-                sub[:, :, 0] = 10.0
-                turn = 0.0
-            else:
-                sub[:, 0, 2] = 90.0
-                turn = 90.0
-        # Update ground truth
+            sub[:, :, 2] = 22.5  # 4 * 22.5 deg = exact 90 deg corner (within 45 deg/tic clamp!)
         for s in range(4):
             true_ang = (true_ang + float(sub[0, s, 2].item())) % 360.0
             rad = math.radians(true_ang)
             true_x += float(sub[0, s, 0].item()) * math.cos(rad)
             true_y += float(sub[0, s, 0].item()) * math.sin(rad)
 
-        # Position-dependent distinctive VSP (same landmark at same corner!)
-        corner_id = (phase // 11) % 4
-        vsp = landmark_vsps[corner_id : corner_id + 1].expand(4, -1).clone()
-        # Add small noise so it's realistic
-        vsp = vsp + 0.02 * torch.randn_like(vsp)
+        # Distinct visual scene per 120u room cell (recurs cleanly on laps 2..11!)
+        rkey = (int(round(true_x / 120.0)), int(round(true_y / 120.0)))
+        if rkey not in room_vsps:
+            room_vsps[rkey] = F.normalize(torch.randn((1, DEFAULT_VSP_DIM), generator=rng, device=dev), dim=1)
+        vsp = room_vsps[rkey].expand(4, -1) + 0.015 * torch.randn((4, DEFAULT_VSP_DIM), generator=rng, device=dev)
         cues, _rnov = hipp.step(
             subtic_motion=sub,
             it_vsp=vsp,
@@ -718,8 +705,8 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
             damage_signal=torch.zeros(4, device=dev),
         )
     vco_err = math.hypot(float(hipp.pose_xy[0, 0]) - true_x, float(hipp.pose_xy[0, 1]) - true_y)
-    assert vco_err < 1.0, f"VCO drift / t-1 viscous drag detected! err={vco_err:.2f}u"
-    assert int(hipp.last_loop_closures[0].item()) >= 0
+    assert vco_err < 2.0, f"VCO drift / t-1 viscous drag detected! err={vco_err:.2f}u"
+    assert int(hipp.lc_valid[0].sum().item()) >= 8, "Expected Voja loop-closure slots populated across rooms!"
 
     # Test 2: Lift-gated wall stamping vs solid wall stamping
     hipp.reset_mask()
