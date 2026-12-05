@@ -229,25 +229,26 @@ class EpropActorCritic:
 
         # Deterministic weight initialization (all requires_grad = False!)
         gen = torch.Generator(device=self.device).manual_seed(cfg.seed)
-        in_scale = 0.85 / math.sqrt(self.d_in)
+        in_scale = 1.05 / math.sqrt(self.d_in)
         rec_scale = 0.65 / math.sqrt(self.n_rec)
-        out_scale = 0.25 / math.sqrt(self.n_rec)
+        out_scale = 0.45 / math.sqrt(self.n_rec)
 
         self.w_in = torch.randn((self.n_rec, self.d_in), generator=gen, device=self.device) * in_scale
         self.w_rec = torch.randn((self.n_rec, self.n_rec), generator=gen, device=self.device) * rec_scale
         self.w_rec.fill_diagonal_(0.0)
         # Positive tonic bias so neurons start firing smoothly around ~8-14 Hz (never dead!)
-        self.b_rec = torch.full((self.n_rec,), 0.55, device=self.device, dtype=torch.float32)
+        self.b_rec = torch.full((self.n_rec,), 0.65, device=self.device, dtype=torch.float32)
 
         self.w_actor_mu = torch.randn((N_CONT_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
         self.b_actor_mu = torch.zeros((N_CONT_ACTIONS,), device=self.device, dtype=torch.float32)
         self.log_std = torch.full((N_CONT_ACTIONS,), cfg.init_log_std, device=self.device, dtype=torch.float32)
 
         self.w_actor_disc = torch.randn((N_DISC_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
-        # Start discrete probabilities moderate (~0.18 attack, ~0.12 use, ~0.05 weapon_switch)
-        self.b_actor_disc = torch.tensor([-1.5, -2.0, -3.0], device=self.device, dtype=torch.float32)
+        # Start discrete probabilities moderate (~0.22 attack, ~0.14 use, ~0.05 weapon_switch)
+        self.b_actor_disc = torch.tensor([-1.25, -1.8, -3.0], device=self.device, dtype=torch.float32)
 
-        self.w_critic = torch.zeros((self.n_rec,), device=self.device, dtype=torch.float32)
+        # Small non-zero Critic weights so L_V representation learning is active from step 1!
+        self.w_critic = torch.randn((self.n_rec,), generator=gen, device=self.device) * (0.12 / math.sqrt(self.n_rec))
         self.b_critic = torch.zeros((1,), device=self.device, dtype=torch.float32)
 
         # Optional fixed random feedback alignment matrices (symmetric uses live transpose)
@@ -260,9 +261,11 @@ class EpropActorCritic:
             self.B_disc = None
             self.B_critic = None
 
-        # Frozen observation normalization stats (identity by default; exported in DSEPR001)
+        # Frozen observation normalization stats (calibrated via Welford early in training, saved in DSEPR001)
         self.obs_mean = torch.zeros((self.d_in,), device=self.device, dtype=torch.float32)
         self.obs_inv_std = torch.ones((self.d_in,), device=self.device, dtype=torch.float32)
+        self._obs_count: int = 0
+        self._obs_m2 = torch.zeros((self.d_in,), device=self.device, dtype=torch.float32)
 
         # PopArt Affine Value Normalization stats (`R2-1`)
         self.pop_mu: float = 0.0
@@ -355,6 +358,29 @@ class EpropActorCritic:
         self.last_mean_hz: float = 0.0
 
     @torch.no_grad()
+    def update_obs_stats(self, x_raw: torch.Tensor, std_floor: float = 0.15) -> None:
+        """Online batch Welford standardization (called only during initial calibration steps,
+        then frozen permanently into `DSEPR001` for exact Phase 3 Rust parity!)."""
+        b = int(x_raw.shape[0])
+        if b == 0:
+            return
+        b_mean = x_raw.mean(dim=0)
+        b_var = x_raw.var(dim=0, unbiased=False)
+        if self._obs_count == 0:
+            self.obs_mean.copy_(b_mean)
+            self._obs_m2.copy_(b_var * float(b))
+            self._obs_count = b
+        else:
+            tot = self._obs_count + b
+            delta = b_mean - self.obs_mean
+            self.obs_mean.add_(delta * (float(b) / float(tot)))
+            self._obs_m2.add_(b_var * float(b) + (delta * delta) * (float(self._obs_count * b) / float(tot)))
+            self._obs_count = tot
+        var = self._obs_m2 / float(max(self._obs_count, 1))
+        std = torch.sqrt(var.clamp(min=0.0)).clamp(min=std_floor)
+        self.obs_inv_std.copy_(1.0 / std)
+
+    @torch.no_grad()
     def reset_fast_state_mask(self, mask: Optional[torch.Tensor] = None) -> None:
         """Zero neuron & fast sub-step trace states for done/truncated envs BEFORE advancing `x_{t+1}`."""
         fast_tensors = (
@@ -414,7 +440,7 @@ class EpropActorCritic:
         advance to `t+1` and return `V_{t+1}` while leaving step `t`'s `E_pi, E_V, last_value`
         untouched until `apply_td_update(...)` + `commit_slow_traces()` are called!
         """
-        x = (x_raw - self.obs_mean) * self.obs_inv_std
+        x = ((x_raw - self.obs_mean) * self.obs_inv_std).clamp(-5.0, 5.0)
         i_in = x @ self.w_in.T + self.b_rec  # [B, N_rec] — computed ONCE across all K_sub!
 
         n_lif = self.n_lif
@@ -739,45 +765,58 @@ class EpropActorCritic:
                 + c_h * (L_ent * self.e_bar_bias).sum(dim=0)
             ) * inv_b
 
-        # 4. Local Firing-Rate Homeostasis (`5–18 Hz` metabolic budget, zero backprop!)
-        f_target = self.cfg.target_rate_hz * self.cfg.dt_sub
-        rate_err = (self.rate_ema - f_target)  # [N_rec] (+ if firing too fast -> push weights down!)
-        g_w_in.sub_(c_reg * rate_err.unsqueeze(1) * self.e_bar_in.mean(dim=0))
-        g_w_rec.sub_(c_reg * rate_err.unsqueeze(1) * self.e_bar_rec.mean(dim=0))
-        g_b_rec.sub_(c_reg * rate_err * self.e_bar_bias.mean(dim=0))
+        # 4. Intrinsic Excitability Firing-Rate Homeostasis (`5–18 Hz` deadband on `b_rec` ONLY!
+        #    Biological Turrigiano intrinsic plasticity — NEVER contaminates visual `w_in`/`w_rec`!)
+        f_lo = 5.0 * self.cfg.dt_sub
+        f_hi = 18.0 * self.cfg.dt_sub
+        rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
         g_w_rec.fill_diagonal_(0.0)
 
-        # 5. Global gradient norm clipping (Actor + hidden) + Synapse-Local AdamW step!
-        #    PopArt affine Critic readout `(w_critic, b_critic)` uses exact normalized SGD (van Hasselt
-        #    et al. NeurIPS 2016) rather than momentum-Adam, guaranteeing strict contractive TD(lambda_V)
-        #    convergence without PopArt-momentum oscillation!
-        grads = [g_w_in, g_w_rec, g_b_rec, g_w_mu, g_b_mu, g_log_std, g_w_disc, g_b_disc]
-        total_norm_sq = sum(float((g * g).sum().item()) for g in grads)
-        total_norm = math.sqrt(max(total_norm_sq, 1e-12))
-        clip_scale = min(1.0, self.cfg.max_grad_norm / total_norm)
-        if clip_scale < 1.0:
-            for g in grads:
-                g.mul_(clip_scale)
+        # 5. Independent Readout vs Hidden gradient norm clipping + Synapse-Local AdamW (`eps=1e-6`)!
+        #    Keeping hidden & readout clipping independent prevents large readout gradients (`||g_mu||~10`)
+        #    from crushing hidden visual input gradients (`||g_w_in||~0.5`)!
+        hid_grads = [g_w_in, g_w_rec, g_b_rec]
+        out_grads = [g_w_mu, g_b_mu, g_log_std, g_w_disc, g_b_disc]
+        hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
+        out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
+        if hid_norm > self.cfg.max_grad_norm:
+            sc_h = self.cfg.max_grad_norm / hid_norm
+            for g in hid_grads:
+                g.mul_(sc_h)
+        if out_norm > self.cfg.max_grad_norm:
+            sc_o = self.cfg.max_grad_norm / out_norm
+            for g in out_grads:
+                g.mul_(sc_o)
+        total_norm = math.hypot(hid_norm, out_norm)
 
         self.opt_step += 1
         lr = self.cfg.lr * lr_scale
-        self.opt_w_in.step(self.w_in, g_w_in, lr, self.opt_step)
-        self.opt_w_rec.step(self.w_rec, g_w_rec, lr, self.opt_step)
+        self.opt_w_in.step(self.w_in, g_w_in, lr, self.opt_step, eps=1e-6)
+        self.opt_w_rec.step(self.w_rec, g_w_rec, lr, self.opt_step, eps=1e-6)
         self.w_rec.fill_diagonal_(0.0)
-        self.opt_b_rec.step(self.b_rec, g_b_rec, lr, self.opt_step)
+        self.opt_b_rec.step(self.b_rec, g_b_rec, lr, self.opt_step, eps=1e-6)
+        # Apply gentle deadband intrinsic homeostasis directly to neuron threshold bias `b_rec`
+        self.b_rec.sub_(rate_excess, alpha=c_reg * 0.25).clamp_(-1.5, 2.0)
         if not freeze_actor:
-            self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr, self.opt_step)
-            self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr, self.opt_step)
-            self.opt_log_std.step(self.log_std, g_log_std, lr * 0.5, self.opt_step)
+            self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr, self.opt_step, eps=1e-6)
+            self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr, self.opt_step, eps=1e-6)
+            self.opt_log_std.step(self.log_std, g_log_std, lr * 0.5, self.opt_step, eps=1e-6)
             self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
-            self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr, self.opt_step)
-            self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr, self.opt_step)
+            self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr, self.opt_step, eps=1e-6)
+            self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr, self.opt_step, eps=1e-6)
 
-        # Contractive NLMS/PopArt SGD step on linear value head (exact affine scale invariance!)
-        e_crit_sq = float(((self.E_out_critic ** 2).sum(dim=1) + self.E_out_b_critic ** 2).mean().item())
-        lr_crit_head = min(0.15, max(0.015, lr * 20.0)) / max(1.0 + e_crit_sq, 1.0)
+        # Exact first-order contractive NLMS/PopArt SGD step on linear value head:
+        # |ΔV| <= 0.12 * |δ_raw| regardless of N_rec (64..768) or trace horizon (exact PopArt invariance!)
+        inner_ez = float(
+            ((self.E_out_critic * self.z_filt).sum(dim=1).abs() + self.E_out_b_critic.abs()).mean().item()
+        )
+        lr_crit_head = 0.12 / max(1.0 + inner_ez, 1.0)
         self.w_critic.add_(g_w_crit, alpha=lr_crit_head)
         self.b_critic.add_(g_b_crit, alpha=lr_crit_head)
+        # Gentle norm cap on w_critic keeps symmetric feedback L_V well-conditioned
+        wc_norm = float(self.w_critic.norm().item())
+        if wc_norm > 4.0:
+            self.w_critic.mul_(4.0 / wc_norm)
 
         return {
             "td_abs": float(td_raw.abs().mean().item()),

@@ -390,6 +390,7 @@ def train_eprop(args: argparse.Namespace) -> None:
 
     total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
     warmup_steps = args.critic_warmup_frames // max(args.envs, 1)
+    obs_calib_steps = 0 if args.init_weights else min(80, max(20, total_steps // 20))
 
     vec_cfg = VecEnvConfig(
         num_envs=args.envs,
@@ -432,6 +433,8 @@ def train_eprop(args: argparse.Namespace) -> None:
         u_lmu = _build_lmu_input(g_fx, g_div, prev_act, hipp.last_cues, ego_t, torch.zeros(args.envs, device=device))
         lmu_feat = lmu.step(u_lmu)
         x_obs = _assemble_policy_obs(grid, lmu_feat, hipp.last_cues, ego_t, prev_act, prev_rew)
+        if obs_calib_steps > 0:
+            policy.update_obs_stats(x_obs)
         act_t, _, _ = policy.forward_step(x_obs, deterministic=False, update_traces=True, commit_slow=True, rng=rng)
         prev_act.copy_(act_t)
 
@@ -499,6 +502,8 @@ def train_eprop(args: argparse.Namespace) -> None:
             u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act_for_obs, cues_nxt, ego_t, r_nov_raw * cont_f)
             lmu_nxt = lmu.step(u_lmu_nxt)
             x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act_for_obs, prev_rew_for_obs)
+            if step_i <= obs_calib_steps:
+                policy.update_obs_stats(x_nxt)
 
             # 6. Phase 1 of online TD(lambda): step fast ALIF+LIF states to `t+1` & peek `V(s_{t+1})`
             act_nxt, v_nxt, _ = policy.forward_step(
