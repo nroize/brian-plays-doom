@@ -347,25 +347,25 @@ class BatchedHexSSPHippocampus:
         vals = loc_re @ grid_cos + loc_im @ grid_sin
         return vals.view(self.B, 1, self.wf_res, self.wf_res)
 
-    def _propagate_wavefront(self, g: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
-        """Vectorized GPU 8-neighbor Bellman wavefront `[B, 1, R, R]` (zero CPU graphs!)."""
-        cur = sources.clone()
+    def _propagate_wavefront_pair(
+        self, g: torch.Tensor, src_frontier: torch.Tensor, src_salient: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused vectorized GPU 8-neighbor Bellman wavefront for `[frontier, salient]` (`[2*B, 1, R, R]`).
+        Mathematically bit-identical to explicit neighbor slicing (since `g * gamma < 1` & `gamma_diag < gamma_card`),
+        using `F.max_pool2d` for ~6x fewer ROCm/CUDA kernel launches!"""
+        g2 = torch.cat([g, g], dim=0)
+        sources = torch.cat([src_frontier, src_salient], dim=0)
+        cur = sources
         gamma_card = 0.91
         gamma_diag = 0.875
         for _ in range(self.wf_iters):
-            # Pad with 0 on all 4 sides -> `[B, 1, R+2, R+2]`
-            p = F.pad(cur, (1, 1, 1, 1), mode="constant", value=0.0)
-            c_max = torch.maximum(
-                torch.maximum(p[:, :, 1:-1, :-2], p[:, :, 1:-1, 2:]),
-                torch.maximum(p[:, :, :-2, 1:-1], p[:, :, 2:, 1:-1]),
-            )
-            d_max = torch.maximum(
-                torch.maximum(p[:, :, :-2, :-2], p[:, :, :-2, 2:]),
-                torch.maximum(p[:, :, 2:, :-2], p[:, :, 2:, 2:]),
-            )
-            prop = g * torch.maximum(gamma_card * c_max, gamma_diag * d_max)
+            c_h = F.max_pool2d(cur, kernel_size=(1, 3), stride=1, padding=(0, 1))
+            c_v = F.max_pool2d(cur, kernel_size=(3, 1), stride=1, padding=(1, 0))
+            c_max = torch.maximum(c_h, c_v)
+            d_max = F.max_pool2d(cur, kernel_size=3, stride=1, padding=1)
+            prop = g2 * torch.maximum(gamma_card * c_max, gamma_diag * d_max)
             cur = torch.maximum(sources, prop)
-        return cur
+        return cur[: self.B], cur[self.B :]
 
     def _extract_egocentric_dir(
         self, field: torch.Tensor, hd_cos: torch.Tensor, hd_sin: torch.Tensor
@@ -502,16 +502,16 @@ class BatchedHexSSPHippocampus:
             & (dist_last_write > 100.0)
             & (vsp_std > 0.025)
         )
-        if bool(lc_trigger.any().item()):
-            corr_dx = torch.where(lc_trigger, (0.08 * err_xy[:, 0]).clamp(-6.0, 6.0), torch.zeros_like(dx_tot))
-            corr_dy = torch.where(lc_trigger, (0.08 * err_xy[:, 1]).clamp(-6.0, 6.0), torch.zeros_like(dy_tot))
-            self.pose_xy[:, 0] += corr_dx
-            self.pose_xy[:, 1] += corr_dy
-            cf_re, cf_im = self._encode_shift(corr_dx, corr_dy, self.wx_fine, self.wy_fine)
-            self.pos_f_re, self.pos_f_im = self._cmul(self.pos_f_re, self.pos_f_im, cf_re, cf_im)
-            cc_re, cc_im = self._encode_shift(corr_dx, corr_dy, self.wx_coarse, self.wy_coarse)
-            self.pos_c_re, self.pos_c_im = self._cmul(self.pos_c_re, self.pos_c_im, cc_re, cc_im)
-            self.last_loop_closures += lc_trigger.long()
+        # Branchless GPU loop-closure shift (zero `.item()` CPU sync stalls!)
+        corr_dx = torch.where(lc_trigger, (0.08 * err_xy[:, 0]).clamp(-6.0, 6.0), torch.zeros_like(dx_tot))
+        corr_dy = torch.where(lc_trigger, (0.08 * err_xy[:, 1]).clamp(-6.0, 6.0), torch.zeros_like(dy_tot))
+        self.pose_xy[:, 0] += corr_dx
+        self.pose_xy[:, 1] += corr_dy
+        cf_re, cf_im = self._encode_shift(corr_dx, corr_dy, self.wx_fine, self.wy_fine)
+        self.pos_f_re, self.pos_f_im = self._cmul(self.pos_f_re, self.pos_f_im, cf_re, cf_im)
+        cc_re, cc_im = self._encode_shift(corr_dx, corr_dy, self.wx_coarse, self.wy_coarse)
+        self.pos_c_re, self.pos_c_im = self._cmul(self.pos_c_re, self.pos_c_im, cc_re, cc_im)
+        self.last_loop_closures += lc_trigger.long()
 
         # 3. Multi-Scale HexSSP Visited Map & Novelty
         self.vis_f_re.mul_(0.9992)
@@ -534,29 +534,27 @@ class BatchedHexSSPHippocampus:
         self.vis_c_re.add_(wc * self.pos_c_re)
         self.vis_c_im.add_(wc * self.pos_c_im)
 
-        # Write to Voja visual loop-closure memory ONLY when novel + visually distinctive + >120u apart!
+        # Write to Voja visual loop-closure memory branchlessly ONLY when novel + distinctive + >120u apart!
         lc_write = (novelty > 0.65) & (vsp_std > 0.025) & (dist_last_write > 120.0)
-        if bool(lc_write.any().item()):
-            w_idx = torch.nonzero(lc_write, as_tuple=False).squeeze(-1)
-            slots = self.lc_ptr[w_idx] % VOJA_LC_SLOTS
-            self.lc_keys[w_idx, slots] = query_key[w_idx]
-            self.lc_poses[w_idx, slots] = self.pose_xy[w_idx]
-            self.lc_valid[w_idx, slots] = True
-            self.lc_ptr[w_idx] += 1
-            self.lc_last_write_xy[w_idx] = self.pose_xy[w_idx]
+        slot_arange_lc = torch.arange(VOJA_LC_SLOTS, device=self.device).unsqueeze(0)
+        lc_slot_mask = (slot_arange_lc == (self.lc_ptr % VOJA_LC_SLOTS).unsqueeze(1)) & lc_write.unsqueeze(1)
+        self.lc_keys = torch.where(lc_slot_mask.unsqueeze(2), query_key.unsqueeze(1), self.lc_keys)
+        self.lc_poses = torch.where(lc_slot_mask.unsqueeze(2), self.pose_xy.unsqueeze(1), self.lc_poses)
+        self.lc_valid = self.lc_valid | lc_slot_mask
+        self.lc_ptr.add_(lc_write.long())
+        self.lc_last_write_xy = torch.where(lc_write.unsqueeze(1), self.pose_xy, self.lc_last_write_xy)
 
-        # 4. Lift-Gated Proprioceptive Wall Stamping (`|dz| < 0.5 u/tic`)
+        # 4. Lift-Gated Proprioceptive Wall Stamping (`|dz| < 0.5 u/tic`, branchless!)
         self.wall_f_re.mul_(0.9994)
         self.wall_f_im.mul_(0.9994)
-        if bool(tactile_stall_any.any().item()):
-            w_dx = 48.0 * hd_cos
-            w_dy = 48.0 * hd_sin
-            ws_re, ws_im = self._encode_shift(w_dx, w_dy, self.wx_fine, self.wy_fine)
-            wp_re, wp_im = self._cmul(self.pos_f_re, self.pos_f_im, ws_re, ws_im)
-            cur_w = ((self.wall_f_re * wp_re + self.wall_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
-            w_gain = (tactile_stall_any.float() * 0.55 * (1.0 - cur_w)).unsqueeze(1)
-            self.wall_f_re.add_(w_gain * wp_re)
-            self.wall_f_im.add_(w_gain * wp_im)
+        w_dx = 48.0 * hd_cos
+        w_dy = 48.0 * hd_sin
+        ws_re, ws_im = self._encode_shift(w_dx, w_dy, self.wx_fine, self.wy_fine)
+        wp_re, wp_im = self._cmul(self.pos_f_re, self.pos_f_im, ws_re, ws_im)
+        cur_w = ((self.wall_f_re * wp_re + self.wall_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
+        w_gain = (tactile_stall_any.float() * 0.55 * (1.0 - cur_w)).unsqueeze(1)
+        self.wall_f_re.add_(w_gain * wp_re)
+        self.wall_f_im.add_(w_gain * wp_im)
 
         # 5. Positive-Only Episodic Salience Memory (`R2-4`: NEVER bind negative pain!)
         self.sal_f_re.mul_(0.9985)
@@ -568,18 +566,18 @@ class BatchedHexSSPHippocampus:
         self.sal_f_re.add_(sal_add * self.pos_f_re)
         self.sal_f_im.add_(sal_add * self.pos_f_im)
 
-        # 6. GPU 33x33 Local Bellman Wavefront (`frontier_dir` & `salient_mem_dir`)
-        vis_f_grid = self._decode_local_grid(
-            self.vis_f_re, self.vis_f_im, self.pos_f_re, self.pos_f_im, self.grid_cos_f, self.grid_sin_f
-        ).clamp(0.0, 1.0)
+        # 6. Fused GPU 33x33 Local Bellman Wavefront (`frontier_dir` & `salient_mem_dir`)
+        # Batch all 3 fine-scale decodes into a single `[3*B, M] @ [M, R*R]` GEMM!
+        pos_f3_re = self.pos_f_re.repeat(3, 1)
+        pos_f3_im = self.pos_f_im.repeat(3, 1)
+        mem_f3_re = torch.cat([self.vis_f_re, self.wall_f_re, self.sal_f_re], dim=0)
+        mem_f3_im = torch.cat([self.vis_f_im, self.wall_f_im, self.sal_f_im], dim=0)
+        loc3_re, loc3_im = self._cmul_conj_b(mem_f3_re, mem_f3_im, pos_f3_re, pos_f3_im)
+        fine_grids = (loc3_re @ self.grid_cos_f + loc3_im @ self.grid_sin_f).clamp(0.0, 1.0).view(3, self.B, 1, self.wf_res, self.wf_res)
+        vis_f_grid, wall_grid, sal_grid = fine_grids[0], fine_grids[1], fine_grids[2]
+
         vis_c_grid = self._decode_local_grid(
             self.vis_c_re, self.vis_c_im, self.pos_c_re, self.pos_c_im, self.grid_cos_c, self.grid_sin_c
-        ).clamp(0.0, 1.0)
-        wall_grid = self._decode_local_grid(
-            self.wall_f_re, self.wall_f_im, self.pos_f_re, self.pos_f_im, self.grid_cos_f, self.grid_sin_f
-        ).clamp(0.0, 1.0)
-        sal_grid = self._decode_local_grid(
-            self.sal_f_re, self.sal_f_im, self.pos_f_re, self.pos_f_im, self.grid_cos_f, self.grid_sin_f
         ).clamp(0.0, 1.0)
 
         wall_block = ((wall_grid - 0.22) / 0.38).clamp(0.0, 1.0)
@@ -587,33 +585,28 @@ class BatchedHexSSPHippocampus:
         g_cond[:, :, self.wf_half, self.wf_half] = 0.95
 
         src_frontier = ((1.0 - 0.65 * vis_f_grid - 0.35 * vis_c_grid).clamp(0.0, 1.0)) * (1.0 - wall_block) * self.center_excl_mask
-        wf_frontier = self._propagate_wavefront(g_cond, src_frontier)
-        fr_cos, fr_sin, fr_mag = self._extract_egocentric_dir(wf_frontier, hd_cos, hd_sin)
-
         src_salient = ((sal_grid - 0.12).clamp(0.0, 1.0)) * (1.0 - wall_block) * self.center_excl_mask
-        wf_salient = self._propagate_wavefront(g_cond, src_salient)
+        wf_frontier, wf_salient = self._propagate_wavefront_pair(g_cond, src_frontier, src_salient)
+        fr_cos, fr_sin, fr_mag = self._extract_egocentric_dir(wf_frontier, hd_cos, hd_sin)
         sal_cos, sal_sin, sal_mag = self._extract_egocentric_dir(wf_salient, hd_cos, hd_sin)
 
-        # 7. Online Voja + PES Place Cells (`place_safety`, `place_reward`)
+        # 7. Online Voja + PES Place Cells (`place_safety`, `place_reward`, branchless!)
         diff_pc = self.pc_centers - self.pose_xy.unsqueeze(1)  # [B, K_pc, 2]
         dist2_pc = (diff_pc ** 2).sum(dim=2)                   # [B, K_pc]
         act_pc = torch.exp(-dist2_pc / (2.0 * 140.0 * 140.0)) * self.pc_valid.float()
         act_sum = act_pc.sum(dim=1)
 
-        # Allocate new Voja place cell if current area has low coverage
         need_pc = act_sum < 0.35
-        if bool(need_pc.any().item()):
-            p_idx = torch.nonzero(need_pc, as_tuple=False).squeeze(-1)
-            pslots = self.pc_ptr[p_idx] % VOJA_PLACE_CELLS
-            self.pc_centers[p_idx, pslots] = self.pose_xy[p_idx]
-            self.pc_valid[p_idx, pslots] = True
-            self.pc_w_safety[p_idx, pslots] = 0.0
-            self.pc_w_reward[p_idx, pslots] = 0.0
-            self.pc_ptr[p_idx] += 1
-            # Recompute activation cleanly
-            diff_pc = self.pc_centers - self.pose_xy.unsqueeze(1)
-            act_pc = torch.exp(-(diff_pc ** 2).sum(dim=2) / (2.0 * 140.0 * 140.0)) * self.pc_valid.float()
-            act_sum = act_pc.sum(dim=1)
+        slot_arange_pc = torch.arange(VOJA_PLACE_CELLS, device=self.device).unsqueeze(0)
+        pc_slot_mask = (slot_arange_pc == (self.pc_ptr % VOJA_PLACE_CELLS).unsqueeze(1)) & need_pc.unsqueeze(1)
+        self.pc_centers = torch.where(pc_slot_mask.unsqueeze(2), self.pose_xy.unsqueeze(1), self.pc_centers)
+        self.pc_valid = self.pc_valid | pc_slot_mask
+        self.pc_w_safety = torch.where(pc_slot_mask, torch.zeros_like(self.pc_w_safety), self.pc_w_safety)
+        self.pc_w_reward = torch.where(pc_slot_mask, torch.zeros_like(self.pc_w_reward), self.pc_w_reward)
+        self.pc_ptr.add_(need_pc.long())
+        # Add newly allocated center activation (`exp(0) = 1.0`) directly without recomputing distances!
+        act_pc = torch.where(pc_slot_mask, torch.ones_like(act_pc), act_pc)
+        act_sum = act_pc.sum(dim=1)
 
         norm_act = act_pc / act_sum.clamp(min=1e-4).unsqueeze(1)
         place_safety = (norm_act * self.pc_w_safety).sum(dim=1).clamp(-1.0, 1.0)

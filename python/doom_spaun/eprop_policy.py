@@ -1,0 +1,1075 @@
+"""Forward-in-Time `e-prop` Recurrent Spiking ALIF + Spiking LMU Actor-Critic (`eprop_policy.py`).
+
+STRICTLY ZERO BACKPROPAGATION / ZERO BPTT:
+  - Every parameter has `requires_grad = False` and every rollout/update executes inside
+    `torch.no_grad()` — PyTorch autograd is structurally disabled.
+  - Exact Bellec et al. (Nature Communications 2020) reward-based `e-prop` with:
+      * 50% LIF + 50% Adaptive-Threshold ALIF (`N_rec = 768`, log-spaced `tau_a in [0.3s, 5.0s]`)
+      * `K_sub = 12` sub-steps per 4-tic policy step (`dt_sub = 9.5238 ms` = exact `3` sub-steps
+        per 35 Hz DOOM tic, `105 Hz` Nyquist ceiling, target firing homeostasis `5–18 Hz`)
+      * Exact rank-2 LIF input-trace factorization + ALIF-only adaptation trace allocation (`R2-5`)
+      * Clean 8-channel 3-timescale ZOH-discretized Spiking LMU (`0.5s, 2.0s, 18.0s`, `q = 6`,
+        exact match to `crates/brain-model/src/lmu.rs`, zero semantic dependencies!)
+      * Continuous `tanh`-squashed Normal heads (`fwd, strafe, turn`) with `sigma^2`-scaled natural
+        score sensitivity + bounded `log_std in [-1.8, -0.2]` (`P1-1`)
+      * Discrete Bernoulli heads (`attack, use, weapon_switch`) with deterministic I&F motor
+        accumulator option for zero-collapse eval (`P2-1`)
+      * PopArt Affine Value Critic (`R2-1`: exact backward-view TD(lambda_V) telescoping across
+        10,000x reward scales!)
+      * Uncentered EMA-RMS dopamine TD scaling (`P1-1`: NEVER subtracts batch mean across maps!)
+      * Direct entropy ascent outside `delta_t * E_t` (`P1-1`)
+      * Synapse-local AdamW (`eps = 1e-5`, zero weight decay on biases, `log_std`, & PopArt head)
+      * Strict per-env reset masking after terminal updates + optional forward-in-time supervised
+        `e-prop` update (`L_sup = B @ (y - y*)`) & Critic-only warmup (`freeze_actor=True`)
+      * Binary `DSEPR001` exporter/loader matching Phase 3 Rust `crates/brain-model/src/eprop_policy.rs`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import struct
+from typing import Optional
+import numpy as np
+import torch
+
+EPROP_WEIGHTS_MAGIC: bytes = b"DSEPR001"
+
+LMU_CHANNELS: int = 8
+LMU_ORDER: int = 6
+LMU_DIM: int = LMU_CHANNELS * LMU_ORDER  # 48
+LMU_THETAS: tuple[float, ...] = (0.50, 0.50, 0.50, 2.00, 2.00, 2.00, 2.00, 18.00)
+
+N_CONT_ACTIONS: int = 3  # [move_fwd, strafe, turn_norm]
+N_DISC_ACTIONS: int = 3  # [attack, use, weapon_switch]
+N_TOTAL_ACTIONS: int = N_CONT_ACTIONS + N_DISC_ACTIONS  # 6
+MAX_TURN_4TIC_DEG: float = 38.0  # 4 tics * 9.5 deg/tic
+
+
+# ---------------------------------------------------------------------------
+# Exact ZOH Orthonormal Shifted Legendre Delay Network (Matches Rust `lmu.rs`)
+# ---------------------------------------------------------------------------
+
+def compute_lmu_zoh(dt_step: float, theta_sec: float, order: int = LMU_ORDER) -> tuple[np.ndarray, np.ndarray]:
+    """Exact scaling-and-squaring matrix exponential matching `crates/brain-model/src/lmu.rs`."""
+    n = order + 1
+    m = np.zeros((n, n), dtype=np.float64)
+    scale = float(dt_step) / float(theta_sec)
+    for i in range(order):
+        si = math.sqrt(2 * i + 1)
+        for j in range(order):
+            sj = math.sqrt(2 * j + 1)
+            a_ij = -1.0 if (i < j or ((i - j) % 2 == 0)) else 1.0
+            m[i, j] = si * sj * a_ij * scale
+        b_i = 1.0 if (i % 2 == 0) else -1.0
+        m[i, order] = si * b_i * scale
+
+    s = 4
+    m *= 1.0 / float(1 << s)
+    res = np.eye(n, dtype=np.float64)
+    term = np.eye(n, dtype=np.float64)
+    for k in range(1, 11):
+        term = (term @ m) / float(k)
+        res = res + term
+    for _ in range(s):
+        res = res @ res
+    return res[:order, :order].astype(np.float32), res[:order, order].astype(np.float32)
+
+
+class BatchedSpikingLmu:
+    """Clean 8-channel 3-timescale ZOH LMU (`0.5s, 2.0s, 18.0s`, `q=6`, zero semantic deps)."""
+
+    def __init__(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dt_step: float = 4.0 / 35.0,
+    ) -> None:
+        self.B = int(batch_size)
+        self.device = device
+        self.dt_step = float(dt_step)
+
+        ads = []
+        bds = []
+        for th in LMU_THETAS:
+            ad, bd = compute_lmu_zoh(dt_step, th, LMU_ORDER)
+            ads.append(ad)
+            bds.append(bd)
+        self.Ad = torch.from_numpy(np.stack(ads, axis=0)).to(device)  # [8, 6, 6]
+        self.Bd = torch.from_numpy(np.stack(bds, axis=0)).to(device)  # [8, 6]
+        self.state = torch.zeros((self.B, LMU_CHANNELS, LMU_ORDER), device=device, dtype=torch.float32)
+
+    @torch.no_grad()
+    def reset_mask(self, mask: Optional[torch.Tensor] = None) -> None:
+        if mask is None:
+            self.state.zero_()
+        elif bool(mask.any().item()):
+            self.state[mask.to(device=self.device, dtype=torch.bool)] = 0.0
+
+    @torch.no_grad()
+    def step(self, u: torch.Tensor) -> torch.Tensor:
+        """Advance 8-channel LMU by `dt_step`. `u: [B, 8]` -> returns flat `[B, 48]`."""
+        # state[b, c, i] = sum_j Ad[c, i, j] * state[b, c, j] + Bd[c, i] * u[b, c]
+        nxt = torch.einsum("cij,bcj->bci", self.Ad, self.state) + u.unsqueeze(-1) * self.Bd.unsqueeze(0)
+        self.state.copy_(nxt.clamp(-3.0, 3.0))
+        return self.state.reshape(self.B, LMU_DIM)
+
+
+# ---------------------------------------------------------------------------
+# Synapse-Local AdamW Optimizer (Zero Backprop — Local Metaplasticity!)
+# ---------------------------------------------------------------------------
+
+class _LocalAdamWSlot:
+    """Per-synapse first & second moment accumulators (`m_ji, v_ji`), strictly local & `no_grad`."""
+
+    def __init__(self, shape: tuple[int, ...], device: torch.device, weight_decay: float = 0.0) -> None:
+        self.m = torch.zeros(shape, device=device, dtype=torch.float32)
+        self.v = torch.zeros(shape, device=device, dtype=torch.float32)
+        self.weight_decay = float(weight_decay)
+
+    @torch.no_grad()
+    def step(
+        self,
+        param: torch.Tensor,
+        grad: torch.Tensor,
+        lr: float,
+        step_idx: int,
+        beta1: float = 0.9,
+        beta2: float = 0.999,
+        eps: float = 1e-5,
+    ) -> None:
+        # Note: `grad` here is ascent direction (`+delta_W`), so we ADD the normalized step!
+        self.m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+        self.v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+        bc1 = 1.0 - (beta1 ** step_idx)
+        bc2 = 1.0 - (beta2 ** step_idx)
+        m_hat = self.m / bc1
+        v_hat = self.v / bc2
+        if self.weight_decay > 0.0:
+            param.mul_(1.0 - lr * self.weight_decay)
+        param.addcdiv_(m_hat, v_hat.sqrt().add_(eps), value=lr)
+
+
+# ---------------------------------------------------------------------------
+# Core Forward-in-Time `e-prop` ALIF + LIF Actor-Critic Policy
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EpropConfig:
+    d_in: int = 1674
+    n_lif: int = 384
+    n_alif: int = 384
+    k_substeps: int = 12
+    dt_sub: float = 4.0 / (35.0 * 12.0)  # 9.5238 ms = exact 3 sub-steps per 35 Hz tic
+    tau_m: float = 0.020
+    tau_a_min: float = 0.30
+    tau_a_max: float = 5.00
+    beta_a: float = 0.18
+    v_th: float = 1.0
+    tau_out: float = 0.040
+    gamma_pd: float = 0.30
+    gamma: float = 0.99
+    lambda_pi: float = 0.92
+    lambda_v: float = 0.92
+    lr: float = 3.0e-4
+    critic_coef: float = 0.50
+    entropy_coef: float = 0.015
+    reg_rate_coef: float = 0.08
+    target_rate_hz: float = 10.0
+    weight_decay: float = 1.0e-4
+    max_grad_norm: float = 2.0
+    popart_beta: float = 0.002
+    td_rms_beta: float = 0.01
+    log_std_min: float = -1.8
+    log_std_max: float = -0.2
+    init_log_std: float = -0.65
+    use_random_feedback: bool = False
+    seed: int = 2026
+
+
+class EpropActorCritic:
+    """Batched GPU forward-in-time `e-prop` ALIF+LIF Actor-Critic (100% `torch.no_grad()`)."""
+
+    def __init__(self, cfg: EpropConfig, batch_size: int, device: torch.device | str = "cpu") -> None:
+        self.cfg = cfg
+        self.B = int(batch_size)
+        self.device = torch.device(device)
+        self.d_in = int(cfg.d_in)
+        self.n_lif = int(cfg.n_lif)
+        self.n_alif = int(cfg.n_alif)
+        self.n_rec = self.n_lif + self.n_alif
+        self.k_sub = int(cfg.k_substeps)
+
+        # Membrane, readout, and adaptation decay constants
+        self.alpha = float(math.exp(-cfg.dt_sub / cfg.tau_m))
+        self.one_m_alpha = 1.0 - self.alpha
+        self.kappa = float(math.exp(-cfg.dt_sub / cfg.tau_out))
+        self.one_m_kappa = 1.0 - self.kappa
+        self.kappa_pow_k = float(self.kappa ** self.k_sub)
+
+        # Log-spaced ALIF adaptation timescales in [tau_a_min, tau_a_max]
+        if self.n_alif > 0:
+            tau_a_np = np.geomspace(cfg.tau_a_min, cfg.tau_a_max, self.n_alif).astype(np.float32)
+            rho_alif = np.exp(-cfg.dt_sub / tau_a_np).astype(np.float32)
+        else:
+            rho_alif = np.zeros(0, dtype=np.float32)
+        self.rho_alif = torch.from_numpy(rho_alif).to(self.device)  # [n_alif]
+        self.beta_alif = float(cfg.beta_a)
+        self.v_th = float(cfg.v_th)
+        self.gamma_pd = float(cfg.gamma_pd)
+
+        # Precompute exact alpha^(s+1) powers as Python floats (ZERO GPU->CPU syncs in sub-step loop!)
+        self.alpha_pows: list[float] = [float(self.alpha ** (s + 1)) for s in range(self.k_sub)]
+        self.kappa_weights: list[float] = [
+            float(self.one_m_kappa * (self.kappa ** (self.k_sub - (s + 1)))) for s in range(self.k_sub)
+        ]
+        self.c1_alphas: list[float] = [kw * ap for kw, ap in zip(self.kappa_weights, self.alpha_pows)]
+        self.c2_alphas: list[float] = [kw * (1.0 - ap) for kw, ap in zip(self.kappa_weights, self.alpha_pows)]
+
+        # Deterministic weight initialization (all requires_grad = False!)
+        gen = torch.Generator(device=self.device).manual_seed(cfg.seed)
+        in_scale = 0.85 / math.sqrt(self.d_in)
+        rec_scale = 0.65 / math.sqrt(self.n_rec)
+        out_scale = 0.25 / math.sqrt(self.n_rec)
+
+        self.w_in = torch.randn((self.n_rec, self.d_in), generator=gen, device=self.device) * in_scale
+        self.w_rec = torch.randn((self.n_rec, self.n_rec), generator=gen, device=self.device) * rec_scale
+        self.w_rec.fill_diagonal_(0.0)
+        # Positive tonic bias so neurons start firing smoothly around ~8-12 Hz (never dead!)
+        self.b_rec = torch.full((self.n_rec,), 0.42, device=self.device, dtype=torch.float32)
+
+        self.w_actor_mu = torch.randn((N_CONT_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
+        self.b_actor_mu = torch.zeros((N_CONT_ACTIONS,), device=self.device, dtype=torch.float32)
+        self.log_std = torch.full((N_CONT_ACTIONS,), cfg.init_log_std, device=self.device, dtype=torch.float32)
+
+        self.w_actor_disc = torch.randn((N_DISC_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
+        # Start discrete probabilities moderate (~0.18 attack, ~0.12 use, ~0.05 weapon_switch)
+        self.b_actor_disc = torch.tensor([-1.5, -2.0, -3.0], device=self.device, dtype=torch.float32)
+
+        self.w_critic = torch.zeros((self.n_rec,), device=self.device, dtype=torch.float32)
+        self.b_critic = torch.zeros((1,), device=self.device, dtype=torch.float32)
+
+        # Optional fixed random feedback alignment matrices (symmetric uses live transpose)
+        if cfg.use_random_feedback:
+            self.B_mu = torch.randn((N_CONT_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
+            self.B_disc = torch.randn((N_DISC_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
+            self.B_critic = torch.randn((self.n_rec,), generator=gen, device=self.device) * out_scale
+        else:
+            self.B_mu = None
+            self.B_disc = None
+            self.B_critic = None
+
+        # Frozen observation normalization stats (identity by default; exported in DSEPR001)
+        self.obs_mean = torch.zeros((self.d_in,), device=self.device, dtype=torch.float32)
+        self.obs_inv_std = torch.ones((self.d_in,), device=self.device, dtype=torch.float32)
+
+        # PopArt Affine Value Normalization stats (`R2-1`)
+        self.pop_mu: float = 0.0
+        self.pop_nu: float = 1.0
+        self.pop_sigma: float = 1.0
+        # Uncentered EMA-RMS TD scaling (`P1-1`)
+        self.td_rms_sq: float = 1.0
+
+        # Synapse-local AdamW moments (`< 15 MB` total, NO weight decay on biases / log_std / PopArt!)
+        wd = cfg.weight_decay
+        self.opt_step: int = 0
+        self.opt_w_in = _LocalAdamWSlot(self.w_in.shape, self.device, weight_decay=wd)
+        self.opt_w_rec = _LocalAdamWSlot(self.w_rec.shape, self.device, weight_decay=wd)
+        self.opt_b_rec = _LocalAdamWSlot(self.b_rec.shape, self.device, weight_decay=0.0)
+        self.opt_w_mu = _LocalAdamWSlot(self.w_actor_mu.shape, self.device, weight_decay=wd)
+        self.opt_b_mu = _LocalAdamWSlot(self.b_actor_mu.shape, self.device, weight_decay=0.0)
+        self.opt_log_std = _LocalAdamWSlot(self.log_std.shape, self.device, weight_decay=0.0)
+        self.opt_w_disc = _LocalAdamWSlot(self.w_actor_disc.shape, self.device, weight_decay=wd)
+        self.opt_b_disc = _LocalAdamWSlot(self.b_actor_disc.shape, self.device, weight_decay=0.0)
+        self.opt_w_critic = _LocalAdamWSlot(self.w_critic.shape, self.device, weight_decay=0.0)
+        self.opt_b_critic = _LocalAdamWSlot(self.b_critic.shape, self.device, weight_decay=0.0)
+
+        # Verify ZERO autograd tensors!
+        for p in self._all_params():
+            assert not p.requires_grad, "Backprop tensor detected in zero-BPTT EpropActorCritic!"
+
+        self._alloc_batch_state(self.B)
+
+    def _all_params(self) -> list[torch.Tensor]:
+        return [
+            self.w_in, self.w_rec, self.b_rec,
+            self.w_actor_mu, self.b_actor_mu, self.log_std,
+            self.w_actor_disc, self.b_actor_disc,
+            self.w_critic, self.b_critic,
+        ]
+
+    def _alloc_batch_state(self, B: int) -> None:
+        dev = self.device
+        self.B = int(B)
+        # Neuron states
+        self.v = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+        self.a = torch.zeros((B, self.n_alif), device=dev, dtype=torch.float32)
+        self.z_prev = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+        self.z_filt = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+        self.rate_ema = torch.full((self.n_rec,), self.cfg.target_rate_hz * self.cfg.dt_sub, device=dev, dtype=torch.float32)
+
+        # Deterministic I&F motor accumulator for eval (`P2-1`)
+        self.if_accum = torch.zeros((B, N_DISC_ACTIONS), device=dev, dtype=torch.float32)
+
+        # Factorized presynaptic voltage eligibility (`[B, D_in]` & `[B, N_rec]` -> < 1 MB!)
+        self.eps_v_in = torch.zeros((B, self.d_in), device=dev, dtype=torch.float32)
+        self.eps_v_rec = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+        self.eps_v_bias = torch.zeros((B,), device=dev, dtype=torch.float32)
+
+        # ALIF-only adaptation eligibility traces (`R2-5`: allocated ONLY on `n_alif` rows!)
+        self.eps_a_in = torch.zeros((B, self.n_alif, self.d_in), device=dev, dtype=torch.float32)
+        self.eps_a_rec = torch.zeros((B, self.n_alif, self.n_rec), device=dev, dtype=torch.float32)
+        self.eps_a_bias = torch.zeros((B, self.n_alif), device=dev, dtype=torch.float32)
+
+        # Readout-filtered local eligibilities `e_bar` carried across decision steps
+        self.e_bar_in = torch.zeros((B, self.n_rec, self.d_in), device=dev, dtype=torch.float32)
+        self.e_bar_rec = torch.zeros((B, self.n_rec, self.n_rec), device=dev, dtype=torch.float32)
+        self.e_bar_bias = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+
+        # Slow TD(lambda) modulated eligibility traces (`E_pi` & `E_V`)
+        self.E_pi_in = torch.zeros((B, self.n_rec, self.d_in), device=dev, dtype=torch.float32)
+        self.E_pi_rec = torch.zeros((B, self.n_rec, self.n_rec), device=dev, dtype=torch.float32)
+        self.E_pi_bias = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+
+        self.E_V_in = torch.zeros((B, self.n_rec, self.d_in), device=dev, dtype=torch.float32)
+        self.E_V_rec = torch.zeros((B, self.n_rec, self.n_rec), device=dev, dtype=torch.float32)
+        self.E_V_bias = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+
+        self.E_out_mu = torch.zeros((B, N_CONT_ACTIONS, self.n_rec), device=dev, dtype=torch.float32)
+        self.E_out_b_mu = torch.zeros((B, N_CONT_ACTIONS), device=dev, dtype=torch.float32)
+        self.E_out_log_std = torch.zeros((B, N_CONT_ACTIONS), device=dev, dtype=torch.float32)
+        self.E_out_disc = torch.zeros((B, N_DISC_ACTIONS, self.n_rec), device=dev, dtype=torch.float32)
+        self.E_out_b_disc = torch.zeros((B, N_DISC_ACTIONS), device=dev, dtype=torch.float32)
+
+        self.E_out_critic = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
+        self.E_out_b_critic = torch.zeros((B,), device=dev, dtype=torch.float32)
+
+        # Cached step-t signals for online TD update
+        self.pending_g_mu = torch.zeros((B, N_CONT_ACTIONS), device=dev, dtype=torch.float32)
+        self.pending_g_log_std = torch.zeros((B, N_CONT_ACTIONS), device=dev, dtype=torch.float32)
+        self.pending_g_disc = torch.zeros((B, N_DISC_ACTIONS), device=dev, dtype=torch.float32)
+        self.pending_ent_disc = torch.zeros((B, N_DISC_ACTIONS), device=dev, dtype=torch.float32)
+        self.pending_value = torch.zeros((B,), device=dev, dtype=torch.float32)
+        self.last_value = torch.zeros((B,), device=dev, dtype=torch.float32)
+        self.last_mean_hz: float = 0.0
+
+    @torch.no_grad()
+    def reset_fast_state_mask(self, mask: Optional[torch.Tensor] = None) -> None:
+        """Zero neuron & fast sub-step trace states for done/truncated envs BEFORE advancing `x_{t+1}`."""
+        fast_tensors = (
+            self.v, self.a, self.z_prev, self.z_filt, self.if_accum,
+            self.eps_v_in, self.eps_v_rec, self.eps_v_bias,
+            self.eps_a_in, self.eps_a_rec, self.eps_a_bias,
+            self.e_bar_in, self.e_bar_rec, self.e_bar_bias,
+        )
+        if mask is None:
+            for t in fast_tensors:
+                t.zero_()
+            return
+        if not bool(mask.any().item()):
+            return
+        m = mask.to(device=self.device, dtype=torch.bool)
+        for t in fast_tensors:
+            t[m] = 0.0
+
+    @torch.no_grad()
+    def reset_slow_traces_mask(self, mask: Optional[torch.Tensor] = None) -> None:
+        """Zero slow TD(lambda) traces AFTER applying step `t`'s terminal update (`P1-1`)."""
+        slow_tensors = (
+            self.E_pi_in, self.E_pi_rec, self.E_pi_bias,
+            self.E_V_in, self.E_V_rec, self.E_V_bias,
+            self.E_out_mu, self.E_out_b_mu, self.E_out_log_std,
+            self.E_out_disc, self.E_out_b_disc,
+            self.E_out_critic, self.E_out_b_critic,
+        )
+        if mask is None:
+            for t in slow_tensors:
+                t.zero_()
+            return
+        if not bool(mask.any().item()):
+            return
+        m = mask.to(device=self.device, dtype=torch.bool)
+        for t in slow_tensors:
+            t[m] = 0.0
+
+    @torch.no_grad()
+    def reset_mask(self, mask: Optional[torch.Tensor] = None) -> None:
+        """Zero ALL neuron states & eligibility traces for done/truncated envs (`P1-1`)."""
+        self.reset_fast_state_mask(mask)
+        self.reset_slow_traces_mask(mask)
+
+    @torch.no_grad()
+    def forward_step(
+        self,
+        x_raw: torch.Tensor,
+        deterministic: bool = False,
+        update_traces: bool = True,
+        commit_slow: bool = True,
+        rng: Optional[torch.Generator] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Run `K_sub = 12` exact spiking LIF+ALIF sub-steps and sample 6-ch DOOM motor commands.
+
+        When `commit_slow=False` (used in exact 1-step online TD loop), neuron states & `e_bar`
+        advance to `t+1` and return `V_{t+1}` while leaving step `t`'s `E_pi, E_V, last_value`
+        untouched until `apply_td_update(...)` + `commit_slow_traces()` are called!
+        """
+        x = (x_raw - self.obs_mean) * self.obs_inv_std
+        i_in = x @ self.w_in.T + self.b_rec  # [B, N_rec] — computed ONCE across all K_sub!
+
+        n_lif = self.n_lif
+        n_alif = self.n_alif
+        alpha = self.alpha
+        one_m_a = self.one_m_alpha
+        kappa = self.kappa
+        one_m_k = self.one_m_kappa
+        v_th = self.v_th
+        g_pd = self.gamma_pd
+        beta_a = self.beta_alif
+
+        # Save pre-step input voltage trace for exact rank-2 LIF factorization
+        eps_v_in_start = self.eps_v_in.clone() if update_traces else None
+        eps_v_bias_start = self.eps_v_bias.clone() if update_traces else None
+        c1_lif = torch.zeros((self.B, n_lif), device=self.device) if update_traces else None
+        c2_lif = torch.zeros((self.B, n_lif), device=self.device) if update_traces else None
+
+        if update_traces:
+            # Decay carried readout-filtered eligibilities by kappa^K_sub for LIF input/bias
+            # and decay recurrent / ALIF eligibilities inside the loop!
+            self.e_bar_in[:, :n_lif, :].mul_(self.kappa_pow_k)
+            self.e_bar_bias[:, :n_lif].mul_(self.kappa_pow_k)
+
+        spike_sum = torch.zeros((self.n_rec,), device=self.device)
+
+        for s in range(self.k_sub):
+            # Recurrent + feedforward synaptic drive
+            i_tot = i_in + self.z_prev @ self.w_rec.T
+
+            # Update presynaptic voltage traces BEFORE z_prev is overwritten
+            if update_traces:
+                self.eps_v_in.mul_(alpha).add_(x, alpha=one_m_a)
+                self.eps_v_rec.mul_(alpha).add_(self.z_prev, alpha=one_m_a)
+                self.eps_v_bias.mul_(alpha).add_(one_m_a)
+
+            # Adaptive threshold update on ALIF neurons (`a^s = rho * a^{s-1} + z_prev_alif`)
+            if n_alif > 0:
+                self.a.mul_(self.rho_alif).add_(self.z_prev[:, n_lif:])
+                a_thr_alif = v_th + beta_a * self.a
+
+            # Membrane voltage update (exact Bellec et al. 2020 soft threshold reset!)
+            self.v.mul_(alpha).add_(i_tot, alpha=one_m_a)
+            if n_alif > 0:
+                self.v[:, :n_lif].sub_(self.z_prev[:, :n_lif] * v_th)
+                self.v[:, n_lif:].sub_(self.z_prev[:, n_lif:] * a_thr_alif)
+            else:
+                self.v.sub_(self.z_prev * v_th)
+
+            # Threshold comparison & local surrogate pseudo-derivative `psi`
+            if n_alif > 0:
+                thr_all = torch.empty_like(self.v)
+                thr_all[:, :n_lif] = v_th
+                thr_all[:, n_lif:] = a_thr_alif
+            else:
+                thr_all = v_th
+
+            v_scaled = (self.v - thr_all) / v_th
+            z = (v_scaled >= 0.0).float()
+            psi = g_pd * (1.0 - v_scaled.abs()).clamp(min=0.0)
+
+            self.z_prev.copy_(z)
+            self.z_filt.mul_(kappa).add_(z, alpha=one_m_k)
+            spike_sum.add_(z.mean(dim=0))
+
+            if update_traces:
+                # 1. LIF input & bias: O(B * n_lif) rank-2 scalar accumulation (ZERO [B, n_lif, D_in] ops or syncs!)
+                psi_lif = psi[:, :n_lif]
+                c1_lif.add_(psi_lif, alpha=self.c1_alphas[s])
+                c2_lif.add_(psi_lif, alpha=self.c2_alphas[s])
+
+                # 2. Recurrent eligibility `e_bar_rec` (all 768 rows, rank-1 for LIF, ALIF uses eps_a_rec)
+                self.e_bar_rec.mul_(kappa)
+                self.e_bar_rec[:, :n_lif, :].add_(
+                    psi_lif.unsqueeze(2) * self.eps_v_rec.unsqueeze(1), alpha=one_m_k
+                )
+
+                # 3. ALIF-only adaptation & local eligibility (`n_alif` rows only — R2-5!)
+                if n_alif > 0:
+                    psi_a = psi[:, n_lif:]  # [B, n_alif]
+                    rho_eff = self.rho_alif.unsqueeze(0) - psi_a * beta_a  # [B, n_alif]
+
+                    # Local instantaneous eligibility e_ji^s = psi_j^s * (eps_v_i^s - beta * eps_a_ji^{s-1})
+                    # Input ALIF
+                    e_inst_in = psi_a.unsqueeze(2) * (self.eps_v_in.unsqueeze(1) - beta_a * self.eps_a_in)
+                    self.e_bar_in[:, n_lif:, :].mul_(kappa).add_(e_inst_in, alpha=one_m_k)
+                    self.eps_a_in.mul_(rho_eff.unsqueeze(2)).add_(psi_a.unsqueeze(2) * self.eps_v_in.unsqueeze(1))
+
+                    # Recurrent ALIF
+                    e_inst_rec = psi_a.unsqueeze(2) * (self.eps_v_rec.unsqueeze(1) - beta_a * self.eps_a_rec)
+                    self.e_bar_rec[:, n_lif:, :].add_(e_inst_rec, alpha=one_m_k)
+                    self.eps_a_rec.mul_(rho_eff.unsqueeze(2)).add_(psi_a.unsqueeze(2) * self.eps_v_rec.unsqueeze(1))
+
+                    # Bias ALIF
+                    e_inst_b = psi_a * (self.eps_v_bias.unsqueeze(1) - beta_a * self.eps_a_bias)
+                    self.e_bar_bias[:, n_lif:].mul_(kappa).add_(e_inst_b, alpha=one_m_k)
+                    self.eps_a_bias.mul_(rho_eff).add_(psi_a * self.eps_v_bias.unsqueeze(1))
+
+        # Finalize exact rank-2 LIF input & bias `e_bar` ONCE after all 12 sub-steps!
+        if update_traces:
+            self.e_bar_in[:, :n_lif, :].add_(
+                c1_lif.unsqueeze(2) * eps_v_in_start.unsqueeze(1) + c2_lif.unsqueeze(2) * x.unsqueeze(1)
+            )
+            self.e_bar_bias[:, :n_lif].add_(c1_lif * eps_v_bias_start.unsqueeze(1) + c2_lif)
+            # Enforce zero diagonal on recurrent eligibility (no self-connections)
+            diag_idx = torch.arange(self.n_rec, device=self.device)
+            self.e_bar_rec[:, diag_idx, diag_idx] = 0.0
+
+        # Track firing rate EMA (spikes per sub-step -> Hz = rate / dt_sub)
+        step_rate = spike_sum / float(self.k_sub)
+        self.rate_ema.mul_(0.98).add_(step_rate, alpha=0.02)
+        self.last_mean_hz = float((step_rate.mean() / self.cfg.dt_sub).item())
+
+        # Readout heads from filtered spikes `self.z_filt`
+        mu = self.z_filt @ self.w_actor_mu.T + self.b_actor_mu  # [B, 3]
+        mu = mu.clamp(-3.5, 3.5)
+        std = torch.exp(self.log_std).unsqueeze(0)              # [1, 3]
+
+        logits = (self.z_filt @ self.w_actor_disc.T + self.b_actor_disc).clamp(-6.0, 6.0)
+        probs = torch.sigmoid(logits)
+
+        y_val = self.z_filt @ self.w_critic + self.b_critic     # [B]
+        v_unnorm = self.pop_sigma * y_val + self.pop_mu
+
+        if deterministic:
+            u_act = mu
+            a_cont = torch.tanh(u_act)
+            # Deterministic I&F motor accumulator (`P2-1`: prevents `p=0.30` collapse!)
+            self.if_accum.add_(probs)
+            a_disc = (self.if_accum >= 1.0).float()
+            self.if_accum.sub_(a_disc)
+        else:
+            eps_noise = torch.randn(mu.shape, generator=rng, device=self.device)
+            u_act = mu + std * eps_noise
+            a_cont = torch.tanh(u_act)
+            u_rand = torch.rand(probs.shape, generator=rng, device=self.device)
+            a_disc = (u_rand < probs).float()
+
+        # Package 6-channel DOOM motor command
+        actions_env = torch.empty((self.B, N_TOTAL_ACTIONS), device=self.device, dtype=torch.float32)
+        actions_env[:, 0] = a_cont[:, 0]
+        actions_env[:, 1] = a_cont[:, 1]
+        actions_env[:, 2] = a_cont[:, 2] * MAX_TURN_4TIC_DEG
+        actions_env[:, 3:6] = a_disc
+
+        if update_traces:
+            # 1. Exact sigma^2-scaled natural score sensitivity for continuous head (`P1-1`!)
+            g_mu = (u_act - mu).clamp(-2.5, 2.5)
+            g_log_std = (((u_act - mu) / std).pow(2) - 1.0).clamp(-3.0, 3.0) * 0.25
+            g_disc = a_disc - probs
+            ent_disc = -probs * (1.0 - probs) * logits
+
+            self.pending_g_mu.copy_(g_mu)
+            self.pending_g_log_std.copy_(g_log_std)
+            self.pending_g_disc.copy_(g_disc)
+            self.pending_ent_disc.copy_(ent_disc)
+            self.pending_value.copy_(v_unnorm)
+
+            if commit_slow:
+                self.commit_slow_traces()
+
+        aux = {
+            "mu": mu,
+            "disc_probs": probs,
+            "z_filt": self.z_filt,
+            "mean_hz": torch.tensor(self.last_mean_hz, device=self.device),
+        }
+        return actions_env, v_unnorm, aux
+
+    @torch.no_grad()
+    def commit_slow_traces(self) -> None:
+        """Accumulate the pending step's `(L_pi, e_bar, z_filt)` into slow TD(lambda) traces."""
+        w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu
+        w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
+        w_crit_fb = self.B_critic if self.B_critic is not None else self.w_critic
+
+        L_pi = self.pending_g_mu @ w_mu_fb + self.pending_g_disc @ w_disc_fb  # [B, N_rec]
+        L_V = w_crit_fb.unsqueeze(0)                                          # [1, N_rec]
+
+        gl_pi = self.cfg.gamma * self.cfg.lambda_pi
+        gl_v = self.cfg.gamma * self.cfg.lambda_v
+
+        self.E_pi_in.mul_(gl_pi).add_(L_pi.unsqueeze(2) * self.e_bar_in)
+        self.E_pi_rec.mul_(gl_pi).add_(L_pi.unsqueeze(2) * self.e_bar_rec)
+        self.E_pi_bias.mul_(gl_pi).add_(L_pi * self.e_bar_bias)
+
+        self.E_V_in.mul_(gl_v).add_(L_V.unsqueeze(2) * self.e_bar_in)
+        self.E_V_rec.mul_(gl_v).add_(L_V.unsqueeze(2) * self.e_bar_rec)
+        self.E_V_bias.mul_(gl_v).add_(L_V * self.e_bar_bias)
+
+        self.E_out_mu.mul_(gl_pi).add_(self.pending_g_mu.unsqueeze(2) * self.z_filt.unsqueeze(1))
+        self.E_out_b_mu.mul_(gl_pi).add_(self.pending_g_mu)
+        self.E_out_log_std.mul_(gl_pi).add_(self.pending_g_log_std)
+
+        self.E_out_disc.mul_(gl_pi).add_(self.pending_g_disc.unsqueeze(2) * self.z_filt.unsqueeze(1))
+        self.E_out_b_disc.mul_(gl_pi).add_(self.pending_g_disc)
+
+        self.E_out_critic.mul_(gl_v).add_(self.z_filt)
+        self.E_out_b_critic.mul_(gl_v).add_(1.0)
+        self.last_value.copy_(self.pending_value)
+
+    @torch.no_grad()
+    def predict_value_peek(self, x_raw: torch.Tensor) -> torch.Tensor:
+        """Peek at next-step `V(s_{t+1})` without mutating states (or call after next forward_step)."""
+        # In standard online TD(lambda) e-prop, we evaluate V_{t+1} directly from the NEXT `forward_step`
+        # before applying step `t`'s update — zero duplicate forward passes!
+        raise NotImplementedError("Use online 1-step delayed update (`apply_td_update`) with next `v_next`!")
+
+    @torch.no_grad()
+    def apply_td_update(
+        self,
+        rewards: torch.Tensor,
+        v_next: torch.Tensor,
+        dones: torch.Tensor,
+        truncs: torch.Tensor,
+        freeze_actor: bool = False,
+        lr_scale: float = 1.0,
+    ) -> dict[str, float]:
+        """Broadcast dopamine TD(lambda) update + PopArt affine rescaling + direct entropy + homeostasis.
+
+        MUST be called using step `t`'s cached traces & `self.last_value` alongside `(r_t, V_{t+1}, d_t, tr_t)`
+        BEFORE overwriting traces with step `t+1`!
+        """
+        done_f = dones.float()
+        trunc_f = truncs.float()
+        # Bootstrap: done -> 0; timeout trunc (and !done) -> V_t; continuing -> V_{t+1}
+        v_boot = torch.where(
+            done_f > 0.5,
+            torch.zeros_like(v_next),
+            torch.where(trunc_f > 0.5, self.last_value, v_next),
+        )
+        g_target = rewards + self.cfg.gamma * v_boot
+        td_raw = g_target - self.last_value  # Exact unnormalized TD error!
+
+        # 1. Exact PopArt Affine Value Normalization (`R2-1`: preserves V_hat & exact TD(lambda_V)!)
+        old_mu = self.pop_mu
+        old_sigma = self.pop_sigma
+        b_pop = self.cfg.popart_beta
+        g_mean = float(g_target.mean().item())
+        g_sq_mean = float((g_target * g_target).mean().item())
+        self.pop_mu = (1.0 - b_pop) * self.pop_mu + b_pop * g_mean
+        self.pop_nu = (1.0 - b_pop) * self.pop_nu + b_pop * g_sq_mean
+        self.pop_sigma = math.sqrt(max(self.pop_nu - self.pop_mu * self.pop_mu, 1e-3))
+
+        ratio = old_sigma / self.pop_sigma
+        self.w_critic.mul_(ratio)
+        self.b_critic.mul_(ratio).add_((old_mu - self.pop_mu) / self.pop_sigma)
+
+        # Normalized Critic TD error (`sigma_V` affine scaling -> exact telescoping!)
+        delta_v = (td_raw / max(self.pop_sigma, 0.1)).clamp(-5.0, 5.0)
+
+        # 2. Uncentered EMA-RMS Actor dopamine scaling (`P1-1`: NEVER subtract batch mean!)
+        td_sq = float((td_raw * td_raw).mean().item())
+        self.td_rms_sq = (1.0 - self.cfg.td_rms_beta) * self.td_rms_sq + self.cfg.td_rms_beta * td_sq
+        td_rms = math.sqrt(max(self.td_rms_sq, 1e-2))
+        delta_pi = (td_raw / td_rms).clamp(-5.0, 5.0)
+
+        inv_b = 1.0 / float(self.B)
+        c_v = self.cfg.critic_coef
+        c_h = self.cfg.entropy_coef
+        c_reg = self.cfg.reg_rate_coef
+
+        # 3. Compute batch-averaged forward `e-prop` ascent updates
+        # Readout Critic
+        g_w_crit = (delta_v.unsqueeze(1) * self.E_out_critic).sum(dim=0) * inv_b
+        g_b_crit = (delta_v * self.E_out_b_critic).sum(dim=0, keepdim=True) * inv_b
+
+        if freeze_actor:
+            g_w_mu = torch.zeros_like(self.w_actor_mu)
+            g_b_mu = torch.zeros_like(self.b_actor_mu)
+            g_log_std = torch.zeros_like(self.log_std)
+            g_w_disc = torch.zeros_like(self.w_actor_disc)
+            g_b_disc = torch.zeros_like(self.b_actor_disc)
+
+            # Hidden weights receive Critic + firing-rate homeostasis ONLY during Critic warmup
+            g_w_in = torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_in) * inv_b
+            g_w_rec = torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_rec) * inv_b
+            g_b_rec = (c_v * delta_v.unsqueeze(1) * self.E_V_bias).sum(dim=0) * inv_b
+        else:
+            # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1`!)
+            g_w_mu = (delta_pi.view(-1, 1, 1) * self.E_out_mu).sum(dim=0) * inv_b
+            g_b_mu = (delta_pi.unsqueeze(1) * self.E_out_b_mu).sum(dim=0) * inv_b
+            g_log_std = (delta_pi.unsqueeze(1) * self.E_out_log_std).sum(dim=0) * inv_b + c_h * 0.25
+
+            g_w_disc = (
+                (delta_pi.view(-1, 1, 1) * self.E_out_disc).sum(dim=0)
+                + c_h * torch.einsum("ba,bj->aj", self.pending_ent_disc, self.z_filt)
+            ) * inv_b
+            g_b_disc = (
+                (delta_pi.unsqueeze(1) * self.E_out_b_disc).sum(dim=0)
+                + c_h * self.pending_ent_disc.sum(dim=0)
+            ) * inv_b
+
+            # Direct entropy broadcast into hidden neurons via instantaneous `e_bar` (outside `delta_pi`)
+            w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
+            L_ent = self.pending_ent_disc @ w_disc_fb  # [B, N_rec]
+
+            g_w_in = (
+                torch.einsum("b,bji->ji", delta_pi, self.E_pi_in)
+                + torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_in)
+                + c_h * torch.einsum("bj,bji->ji", L_ent, self.e_bar_in)
+            ) * inv_b
+            g_w_rec = (
+                torch.einsum("b,bji->ji", delta_pi, self.E_pi_rec)
+                + torch.einsum("b,bji->ji", c_v * delta_v, self.E_V_rec)
+                + c_h * torch.einsum("bj,bji->ji", L_ent, self.e_bar_rec)
+            ) * inv_b
+            g_b_rec = (
+                (delta_pi.unsqueeze(1) * self.E_pi_bias).sum(dim=0)
+                + (c_v * delta_v.unsqueeze(1) * self.E_V_bias).sum(dim=0)
+                + c_h * (L_ent * self.e_bar_bias).sum(dim=0)
+            ) * inv_b
+
+        # 4. Local Firing-Rate Homeostasis (`5–18 Hz` metabolic budget, zero backprop!)
+        f_target = self.cfg.target_rate_hz * self.cfg.dt_sub
+        rate_err = (self.rate_ema - f_target)  # [N_rec] (+ if firing too fast -> push weights down!)
+        g_w_in.sub_(c_reg * rate_err.unsqueeze(1) * self.e_bar_in.mean(dim=0))
+        g_w_rec.sub_(c_reg * rate_err.unsqueeze(1) * self.e_bar_rec.mean(dim=0))
+        g_b_rec.sub_(c_reg * rate_err * self.e_bar_bias.mean(dim=0))
+        g_w_rec.fill_diagonal_(0.0)
+
+        # 5. Global gradient norm clipping + Synapse-Local AdamW step!
+        grads = [g_w_in, g_w_rec, g_b_rec, g_w_mu, g_b_mu, g_log_std, g_w_disc, g_b_disc, g_w_crit, g_b_crit]
+        total_norm_sq = sum(float((g * g).sum().item()) for g in grads)
+        total_norm = math.sqrt(max(total_norm_sq, 1e-12))
+        clip_scale = min(1.0, self.cfg.max_grad_norm / total_norm)
+        if clip_scale < 1.0:
+            for g in grads:
+                g.mul_(clip_scale)
+
+        self.opt_step += 1
+        lr = self.cfg.lr * lr_scale
+        self.opt_w_in.step(self.w_in, g_w_in, lr, self.opt_step)
+        self.opt_w_rec.step(self.w_rec, g_w_rec, lr, self.opt_step)
+        self.w_rec.fill_diagonal_(0.0)
+        self.opt_b_rec.step(self.b_rec, g_b_rec, lr, self.opt_step)
+        if not freeze_actor:
+            self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr, self.opt_step)
+            self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr, self.opt_step)
+            self.opt_log_std.step(self.log_std, g_log_std, lr * 0.5, self.opt_step)
+            self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
+            self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr, self.opt_step)
+            self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr, self.opt_step)
+        self.opt_w_critic.step(self.w_critic, g_w_crit, lr * 1.5, self.opt_step)
+        self.opt_b_critic.step(self.b_critic, g_b_crit, lr * 1.5, self.opt_step)
+
+        return {
+            "td_abs": float(td_raw.abs().mean().item()),
+            "v_mean": float(self.last_value.mean().item()),
+            "pop_sigma": self.pop_sigma,
+            "td_rms": td_rms,
+            "grad_norm": total_norm,
+            "mean_hz": self.last_mean_hz,
+            "std_mean": float(torch.exp(self.log_std).mean().item()),
+        }
+
+    @torch.no_grad()
+    def apply_supervised_update(
+        self,
+        target_actions: torch.Tensor,
+        mu_pred: torch.Tensor,
+        disc_probs: torch.Tensor,
+        lr_scale: float = 1.0,
+    ) -> float:
+        """100% forward-in-time Supervised `e-prop` behavioral cloning update (ZERO BPTT!).
+        `target_actions: [B, 6]` (`fwd, strafe, turn_deg_4tic, atk, use, wpn`)."""
+        tgt_cont = torch.stack(
+            [
+                target_actions[:, 0].clamp(-0.98, 0.98),
+                target_actions[:, 1].clamp(-0.98, 0.98),
+                (target_actions[:, 2] / MAX_TURN_4TIC_DEG).clamp(-0.98, 0.98),
+            ],
+            dim=1,
+        )
+        pred_cont = torch.tanh(mu_pred)
+        # Local continuous readout error (d/dmu of -0.5*(tanh(mu)-y*)^2 = (y* - tanh(mu))*(1 - tanh^2(mu)))
+        err_mu = (tgt_cont - pred_cont) * (1.0 - pred_cont * pred_cont)
+        err_disc = target_actions[:, 3:6] - disc_probs
+
+        inv_b = 1.0 / float(self.B)
+        w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu
+        w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
+        L_sup = err_mu @ w_mu_fb + err_disc @ w_disc_fb
+
+        g_w_mu = torch.einsum("ba,bj->aj", err_mu, self.z_filt) * inv_b
+        g_b_mu = err_mu.mean(dim=0)
+        g_w_disc = torch.einsum("ba,bj->aj", err_disc, self.z_filt) * inv_b
+        g_b_disc = err_disc.mean(dim=0)
+        g_w_in = torch.einsum("bj,bji->ji", L_sup, self.e_bar_in) * inv_b
+        g_w_rec = torch.einsum("bj,bji->ji", L_sup, self.e_bar_rec) * inv_b
+        g_b_rec = (L_sup * self.e_bar_bias).mean(dim=0)
+        g_w_rec.fill_diagonal_(0.0)
+
+        f_target = self.cfg.target_rate_hz * self.cfg.dt_sub
+        rate_err = self.rate_ema - f_target
+        g_w_in.sub_(self.cfg.reg_rate_coef * rate_err.unsqueeze(1) * self.e_bar_in.mean(dim=0))
+        g_w_rec.sub_(self.cfg.reg_rate_coef * rate_err.unsqueeze(1) * self.e_bar_rec.mean(dim=0))
+        g_b_rec.sub_(self.cfg.reg_rate_coef * rate_err * self.e_bar_bias.mean(dim=0))
+
+        grads = [g_w_in, g_w_rec, g_b_rec, g_w_mu, g_b_mu, g_w_disc, g_b_disc]
+        norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in grads), 1e-12))
+        sc = min(1.0, self.cfg.max_grad_norm / norm)
+        if sc < 1.0:
+            for g in grads:
+                g.mul_(sc)
+
+        self.opt_step += 1
+        lr = self.cfg.lr * lr_scale
+        self.opt_w_in.step(self.w_in, g_w_in, lr, self.opt_step)
+        self.opt_w_rec.step(self.w_rec, g_w_rec, lr, self.opt_step)
+        self.w_rec.fill_diagonal_(0.0)
+        self.opt_b_rec.step(self.b_rec, g_b_rec, lr, self.opt_step)
+        self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr, self.opt_step)
+        self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr, self.opt_step)
+        self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr, self.opt_step)
+        self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr, self.opt_step)
+        return float(((tgt_cont - pred_cont) ** 2).mean().item() + ((target_actions[:, 3:6] - disc_probs) ** 2).mean().item())
+
+    # -----------------------------------------------------------------------
+    # Binary Export / Load (`DSEPR001` — Exact Parity with Phase 3 Rust!)
+    # -----------------------------------------------------------------------
+
+    def save_dsepr001(self, path: Path | str, c_grid: int = 32) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(EPROP_WEIGHTS_MAGIC)
+            f.write(
+                struct.pack(
+                    "<6I8f",
+                    self.d_in,
+                    self.n_lif,
+                    self.n_alif,
+                    self.k_sub,
+                    c_grid,
+                    LMU_CHANNELS,
+                    self.cfg.dt_sub,
+                    self.cfg.tau_m,
+                    self.beta_alif,
+                    self.v_th,
+                    self.cfg.tau_out,
+                    self.pop_mu,
+                    self.pop_sigma,
+                    MAX_TURN_4TIC_DEG,
+                )
+            )
+            arrays = [
+                self.rho_alif,
+                self.obs_mean,
+                self.obs_inv_std,
+                self.w_in,
+                self.w_rec,
+                self.b_rec,
+                self.w_actor_mu,
+                self.b_actor_mu,
+                self.log_std,
+                self.w_actor_disc,
+                self.b_actor_disc,
+                self.w_critic,
+                self.b_critic,
+            ]
+            for arr in arrays:
+                np_arr = arr.detach().cpu().numpy().astype(np.float32).ravel()
+                f.write(struct.pack("<I", np_arr.size))
+                f.write(np_arr.tobytes())
+
+    @classmethod
+    def load_dsepr001(cls, path: Path | str, batch_size: int = 1, device: torch.device | str = "cpu") -> tuple["EpropActorCritic", int]:
+        data = Path(path).read_bytes()
+        assert data[:8] == EPROP_WEIGHTS_MAGIC, f"Invalid DSEPR001 magic: {data[:8]!r}"
+        pos = 8
+        (
+            d_in, n_lif, n_alif, k_sub, c_grid, _lmu_ch,
+            dt_sub, tau_m, beta_a, v_th, tau_out, pop_mu, pop_sigma, _max_turn,
+        ) = struct.unpack_from("<6I8f", data, pos)
+        pos += 56
+
+        cfg = EpropConfig(
+            d_in=d_in, n_lif=n_lif, n_alif=n_alif, k_substeps=k_sub,
+            dt_sub=dt_sub, tau_m=tau_m, beta_a=beta_a, v_th=v_th, tau_out=tau_out,
+        )
+        model = cls(cfg, batch_size=batch_size, device=device)
+        model.pop_mu = float(pop_mu)
+        model.pop_sigma = float(pop_sigma)
+
+        def read_into(dst: torch.Tensor) -> None:
+            nonlocal pos
+            (n,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            arr = np.frombuffer(data, dtype=np.float32, count=n, offset=pos).copy()
+            pos += n * 4
+            dst.copy_(torch.from_numpy(arr.reshape(dst.shape)).to(model.device))
+
+        for dst in (
+            model.rho_alif, model.obs_mean, model.obs_inv_std,
+            model.w_in, model.w_rec, model.b_rec,
+            model.w_actor_mu, model.b_actor_mu, model.log_std,
+            model.w_actor_disc, model.b_actor_disc,
+            model.w_critic, model.b_critic,
+        ):
+            read_into(dst)
+        return model, int(c_grid)
+
+
+# ---------------------------------------------------------------------------
+# Gate 2.1 Verification Suite (Zero-BPTT, Trace Parity, PopArt, Delayed T-Maze)
+# ---------------------------------------------------------------------------
+
+def run_gate_2_1_verification(device: str = "cpu") -> None:
+    import tempfile
+    import time
+
+    dev = torch.device(device)
+    print(f"[Gate 2.1] Running strict zero-BPTT `e-prop` math & benchmark tests on {dev}...", flush=True)
+
+    # 1. Zero-autograd check & exact DSEPR001 round-trip
+    cfg0 = EpropConfig(d_in=32, n_lif=16, n_alif=16, k_substeps=12, seed=7)
+    pol0 = EpropActorCritic(cfg0, batch_size=4, device=dev)
+    for p in pol0._all_params():
+        assert not p.requires_grad
+    with tempfile.TemporaryDirectory() as td:
+        pfile = Path(td) / "test.dsepr001"
+        pol0.save_dsepr001(pfile, c_grid=32)
+        pol1, cg = EpropActorCritic.load_dsepr001(pfile, batch_size=4, device=dev)
+        assert cg == 32
+        x = torch.randn((4, 32), device=dev)
+        a0, v0, _ = pol0.forward_step(x, deterministic=True, update_traces=False)
+        a1, v1, _ = pol1.forward_step(x, deterministic=True, update_traces=False)
+        assert float((a0 - a1).abs().max().item()) < 1e-6
+        assert float((v0 - v1).abs().max().item()) < 1e-6
+
+    # 2. Exact rank-2 LIF input trace factorization parity vs naive per-substep loop!
+    pol_check = EpropActorCritic(EpropConfig(d_in=12, n_lif=8, n_alif=8, k_substeps=12, seed=99), batch_size=2, device=dev)
+    pol_check.reset_mask()
+    x1 = torch.randn((2, 12), device=dev)
+    x2 = torch.randn((2, 12), device=dev)
+    # Run 2 steps so eps_v_in_start != 0!
+    pol_check.forward_step(x1, deterministic=True, update_traces=True)
+    # Manually compute naive per-substep e_bar_in for LIF rows on step 2
+    v_m = pol_check.v.clone()
+    a_m = pol_check.a.clone()
+    zp_m = pol_check.z_prev.clone()
+    ev_m = pol_check.eps_v_in.clone()
+    eb_m = pol_check.e_bar_in[:, :8, :].clone()
+    i_in_m = x2 @ pol_check.w_in.T + pol_check.b_rec
+    for _ in range(12):
+        i_tot = i_in_m + zp_m @ pol_check.w_rec.T
+        ev_m = pol_check.alpha * ev_m + pol_check.one_m_alpha * x2
+        a_m = pol_check.rho_alif * a_m + zp_m[:, 8:]
+        thr = torch.ones_like(v_m)
+        thr[:, 8:] = 1.0 + pol_check.beta_alif * a_m
+        v_m = pol_check.alpha * v_m + pol_check.one_m_alpha * i_tot - zp_m * thr
+        vs = (v_m - thr) / pol_check.v_th
+        z = (vs >= 0.0).float()
+        psi = pol_check.gamma_pd * (1.0 - vs.abs()).clamp(min=0.0)
+        zp_m = z
+        eb_m = pol_check.kappa * eb_m + pol_check.one_m_kappa * (psi[:, :8].unsqueeze(2) * ev_m.unsqueeze(1))
+    pol_check.forward_step(x2, deterministic=True, update_traces=True)
+    trace_diff = float((pol_check.e_bar_in[:, :8, :] - eb_m).abs().max().item())
+    assert trace_diff < 1e-5, f"Rank-2 LIF trace factorization error: {trace_diff}"
+    print(f"  [Test 1-2 PASS] Zero-autograd, DSEPR001 round-trip, & rank-2 LIF trace parity diff={trace_diff:.2e}")
+
+    # 3. PopArt Affine Critic exact online TD(lambda_V) telescoping test on constant +10/step reward!
+    #    True discounted return for r=+10, gamma=0.90, H=20 steps at t=0 is 10 * (1 - 0.9^20) / 0.1 = 87.84!
+    cfg_pop = EpropConfig(d_in=8, n_lif=32, n_alif=32, k_substeps=4, gamma=0.90, lambda_v=0.85, lr=1e-2, popart_beta=0.05, seed=11)
+    pol_pop = EpropActorCritic(cfg_pop, batch_size=16, device=dev)
+    true_g0 = 10.0 * (1.0 - 0.90 ** 20) / 0.10
+    for _ep in range(80):
+        pol_pop.reset_mask()
+        x0 = torch.zeros((16, 8), device=dev)
+        pol_pop.forward_step(x0, deterministic=True, update_traces=True, commit_slow=True)
+        for t in range(20):
+            r = torch.full((16,), 10.0, device=dev)
+            if t < 19:
+                x_nxt = torch.full((16, 8), float(t + 1) / 20.0, device=dev)
+                _, v_nxt, _ = pol_pop.forward_step(x_nxt, deterministic=True, update_traces=True, commit_slow=False)
+                pol_pop.apply_td_update(r, v_nxt, torch.zeros(16, device=dev), torch.zeros(16, device=dev), freeze_actor=True)
+                pol_pop.commit_slow_traces()
+            else:
+                pol_pop.apply_td_update(r, torch.zeros(16, device=dev), torch.ones(16, device=dev), torch.zeros(16, device=dev), freeze_actor=True)
+    pol_pop.reset_mask()
+    _, v0_est, _ = pol_pop.forward_step(torch.zeros((16, 8), device=dev), deterministic=True, update_traces=False)
+    v0_val = float(v0_est.mean().item())
+    assert abs(v0_val - true_g0) < 12.0, f"PopArt Critic failed to converge! est={v0_val:.2f} vs true={true_g0:.2f}"
+    print(f"  [Test 3 PASS] PopArt affine online TD(lambda_V) converged cleanly: V0={v0_val:.2f} (true={true_g0:.2f}, sigma={pol_pop.pop_sigma:.2f})")
+
+    # 4. Synthetic Delayed Cue-Memory Benchmark (Bellec et al. 2020 T-Maze sanity test!)
+    cfg_tm = EpropConfig(
+        d_in=12, n_lif=32, n_alif=64, k_substeps=6, dt_sub=0.010,
+        tau_a_min=0.15, tau_a_max=1.50, beta_a=0.35,
+        gamma=0.98, lambda_pi=0.95, lambda_v=0.95, lr=4e-3, entropy_coef=0.01, seed=123,
+    )
+    B_tm = 64
+    pol_tm = EpropActorCritic(cfg_tm, batch_size=B_tm, device=dev)
+    rng_tm = torch.Generator(device=dev).manual_seed(321)
+    acc_hist = []
+    for _ep in range(260):
+        pol_tm.reset_mask()
+        cues = torch.where(torch.rand((B_tm,), generator=rng_tm, device=dev) < 0.5, -1.0, 1.0)
+        x0 = torch.zeros((B_tm, 12), device=dev)
+        x0[:, 0:4] = cues.unsqueeze(1)
+        act, _, _ = pol_tm.forward_step(x0, deterministic=False, update_traces=True, commit_slow=True, rng=rng_tm)
+        for t in range(6):
+            if t < 5:
+                x_nxt = torch.zeros((B_tm, 12), device=dev)
+                if t + 1 == 5:
+                    x_nxt[:, 4:8] = 1.0
+                x_nxt[:, 8:12] = float(t + 1) / 5.0
+                act, v_nxt, _ = pol_tm.forward_step(x_nxt, deterministic=False, update_traces=True, commit_slow=False, rng=rng_tm)
+                pol_tm.apply_td_update(
+                    torch.zeros(B_tm, device=dev), v_nxt, torch.zeros(B_tm, device=dev), torch.zeros(B_tm, device=dev)
+                )
+                pol_tm.commit_slow_traces()
+            else:
+                choice = torch.sign(act[:, 2])
+                correct = (choice == cues).float()
+                rew = torch.where(correct > 0.5, torch.full((B_tm,), 2.0, device=dev), torch.full((B_tm,), -2.0, device=dev))
+                pol_tm.apply_td_update(
+                    rew, torch.zeros(B_tm, device=dev), torch.ones(B_tm, device=dev), torch.zeros(B_tm, device=dev)
+                )
+                acc_hist.append(float(correct.mean().item()))
+    final_acc = float(np.mean(acc_hist[-25:]))
+    print(f"  [Test 4] Delayed-Cue ALIF T-Maze final 25-ep accuracy = {final_acc * 100:.1f}% (chance=50.0%)", flush=True)
+    assert final_acc > 0.85, f"Delayed-cue ALIF e-prop T-Maze failed to learn! acc={final_acc:.3f}"
+
+    # 5. Full-scale W7900 GPU throughput & VRAM check (`B=64, D_in=1674, N_rec=768, K_sub=12`)
+    cfg_big = EpropConfig(d_in=1674, n_lif=384, n_alif=384, k_substeps=12)
+    pol_big = EpropActorCritic(cfg_big, batch_size=64, device=dev)
+    x_big = torch.randn((64, 1674), device=dev)
+    r_big = torch.zeros(64, device=dev)
+    z_big = torch.zeros(64, device=dev)
+    for _ in range(3):
+        _, v_b, _ = pol_big.forward_step(x_big)
+        pol_big.apply_td_update(r_big, v_b, z_big, z_big)
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(25):
+        _, v_b, _ = pol_big.forward_step(x_big)
+        pol_big.apply_td_update(r_big, v_b, z_big, z_big)
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+    ms = (time.perf_counter() - t0) * 1000.0 / 25.0
+    vram_gb = (torch.cuda.memory_allocated(dev) / 1e9) if dev.type == "cuda" else 0.0
+    print(
+        f"[Gate 2.1 PASS] Full-scale B=64 D_in=1674 N_rec=768 K_sub=12 | "
+        f"{ms:.2f} ms/step | VRAM={vram_gb:.2f} GB | T-Maze={final_acc * 100:.1f}%",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = p.parse_args()
+    run_gate_2_1_verification(args.device)

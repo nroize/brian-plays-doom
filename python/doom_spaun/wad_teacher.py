@@ -319,6 +319,8 @@ class WadSpawnSampler:
         self.safe_spawns: list[tuple[float, float, float]] = []  # (x, y, angle_deg)
         # (spawn_x, spawn_y, face_deg, door_mx, door_my, into_nx, into_ny)
         self.door_anchors: list[tuple[float, float, float, float, float, float, float]] = []
+        # Offline visual-collector vantage points facing keycards (NEVER used in RL spawns!)
+        self.key_vantages: list[tuple[float, float, float]] = []
         self._nodes: list[tuple[float, float, float, float, int, int]] = []
         self._ssectors: list[tuple[int, int]] = []
         self._segs: list[tuple[int, int]] = []  # (linedef_idx, side)
@@ -479,6 +481,15 @@ class WadSpawnSampler:
                     unlocked_doors.append((mx, my, nx, ny, seg_len, float(special)))
 
         key_pts = [(tx, ty) for tx, ty, _ta, tt in things if tt in KEYCARD_THING_TYPES]
+        for kx, ky in key_pts:
+            for ang_deg in range(0, 360, 30):
+                rad = math.radians(ang_deg)
+                for dist in (130.0, 96.0, 170.0):
+                    sx = kx - math.cos(rad) * dist
+                    sy = ky - math.sin(rad) * dist
+                    if self._is_safe_floor(sx, sy, min_wall_dist=32.0) and self._has_los(sx, sy, kx, ky):
+                        self.key_vantages.append((sx, sy, float(ang_deg)))
+                        break
 
         # 1. Safe mid-level floor spawn anchors (non-damaging, >96u from keys, >500u from exits)
         for tx, ty, tang, tt in things:
