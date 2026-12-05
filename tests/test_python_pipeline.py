@@ -17,6 +17,7 @@ from doom_spaun.render_dashboard import DashboardRecorder
 
 def test_reference_nengo_parity():
     """Verify exact numerical parity against reference Python `nengo`."""
+    pytest.importorskip("nengo")
     assert run_parity_suite()
 
 
