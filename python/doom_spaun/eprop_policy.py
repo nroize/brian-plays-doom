@@ -181,9 +181,11 @@ class EpropConfig:
     max_grad_norm: float = 2.0
     popart_beta: float = 0.002
     td_rms_beta: float = 0.01
-    log_std_min: float = -1.8
-    log_std_max: float = -0.2
-    init_log_std: float = -0.65
+    log_std_min: float = -2.2
+    log_std_max: float = -0.4
+    init_log_std: float = -0.95
+    accum_steps: int = 4
+    lr_hidden_mult: float = 0.35
     use_random_feedback: bool = False
     seed: int = 2026
 
@@ -247,8 +249,10 @@ class EpropActorCritic:
         # Start discrete probabilities moderate (~0.22 attack, ~0.14 use, ~0.05 weapon_switch)
         self.b_actor_disc = torch.tensor([-1.25, -1.8, -3.0], device=self.device, dtype=torch.float32)
 
-        # Small non-zero Critic weights so L_V representation learning is active from step 1!
-        self.w_critic = torch.randn((self.n_rec,), generator=gen, device=self.device) * (0.12 / math.sqrt(self.n_rec))
+        # Small zero-mean balanced Critic weights so L_V has zero uniform saturation pressure!
+        w_c = torch.randn((self.n_rec,), generator=gen, device=self.device) * (0.12 / math.sqrt(self.n_rec))
+        w_c.sub_(w_c.mean())
+        self.w_critic = w_c
         self.b_critic = torch.zeros((1,), device=self.device, dtype=torch.float32)
 
         # Optional fixed random feedback alignment matrices (symmetric uses live transpose)
@@ -287,6 +291,17 @@ class EpropActorCritic:
         self.opt_b_disc = _LocalAdamWSlot(self.b_actor_disc.shape, self.device, weight_decay=0.0)
         self.opt_w_critic = _LocalAdamWSlot(self.w_critic.shape, self.device, weight_decay=0.0)
         self.opt_b_critic = _LocalAdamWSlot(self.b_critic.shape, self.device, weight_decay=0.0)
+
+        # Forward-in-time synaptic consolidation buffers (accumulate K_accum local e-prop steps -> 4x lower variance!)
+        self._acc_count: int = 0
+        self._acc_w_in = torch.zeros_like(self.w_in)
+        self._acc_w_rec = torch.zeros_like(self.w_rec)
+        self._acc_b_rec = torch.zeros_like(self.b_rec)
+        self._acc_w_mu = torch.zeros_like(self.w_actor_mu)
+        self._acc_b_mu = torch.zeros_like(self.b_actor_mu)
+        self._acc_log_std = torch.zeros_like(self.log_std)
+        self._acc_w_disc = torch.zeros_like(self.w_actor_disc)
+        self._acc_b_disc = torch.zeros_like(self.b_actor_disc)
 
         # Verify ZERO autograd tensors!
         for p in self._all_params():
@@ -624,7 +639,10 @@ class EpropActorCritic:
         w_crit_fb = self.B_critic if self.B_critic is not None else self.w_critic
 
         L_pi = self.pending_g_mu @ w_mu_fb + self.pending_g_disc @ w_disc_fb  # [B, N_rec]
-        L_V = w_crit_fb.unsqueeze(0)                                          # [1, N_rec]
+        # Balanced E/I feedback: subtract per-step mean across hidden units so neither Actor nor
+        # Critic can push the whole recurrent layer into uniform firing-rate saturation!
+        L_pi = L_pi - L_pi.mean(dim=1, keepdim=True)
+        L_V = (w_crit_fb - w_crit_fb.mean()).unsqueeze(0)                     # [1, N_rec]
 
         gl_pi = self.cfg.gamma * self.cfg.lambda_pi
         gl_v = self.cfg.gamma * self.cfg.lambda_v
@@ -731,7 +749,9 @@ class EpropActorCritic:
             # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1`!)
             g_w_mu = (delta_pi.view(-1, 1, 1) * self.E_out_mu).sum(dim=0) * inv_b
             g_b_mu = (delta_pi.unsqueeze(1) * self.E_out_b_mu).sum(dim=0) * inv_b
-            g_log_std = (delta_pi.unsqueeze(1) * self.E_out_log_std).sum(dim=0) * inv_b + c_h * 0.25
+            # Only apply continuous-std floor entropy if log_std approaches minimum (allows crisp aiming!)
+            std_floor_push = (self.log_std < -1.8).float() * (c_h * 0.25)
+            g_log_std = (delta_pi.unsqueeze(1) * self.E_out_log_std).sum(dim=0) * inv_b + std_floor_push
 
             g_w_disc = (
                 (delta_pi.view(-1, 1, 1) * self.E_out_disc).sum(dim=0)
@@ -765,58 +785,91 @@ class EpropActorCritic:
                 + c_h * (L_ent * self.e_bar_bias).sum(dim=0)
             ) * inv_b
 
-        # 4. Intrinsic Excitability Firing-Rate Homeostasis (`5–18 Hz` deadband on `b_rec` ONLY!
+        # 4. Intrinsic Excitability Firing-Rate Homeostasis (`6–16 Hz` deadband on `b_rec` ONLY!
         #    Biological Turrigiano intrinsic plasticity — NEVER contaminates visual `w_in`/`w_rec`!)
-        f_lo = 5.0 * self.cfg.dt_sub
-        f_hi = 18.0 * self.cfg.dt_sub
+        f_lo = 6.0 * self.cfg.dt_sub
+        f_hi = 16.0 * self.cfg.dt_sub
         rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
+        self.b_rec.sub_(rate_excess, alpha=max(c_reg, 0.12)).clamp_(-1.5, 2.0)
         g_w_rec.fill_diagonal_(0.0)
 
-        # 5. Independent Readout vs Hidden gradient norm clipping + Synapse-Local AdamW (`eps=1e-6`)!
-        #    Keeping hidden & readout clipping independent prevents large readout gradients (`||g_mu||~10`)
-        #    from crushing hidden visual input gradients (`||g_w_in||~0.5`)!
-        hid_grads = [g_w_in, g_w_rec, g_b_rec]
-        out_grads = [g_w_mu, g_b_mu, g_log_std, g_w_disc, g_b_disc]
-        hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
-        out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
-        if hid_norm > self.cfg.max_grad_norm:
-            sc_h = self.cfg.max_grad_norm / hid_norm
-            for g in hid_grads:
-                g.mul_(sc_h)
-        if out_norm > self.cfg.max_grad_norm:
-            sc_o = self.cfg.max_grad_norm / out_norm
-            for g in out_grads:
-                g.mul_(sc_o)
-        total_norm = math.hypot(hid_norm, out_norm)
-
-        self.opt_step += 1
-        lr = self.cfg.lr * lr_scale
-        self.opt_w_in.step(self.w_in, g_w_in, lr, self.opt_step, eps=1e-6)
-        self.opt_w_rec.step(self.w_rec, g_w_rec, lr, self.opt_step, eps=1e-6)
-        self.w_rec.fill_diagonal_(0.0)
-        self.opt_b_rec.step(self.b_rec, g_b_rec, lr, self.opt_step, eps=1e-6)
-        # Apply gentle deadband intrinsic homeostasis directly to neuron threshold bias `b_rec`
-        self.b_rec.sub_(rate_excess, alpha=c_reg * 0.25).clamp_(-1.5, 2.0)
-        if not freeze_actor:
-            self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr, self.opt_step, eps=1e-6)
-            self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr, self.opt_step, eps=1e-6)
-            self.opt_log_std.step(self.log_std, g_log_std, lr * 0.5, self.opt_step, eps=1e-6)
-            self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
-            self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr, self.opt_step, eps=1e-6)
-            self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr, self.opt_step, eps=1e-6)
-
-        # Exact first-order contractive NLMS/PopArt SGD step on linear value head:
-        # |ΔV| <= 0.12 * |δ_raw| regardless of N_rec (64..768) or trace horizon (exact PopArt invariance!)
-        inner_ez = float(
-            ((self.E_out_critic * self.z_filt).sum(dim=1).abs() + self.E_out_b_critic.abs()).mean().item()
-        )
-        lr_crit_head = 0.12 / max(1.0 + inner_ez, 1.0)
-        self.w_critic.add_(g_w_crit, alpha=lr_crit_head)
-        self.b_critic.add_(g_b_crit, alpha=lr_crit_head)
-        # Gentle norm cap on w_critic keeps symmetric feedback L_V well-conditioned
+        # 5. Contractive NLMS/PopArt SGD step on linear value head EVERY step (exact affine invariance!):
+        #    Separate b_critic & zero-mean w_critic so b_critic locks onto global baseline (-150..+300)
+        #    in ~15 steps while zero-mean w_critic never pushes uniform firing-rate saturation!
+        inner_ez_w = float((self.E_out_critic * self.z_filt).sum(dim=1).abs().mean().item())
+        inner_ez_b = float(self.E_out_b_critic.abs().mean().item())
+        lr_w_crit = 0.10 / max(1.0 + inner_ez_w, 1.0)
+        lr_b_crit = 0.15 / max(1.0 + inner_ez_b, 1.0)
+        self.w_critic.add_(g_w_crit, alpha=lr_w_crit)
+        self.w_critic.sub_(self.w_critic.mean())
+        self.b_critic.add_(g_b_crit, alpha=lr_b_crit)
         wc_norm = float(self.w_critic.norm().item())
         if wc_norm > 4.0:
             self.w_critic.mul_(4.0 / wc_norm)
+
+        # 6. Forward-in-time synaptic consolidation window (`K_accum` steps -> 4x lower Adam variance!)
+        self._acc_w_in.add_(g_w_in)
+        self._acc_w_rec.add_(g_w_rec)
+        self._acc_b_rec.add_(g_b_rec)
+        if not freeze_actor:
+            self._acc_w_mu.add_(g_w_mu)
+            self._acc_b_mu.add_(g_b_mu)
+            self._acc_log_std.add_(g_log_std)
+            self._acc_w_disc.add_(g_w_disc)
+            self._acc_b_disc.add_(g_b_disc)
+        self._acc_count += 1
+
+        k_acc = max(1, int(self.cfg.accum_steps))
+        total_norm = 0.0
+        if self._acc_count >= k_acc:
+            inv_acc = 1.0 / float(self._acc_count)
+            self._acc_w_in.mul_(inv_acc)
+            self._acc_w_rec.mul_(inv_acc)
+            self._acc_b_rec.mul_(inv_acc)
+            self._acc_w_mu.mul_(inv_acc)
+            self._acc_b_mu.mul_(inv_acc)
+            self._acc_log_std.mul_(inv_acc)
+            self._acc_w_disc.mul_(inv_acc)
+            self._acc_b_disc.mul_(inv_acc)
+
+            hid_grads = [self._acc_w_in, self._acc_w_rec, self._acc_b_rec]
+            out_grads = [self._acc_w_mu, self._acc_b_mu, self._acc_log_std, self._acc_w_disc, self._acc_b_disc]
+            hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
+            out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
+            if hid_norm > self.cfg.max_grad_norm:
+                sc_h = self.cfg.max_grad_norm / hid_norm
+                for g in hid_grads:
+                    g.mul_(sc_h)
+            if out_norm > self.cfg.max_grad_norm:
+                sc_o = self.cfg.max_grad_norm / out_norm
+                for g in out_grads:
+                    g.mul_(sc_o)
+            total_norm = math.hypot(hid_norm, out_norm)
+
+            self.opt_step += 1
+            lr_out = self.cfg.lr * lr_scale
+            lr_hid = lr_out * self.cfg.lr_hidden_mult
+            self.opt_w_in.step(self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6)
+            self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
+            self.w_rec.fill_diagonal_(0.0)
+            self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
+            if not freeze_actor:
+                self.opt_w_mu.step(self.w_actor_mu, self._acc_w_mu, lr_out, self.opt_step, eps=1e-6)
+                self.opt_b_mu.step(self.b_actor_mu, self._acc_b_mu, lr_out, self.opt_step, eps=1e-6)
+                self.opt_log_std.step(self.log_std, self._acc_log_std, lr_out * 0.5, self.opt_step, eps=1e-6)
+                self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
+                self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
+                self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
+
+            self._acc_w_in.zero_()
+            self._acc_w_rec.zero_()
+            self._acc_b_rec.zero_()
+            self._acc_w_mu.zero_()
+            self._acc_b_mu.zero_()
+            self._acc_log_std.zero_()
+            self._acc_w_disc.zero_()
+            self._acc_b_disc.zero_()
+            self._acc_count = 0
 
         return {
             "td_abs": float(td_raw.abs().mean().item()),
@@ -1036,7 +1089,7 @@ def run_gate_2_1_verification(device: str = "cpu") -> None:
 
     # 3. PopArt Affine Critic exact online TD(lambda_V) telescoping test on constant +10/step reward!
     #    True discounted return for r=+10, gamma=0.90, H=20 steps at t=0 is 10 * (1 - 0.9^20) / 0.1 = 87.84!
-    cfg_pop = EpropConfig(d_in=8, n_lif=32, n_alif=32, k_substeps=4, gamma=0.90, lambda_v=0.85, lr=1e-2, popart_beta=0.05, seed=11)
+    cfg_pop = EpropConfig(d_in=8, n_lif=32, n_alif=32, k_substeps=4, gamma=0.90, lambda_v=0.85, lr=1e-2, popart_beta=0.05, accum_steps=1, lr_hidden_mult=1.0, seed=11)
     pol_pop = EpropActorCritic(cfg_pop, batch_size=16, device=dev)
     true_g0 = 10.0 * (1.0 - 0.90 ** 20) / 0.10
     for _ep in range(80):
@@ -1062,7 +1115,8 @@ def run_gate_2_1_verification(device: str = "cpu") -> None:
     cfg_tm = EpropConfig(
         d_in=12, n_lif=32, n_alif=64, k_substeps=6, dt_sub=0.010,
         tau_a_min=0.15, tau_a_max=1.50, beta_a=0.45,
-        gamma=0.98, lambda_pi=0.95, lambda_v=0.95, lr=4e-3, entropy_coef=0.01, seed=123,
+        gamma=0.98, lambda_pi=0.95, lambda_v=0.95, lr=4e-3, entropy_coef=0.01,
+        accum_steps=1, lr_hidden_mult=1.0, init_log_std=-0.65, seed=123,
     )
     B_tm = 64
     pol_tm = EpropActorCritic(cfg_tm, batch_size=B_tm, device=dev)

@@ -358,6 +358,8 @@ def train_eprop(args: argparse.Namespace) -> None:
         popart_beta=args.popart_beta,
         td_rms_beta=args.td_rms_beta,
         init_log_std=args.init_log_std,
+        accum_steps=args.accum_steps,
+        lr_hidden_mult=args.lr_hidden_mult,
         use_random_feedback=args.random_feedback,
         seed=args.seed,
     )
@@ -390,7 +392,9 @@ def train_eprop(args: argparse.Namespace) -> None:
 
     total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
     warmup_steps = args.critic_warmup_frames // max(args.envs, 1)
-    obs_calib_steps = 0 if args.init_weights else min(80, max(20, total_steps // 20))
+    obs_calib_steps = 0 if args.init_weights else min(60, max(25, total_steps // 25))
+    # Jointly warm up Critic & PopArt during initial obs calibration so Actor never sees uncalibrated V=0!
+    warmup_steps = max(warmup_steps, obs_calib_steps)
 
     vec_cfg = VecEnvConfig(
         num_envs=args.envs,
@@ -681,7 +685,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--max-grad-norm", type=float, default=2.0)
     p.add_argument("--popart-beta", type=float, default=0.002)
     p.add_argument("--td-rms-beta", type=float, default=0.01)
-    p.add_argument("--init-log-std", type=float, default=-0.65)
+    p.add_argument("--init-log-std", type=float, default=-0.95)
+    p.add_argument("--accum-steps", type=int, default=4)
+    p.add_argument("--lr-hidden-mult", type=float, default=0.35)
     p.add_argument("--beta-nov", type=float, default=None)
     p.add_argument("--cosine-lr", action="store_true")
     p.add_argument("--random-feedback", action="store_true")
