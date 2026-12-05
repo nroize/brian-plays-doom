@@ -56,6 +56,9 @@ class EnvStep:
     armor: float = 0.0
     items: int = 0
     level_completed: bool = False
+    vel_z: float = 0.0
+    selected_weapon: int = 2
+    ammo_pools: tuple[float, float, float, float] = (50.0, 0.0, 0.0, 0.0)
     # Ground-truth 90-channel foveated visual saliency (strictly for offline teacher training!)
     gt_saliency: Optional[np.ndarray] = None
     # Ground-truth world object coordinates (strictly for offline eval_suite / dataset collection!)
@@ -518,6 +521,8 @@ class VizDoomEnv:
             self.game.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
             self.game.set_screen_format(vzd.ScreenFormat.RGB24)
             self.game.set_render_hud(True)
+            self.game.set_render_screen_flashes(True)
+            self.game.set_episode_start_time(14)
             self.game.set_doom_skill(2)
             self.game.set_episode_timeout(episode_timeout)
         elif self.scenario_name in self.FULL_LEVEL_PRESETS:
@@ -531,6 +536,8 @@ class VizDoomEnv:
             self.game.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
             self.game.set_screen_format(vzd.ScreenFormat.RGB24)
             self.game.set_render_hud(True)
+            self.game.set_render_screen_flashes(True)
+            self.game.set_episode_start_time(14)
             self.game.set_doom_skill(2)
             self.game.set_episode_timeout(episode_timeout)
         else:
@@ -541,6 +548,8 @@ class VizDoomEnv:
             self.game.load_config(str(cfg_path))
             self.game.set_screen_resolution(vzd.ScreenResolution.RES_320X200)
             self.game.set_screen_format(vzd.ScreenFormat.RGB24)
+            self.game.set_render_hud(True)
+            self.game.set_render_screen_flashes(True)
 
         self.resolved_wad = resolved_wad
         self.current_map = (resolved_map or scenario).lower()
@@ -580,11 +589,17 @@ class VizDoomEnv:
                 vzd.GameVariable.KILLCOUNT,
                 vzd.GameVariable.ARMOR,
                 vzd.GameVariable.ITEMCOUNT,
+                vzd.GameVariable.POSITION_Z,
+                vzd.GameVariable.SELECTED_WEAPON,
+                vzd.GameVariable.AMMO3,
+                vzd.GameVariable.AMMO5,
+                vzd.GameVariable.AMMO6,
             ]
         )
         self.game.init()
         self.prev_x = 0.0
         self.prev_y = 0.0
+        self.prev_z = 0.0
         self.prev_angle = 0.0
         self.last_health = 100.0
 
@@ -627,16 +642,23 @@ class VizDoomEnv:
         kills = int(gv[6]) if len(gv) > 6 else 0
         armor = float(gv[7]) if len(gv) > 7 else 0.0
         items = int(gv[8]) if len(gv) > 8 else 0
+        z = float(gv[9]) if len(gv) > 9 else 0.0
+        sel_wpn = int(round(float(gv[10]))) if len(gv) > 10 else 2
+        ammo3 = float(gv[11]) if len(gv) > 11 else 0.0
+        ammo5 = float(gv[12]) if len(gv) > 12 else 0.0
+        ammo6 = float(gv[13]) if len(gv) > 13 else 0.0
+        ammo_pools = (ammo2, ammo3, ammo5, ammo6)
         self.last_health = hp
 
         rad = math.radians(ang)
         ca, sa = math.cos(rad), math.sin(rad)
         dx = x - self.prev_x
         dy = y - self.prev_y
+        dz = z - self.prev_z
         fwd_vel = dx * ca + dy * sa
         strafe_vel = dx * sa - dy * ca  # Body-frame right-positive!
         turn_vel = ((ang - self.prev_angle + 180.0) % 360.0) - 180.0
-        self.prev_x, self.prev_y, self.prev_angle = x, y, ang
+        self.prev_x, self.prev_y, self.prev_z, self.prev_angle = x, y, z, ang
 
         gt_saliency: Optional[np.ndarray] = None
         if self.enable_teacher_buffers:
@@ -728,6 +750,9 @@ class VizDoomEnv:
             armor=armor,
             items=items,
             level_completed=False,
+            vel_z=float(dz),
+            selected_weapon=sel_wpn,
+            ammo_pools=ammo_pools,
             gt_saliency=gt_saliency,
             gt_objects=gt_objects,
         )
@@ -742,6 +767,7 @@ class VizDoomEnv:
         st.forward_vel = 0.0
         st.strafe_vel = 0.0
         st.turn_vel_deg = 0.0
+        st.vel_z = 0.0
         return st
 
     def step(

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::path::Path;
 
-pub const CHECKPOINT_MAGIC: &[u8; 8] = b"DSCKPT01";
+pub const CHECKPOINT_MAGIC: &[u8; 8] = b"DSCKPT03";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckpointHeader {

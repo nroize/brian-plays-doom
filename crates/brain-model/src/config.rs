@@ -115,37 +115,37 @@ impl ScaleConfig {
         }
     }
 
-    /// ~125k LIF neurons — instant parity tests & CPU development.
+    /// ~680k LIF neurons — instant parity tests & CPU development with canonical 160x100 DSWGT007 & D=512 HexSSP.
     pub fn tiny() -> Self {
         Self {
             preset: ScalePreset::Tiny,
             seed: 2026_0001,
             dt: 0.001,
             brain_ticks_per_frame: 28,
-            img_w: 64,
-            img_h: 40,
-            conv_c1: 16,
-            conv_c2: 24,
-            conv_c3: 32,
+            img_w: 160,
+            img_h: 100,
+            conv_c1: 32,
+            conv_c2: 96,
+            conv_c3: 160,
             conv_pop1: 1,
-            conv_pop2: 2,
-            conv_pop3: 4,
-            ssp_dim: 64,
+            conv_pop2: 1,
+            conv_pop3: 1,
+            ssp_dim: 512,
             ssp_length_scale: 60.0,
             ssp_coarse_length_scale: 220.0,
             hipp_ssp_groups: 1,
-            hipp_ssp_neurons_per_ens: 50,
+            hipp_ssp_neurons_per_ens: 24,
             place_groups_per_scale: 32,
             place_neurons_per_ens: 64,
             pfc_groups: 1,
-            pfc_neurons_per_ens: 50,
+            pfc_neurons_per_ens: 24,
             lmu_groups_per_dim: 4,
-            lmu_neurons_per_ens: 100,
+            lmu_neurons_per_ens: 64,
             bg_util_groups_per_action: 2,
             bg_nuclei_groups_per_action: 1,
             bg_critic_groups_per_pair: 2,
             bg_actor_groups_per_dim: 1,
-            bg_neurons_per_ens: 64,
+            bg_neurons_per_ens: 48,
             cereb_groups_per_ch: 2,
             motor_groups_per_ch: 1,
             motor_neurons_per_ens: 64,
@@ -153,7 +153,7 @@ impl ScaleConfig {
         }
     }
 
-    /// ~1.4M LIF neurons — Apple Silicon Metal & multi-core CPU dev preset.
+    /// ~1.6M LIF neurons — Apple Silicon Metal & multi-core CPU dev preset (canonical 160x100 DSWGT007 & D=512 HexSSP).
     pub fn dev() -> Self {
         Self {
             preset: ScalePreset::Dev,
@@ -162,12 +162,12 @@ impl ScaleConfig {
             brain_ticks_per_frame: 28,
             img_w: 160,
             img_h: 100,
-            conv_c1: 24,
-            conv_c2: 64,
-            conv_c3: 96,
-            conv_pop1: 1,
+            conv_c1: 32,
+            conv_c2: 96,
+            conv_c3: 160,
+            conv_pop1: 2,
             conv_pop2: 2,
-            conv_pop3: 4,
+            conv_pop3: 2,
             ssp_dim: 512,
             ssp_length_scale: 60.0,
             ssp_coarse_length_scale: 220.0,
@@ -191,21 +191,21 @@ impl ScaleConfig {
         }
     }
 
-    /// ~40M LIF neurons — real-time interactive scale on GPU compute backends.
+    /// ~40M LIF neurons — real-time interactive scale on GPU compute backends (canonical 160x100 DSWGT007).
     pub fn realtime() -> Self {
         Self {
             preset: ScalePreset::Realtime,
             seed: 2026_0003,
             dt: 0.001,
             brain_ticks_per_frame: 24,
-            img_w: 320,
-            img_h: 200,
+            img_w: 160,
+            img_h: 100,
             conv_c1: 32,
-            conv_c2: 128,
-            conv_c3: 224,
-            conv_pop1: 4,
-            conv_pop2: 4,
-            conv_pop3: 2,
+            conv_c2: 96,
+            conv_c3: 160,
+            conv_pop1: 16,
+            conv_pop2: 16,
+            conv_pop3: 12,
             ssp_dim: 4096,
             ssp_length_scale: 60.0,
             ssp_coarse_length_scale: 220.0,
@@ -229,21 +229,21 @@ impl ScaleConfig {
         }
     }
 
-    /// ~1.07B LIF neurons (~1.4x cat brain, ~162x Spaun 2.0) in ~23.5 GB pure-f32 on high-VRAM GPUs.
+    /// ~1.07B LIF neurons (~1.4x cat brain, ~162x Spaun 2.0) in ~23.5 GB pure-f32 on high-VRAM GPUs (canonical 160x100 DSWGT007).
     pub fn flex() -> Self {
         Self {
             preset: ScalePreset::Flex,
             seed: 2026_1070,
             dt: 0.001,
             brain_ticks_per_frame: 29,
-            img_w: 320,
-            img_h: 200,
+            img_w: 160,
+            img_h: 100,
             conv_c1: 32,
-            conv_c2: 128,
-            conv_c3: 224,
-            conv_pop1: 64, // 160*100*32*64  = 32.768M per stream
-            conv_pop2: 18, //  80*50*128*18  =  9.216M per stream
-            conv_pop3: 8,  //  40*25*224*8   =  1.792M per stream (total VC = 87.552M, 100% LDS-tiled!)
+            conv_c2: 96,
+            conv_c3: 160,
+            conv_pop1: 256, // 80*50*32*256  = 32.768M per stream
+            conv_pop2: 96,  // 40*25*96*96   =  9.216M per stream
+            conv_pop3: 44,  // 20*13*160*44  =  1.830M per stream (total VC = 87.629M, canonical DSWGT007!)
             ssp_dim: 65_536,
             ssp_length_scale: 60.0,
             ssp_coarse_length_scale: 220.0,

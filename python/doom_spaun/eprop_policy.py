@@ -735,17 +735,16 @@ class EpropActorCritic:
         g_b_crit = (delta_v * self.E_out_b_critic).sum(dim=0, keepdim=True) * inv_b
 
         if freeze_actor:
+            # Strict Critic-only warmup: calibrate PopArt `(pop_mu, pop_sigma)` & `(w_critic, b_critic)`
+            # without disturbing warm-started `(w_in, w_rec, b_rec, w_actor_*, b_actor_*)`!
             g_w_mu = torch.zeros_like(self.w_actor_mu)
             g_b_mu = torch.zeros_like(self.b_actor_mu)
             g_log_std = torch.zeros_like(self.log_std)
             g_w_disc = torch.zeros_like(self.w_actor_disc)
             g_b_disc = torch.zeros_like(self.b_actor_disc)
-
-            # Hidden weights receive Critic + firing-rate homeostasis ONLY during Critic warmup (BLAS SGEMV!)
-            dv_row = (c_v * inv_b) * delta_v.unsqueeze(0)
-            g_w_in = (dv_row @ self.E_V_in.view(self.B, -1)).view(self.n_rec, self.d_in)
-            g_w_rec = (dv_row @ self.E_V_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
-            g_b_rec = (c_v * delta_v.unsqueeze(1) * self.E_V_bias).sum(dim=0) * inv_b
+            g_w_in = torch.zeros_like(self.w_in)
+            g_w_rec = torch.zeros_like(self.w_rec)
+            g_b_rec = torch.zeros_like(self.b_rec)
         else:
             # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1`!)
             g_w_mu = (delta_pi.view(-1, 1, 1) * self.E_out_mu).sum(dim=0) * inv_b
@@ -809,20 +808,21 @@ class EpropActorCritic:
             self.w_critic.mul_(4.0 / wc_norm)
 
         # 6. Forward-in-time synaptic consolidation window (`K_accum` steps -> 4x lower Adam variance!)
-        self._acc_w_in.add_(g_w_in)
-        self._acc_w_rec.add_(g_w_rec)
-        self._acc_b_rec.add_(g_b_rec)
+        #    Skipped when `freeze_actor=True` so Critic warmup NEVER perturbs warm-started hidden weights!
+        total_norm = 0.0
         if not freeze_actor:
+            self._acc_w_in.add_(g_w_in)
+            self._acc_w_rec.add_(g_w_rec)
+            self._acc_b_rec.add_(g_b_rec)
             self._acc_w_mu.add_(g_w_mu)
             self._acc_b_mu.add_(g_b_mu)
             self._acc_log_std.add_(g_log_std)
             self._acc_w_disc.add_(g_w_disc)
             self._acc_b_disc.add_(g_b_disc)
-        self._acc_count += 1
+            self._acc_count += 1
 
         k_acc = max(1, int(self.cfg.accum_steps))
-        total_norm = 0.0
-        if self._acc_count >= k_acc:
+        if (not freeze_actor) and self._acc_count >= k_acc:
             inv_acc = 1.0 / float(self._acc_count)
             self._acc_w_in.mul_(inv_acc)
             self._acc_w_rec.mul_(inv_acc)

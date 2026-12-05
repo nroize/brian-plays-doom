@@ -3,6 +3,9 @@
 //! Also exposes low-level NEF primitive test hooks (`nengo_parity_*`) so Python can verify
 //! exact numerical parity directly against reference Python `nengo`!
 
+use brain_model::eprop_policy::{CleanLmu8, EpropPolicy};
+use brain_model::hippocampus::HexSspCore;
+use brain_model::vision_v7_math::{extract_stbar_key_patches, Dswgt007Bundle};
 use brain_model::{DoomSpaunBrain, FrameMeta, MotorCmd, ScaleConfig, ScalePreset};
 use nef_core::{
     ComputeBackend, DecoderTarget, EncoderInit, LifParams, LowpassCoeffs, PlasticMode, SlabSpec,
@@ -79,7 +82,7 @@ impl PyDoomSpaunBrain {
     /// `(move_forward, strafe, turn_delta_deg, attack, use_action, selected_action)`.
     /// Note: `x`, `y`, and `angle_deg` are ignored inside the brain (100% zero-GPS `SSP-SLAM`!);
     /// pass egocentric self-motion `(forward_vel, strafe_vel, turn_vel_deg)`.
-    #[pyo3(signature = (n_brain_ticks, rgb_frame, src_w, src_h, x, y, angle_deg, health, ammo, kills, reward_delta, forward_vel=0.0, turn_vel_deg=0.0, armor=0.0, items=0, strafe_vel=0.0))]
+    #[pyo3(signature = (n_brain_ticks, rgb_frame, src_w, src_h, x, y, angle_deg, health, ammo, kills, reward_delta, forward_vel=0.0, turn_vel_deg=0.0, armor=0.0, items=0, strafe_vel=0.0, vel_z=0.0, selected_weapon=2, ammo_pools=None))]
     #[allow(clippy::too_many_arguments)]
     fn step_frame(
         &mut self,
@@ -100,6 +103,9 @@ impl PyDoomSpaunBrain {
         armor: f32,
         items: u32,
         strafe_vel: f32,
+        vel_z: f32,
+        selected_weapon: u8,
+        ammo_pools: Option<[f32; 4]>,
     ) -> PyResult<(f32, f32, f32, bool, bool, usize)> {
         let meta = FrameMeta {
             x,
@@ -112,8 +118,11 @@ impl PyDoomSpaunBrain {
             forward_vel,
             strafe_vel,
             turn_vel_deg,
+            vel_z,
             armor,
             items,
+            selected_weapon,
+            ammo_pools: ammo_pools.unwrap_or([ammo, 0.0, 0.0, 0.0]),
         };
         let cmd: MotorCmd = py.allow_threads(|| match &mut self.inner {
             BrainInstance::Cpu(b) => b.step_frame(n_brain_ticks, rgb_frame, src_w, src_h, meta),
@@ -174,13 +183,41 @@ impl PyDoomSpaunBrain {
         ))
     }
 
-    /// Load offline-trained PyTorch Visual Cortex weights (`.dsweights`).
+    /// Load offline-trained zero-backprop Visual Cortex weights (`DSWGT007` `.dsweights`).
     fn load_vision_weights(&mut self, path: &str) -> PyResult<()> {
         let p = PathBuf::from(path);
         match &mut self.inner {
             BrainInstance::Cpu(b) => b.load_vision_weights(&p).map_err(to_py_err),
             BrainInstance::Metal(b) => b.load_vision_weights(&p).map_err(to_py_err),
             BrainInstance::Hip(b) => b.load_vision_weights(&p).map_err(to_py_err),
+        }
+    }
+
+    /// Load trained zero-backprop `DSEPR001` `e-prop` ALIF+LIF spiking policy weights.
+    fn load_eprop_weights(&mut self, path: &str) -> PyResult<()> {
+        let p = PathBuf::from(path);
+        match &mut self.inner {
+            BrainInstance::Cpu(b) => b.load_eprop_weights(&p).map_err(to_py_err),
+            BrainInstance::Metal(b) => b.load_eprop_weights(&p).map_err(to_py_err),
+            BrainInstance::Hip(b) => b.load_eprop_weights(&p).map_err(to_py_err),
+        }
+    }
+
+    /// Toggle deterministic I&F accumulator (`True`) vs stochastic motor sampling (`False`).
+    fn set_deterministic(&mut self, det: bool) {
+        match &mut self.inner {
+            BrainInstance::Cpu(b) => b.set_deterministic(det),
+            BrainInstance::Metal(b) => b.set_deterministic(det),
+            BrainInstance::Hip(b) => b.set_deterministic(det),
+        }
+    }
+
+    /// Configure optional Cerebellar PES motor smoothing gain (`0.0` default; `0.10` for A/B ablation).
+    fn set_cereb_pes_gain(&mut self, gain: f32) {
+        match &mut self.inner {
+            BrainInstance::Cpu(b) => b.set_cereb_pes_gain(gain),
+            BrainInstance::Metal(b) => b.set_cereb_pes_gain(gain),
+            BrainInstance::Hip(b) => b.set_cereb_pes_gain(gain),
         }
     }
 
@@ -394,6 +431,77 @@ fn parity_pes_and_voja(
     Ok((dec_after, enc_after, out_h))
 }
 
+#[pyfunction]
+fn parity_eprop_forward(
+    dsepr_path: &str,
+    obs_steps: Vec<Vec<f32>>,
+) -> PyResult<Vec<(Vec<f32>, f32, Vec<f32>, Vec<f32>)>> {
+    let mut pol = EpropPolicy::load_dsepr001(&PathBuf::from(dsepr_path)).map_err(to_py_err)?;
+    pol.set_deterministic(true);
+    pol.reset_episode();
+    let mut results = Vec::with_capacity(obs_steps.len());
+    for obs in &obs_steps {
+        let out = pol.forward_step(obs).map_err(to_py_err)?;
+        let acts = vec![
+            out.move_forward,
+            out.strafe,
+            out.turn_4tic_deg,
+            if out.attack { 1.0 } else { 0.0 },
+            if out.use_action { 1.0 } else { 0.0 },
+            if out.weapon_switch { 1.0 } else { 0.0 },
+        ];
+        results.push((acts, out.critic_value, pol.z_filt.clone(), out.disc_probs.to_vec()));
+    }
+    Ok(results)
+}
+
+#[pyfunction]
+fn parity_clean_lmu(u_steps: Vec<[f32; 8]>) -> Vec<Vec<f32>> {
+    let mut lmu = CleanLmu8::new(4.0 / 35.0);
+    u_steps.iter().map(|u| lmu.step(u).to_vec()).collect()
+}
+
+#[pyfunction]
+fn parity_dswgt007_pair(
+    dswgt_path: &str,
+    prev_rgb160: &[u8],
+    cur_rgb160: &[u8],
+) -> PyResult<(Vec<f32>, Vec<f32>, f32, f32)> {
+    let bundle = Dswgt007Bundle::load(&PathBuf::from(dswgt_path)).map_err(to_py_err)?;
+    Ok(bundle.forward_analytical_pair(prev_rgb160, cur_rgb160))
+}
+
+#[pyfunction]
+fn parity_stbar_key_patches(rgb320: &[u8], src_w: usize, src_h: usize) -> Vec<f32> {
+    extract_stbar_key_patches(rgb320, src_w, src_h).to_vec()
+}
+
+#[pyfunction]
+fn parity_hex_ssp_steps(
+    seed: u64,
+    subtic_steps: Vec<Vec<[f32; 4]>>,
+    vsp_steps: Vec<Vec<f32>>,
+    cmd_fwds: Vec<f32>,
+    r_exts: Vec<f32>,
+    dmgs: Vec<f32>,
+    prev_tds: Vec<f32>,
+) -> Vec<(Vec<f32>, f32)> {
+    let mut core = HexSspCore::new(512, 128, 60.0, 220.0, seed);
+    let mut out = Vec::with_capacity(subtic_steps.len());
+    for i in 0..subtic_steps.len() {
+        let (cues, r_nov) = core.step(
+            &subtic_steps[i],
+            &vsp_steps[i],
+            cmd_fwds[i],
+            r_exts[i],
+            dmgs[i],
+            prev_tds[i],
+        );
+        out.push((cues.as_array().to_vec(), r_nov));
+    }
+    out
+}
+
 #[pymodule]
 fn doom_spaun_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDoomSpaunBrain>()?;
@@ -402,5 +510,10 @@ fn doom_spaun_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parity_circconv, m)?)?;
     m.add_function(wrap_pyfunction!(parity_cholesky_solve, m)?)?;
     m.add_function(wrap_pyfunction!(parity_pes_and_voja, m)?)?;
+    m.add_function(wrap_pyfunction!(parity_eprop_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(parity_clean_lmu, m)?)?;
+    m.add_function(wrap_pyfunction!(parity_dswgt007_pair, m)?)?;
+    m.add_function(wrap_pyfunction!(parity_stbar_key_patches, m)?)?;
+    m.add_function(wrap_pyfunction!(parity_hex_ssp_steps, m)?)?;
     Ok(())
 }

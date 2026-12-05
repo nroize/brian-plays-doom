@@ -53,7 +53,10 @@ def main() -> None:
         help="Advance sequentially through campaign maps (e1m1 -> e1m2 -> ... -> e1m8) upon level completion",
     )
     parser.add_argument("--visible", action="store_true", help="Show live ViZDoom window")
-    parser.add_argument("--vision-weights", type=Path, default=None, help="Path to offline-trained .dsweights")
+    parser.add_argument("--vision-weights", type=Path, default=None, help="Path to zero-backprop DSWGT007 .dsweights")
+    parser.add_argument("--eprop-weights", type=Path, default=None, help="Path to trained DSEPR001 e-prop policy weights")
+    parser.add_argument("--stochastic", action="store_true", help="Use stochastic policy sampling instead of deterministic I&F")
+    parser.add_argument("--cereb-pes-gain", type=float, default=0.0, help="Optional Cerebellar PES gain (0.0=parity default, 0.10=A/B ablation)")
     parser.add_argument("--frames", type=int, default=140, help="DOOM frames to simulate (35 frames = 1 sim sec)")
     parser.add_argument("--ticks", type=int, default=28, help="Brain dt=1ms steps per 35Hz DOOM frame")
     parser.add_argument("--map-res", type=int, default=48, help="Decoded 2D Hippocampal SSP heatmap resolution")
@@ -86,8 +89,14 @@ def main() -> None:
     print(f"Brain built in {time.perf_counter() - t0:.2f}s on {brain.backend_name}")
 
     if args.vision_weights is not None:
-        print(f"Loading offline-trained Visual Cortex weights: {args.vision_weights}")
+        print(f"Loading zero-backprop Visual Cortex weights (DSWGT007): {args.vision_weights}")
         brain.load_vision_weights(str(args.vision_weights))
+
+    if args.eprop_weights is not None:
+        print(f"Loading zero-backprop e-prop spiking policy (DSEPR001): {args.eprop_weights}")
+        brain.load_eprop_weights(str(args.eprop_weights))
+    brain.set_deterministic(not args.stochastic)
+    brain.set_cereb_pes_gain(float(args.cereb_pes_gain))
 
     if args.resume_checkpoint is not None and args.resume_checkpoint.exists():
         tr = time.perf_counter()
@@ -164,6 +173,9 @@ def main() -> None:
                 float(st.armor),
                 int(st.items),
                 float(getattr(st, "strafe_vel", 0.0)),
+                float(getattr(st, "vel_z", 0.0)),
+                int(getattr(st, "selected_weapon", 2)),
+                list(getattr(st, "ammo_pools", (st.ammo, 0.0, 0.0, 0.0))),
             )
             weapon_sw = bool(getattr(brain, "last_weapon_switch", False))
             tel = json.loads(brain.telemetry_json())

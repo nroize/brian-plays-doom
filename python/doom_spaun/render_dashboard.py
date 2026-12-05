@@ -136,9 +136,9 @@ class DashboardRecorder:
         # ------------------------------------------------------------------
         map_label = env_meta.get("map_label")
         p1_title = (
-            f"1. {map_label} — PURE SPAUN v2 VISION (ZERO BACKPROP)"
+            f"1. {map_label} — v3 DSWGT007 2-D VISION (ZERO BACKPROP)"
             if map_label
-            else "1. DOOM VIEWPORT & PURE SPAUN v2 VISUAL CORTEX (90-CH)"
+            else "1. DOOM VIEWPORT & v3 DSWGT007 2-D VISUAL CORTEX (5x9 GRID)"
         )
         draw.text((pad, 8), p1_title, fill=(230, 236, 245), font=self.font_md)
         vp_w, vp_h = pw - 2 * pad, ph - 52
@@ -232,39 +232,66 @@ class DashboardRecorder:
             draw.text((lx + 20, ly), label, fill=(210, 220, 235), font=self.font_sm)
 
         # ------------------------------------------------------------------
-        # Panel 3 (Bottom-Left): Basal Ganglia 8-Option WTA + VTA Dopamine TD
+        # Panel 3 (Bottom-Left): 6-Ch e-prop Motor Effectors + 5x9 Visual Strip + VTA TD
         # ------------------------------------------------------------------
         y0 = ph + 8
+        eprop_hz = float(telemetry.get("eprop_rate_hz", 0.0))
         draw.text(
             (pad, y0),
-            "3. BASAL GANGLIA 8-OPTION SPA WTA & 3-FACTOR TD(lambda)",
+            f"3. ZERO-BACKPROP e-prop ALIF POLICY ({eprop_hz:4.1f} Hz) & 6-CH MOTOR",
             fill=(255, 195, 95),
             font=self.font_md,
         )
-        utils = telemetry.get("bg_utilities", [0.0] * len(ACTION_SHORT))
-        thals = telemetry.get("bg_thalamus", [0.0] * len(ACTION_SHORT))
-        n_act = min(len(ACTION_SHORT), len(utils), len(thals))
-        sel = int(telemetry.get("selected_action", 0))
+        mcmd = list(telemetry.get("motor_cmd", [0.0] * 6))
+        while len(mcmd) < 6:
+            mcmd.append(0.0)
+        dprobs = list(telemetry.get("eprop_disc_probs", [0.0, 0.0, 0.0]))
+        while len(dprobs) < 3:
+            dprobs.append(0.0)
 
+        motor_rows = [
+            ("FWD", float(np.clip(mcmd[0], -1.0, 1.0)), True, f"{mcmd[0]:+.2f}"),
+            ("STRAFE", float(np.clip(mcmd[1], -1.0, 1.0)), True, f"{mcmd[1]:+.2f}"),
+            ("TURN", float(np.clip(mcmd[2] / 9.5, -1.0, 1.0)), True, f"{mcmd[2]:+.1f} deg"),
+            ("ATTACK", float(np.clip(dprobs[0], 0.0, 1.0)), False, f"p={dprobs[0]:.2f}" + (" [FIRE]" if mcmd[3] > 0.5 else "")),
+            ("USE", float(np.clip(dprobs[1], 0.0, 1.0)), False, f"p={dprobs[1]:.2f}" + (" [PULSE]" if mcmd[4] > 0.5 else "")),
+            ("WEAPON", float(np.clip(dprobs[2], 0.0, 1.0)), False, f"p={dprobs[2]:.2f}" + (" [SWAP]" if mcmd[5] > 0.5 else "")),
+        ]
         bar_x = pad + 64
-        bar_max_w = pw - pad * 2 - 190
-        row_h = 24
-        for i in range(n_act):
-            by = ph + 34 + i * row_h
-            is_sel = i == sel
-            label_col = (255, 220, 90) if is_sel else (180, 192, 210)
-            draw.text((pad, by + 2), ACTION_SHORT[i], fill=label_col, font=self.font_xs)
-            u_val = float(np.clip(utils[i], 0.0, 1.5))
-            bw = int((u_val / 1.5) * bar_max_w)
-            fill_col = (255, 185, 55) if is_sel else (70, 130, 200)
+        bar_max_w = pw - pad * 2 - 200
+        for i, (lbl, val, signed, txt) in enumerate(motor_rows):
+            by = ph + 34 + i * 24
+            draw.text((pad, by + 2), lbl, fill=(215, 225, 240), font=self.font_xs)
             draw.rectangle([bar_x, by + 2, bar_x + bar_max_w, by + 16], fill=(26, 32, 44))
-            draw.rectangle([bar_x, by + 2, bar_x + bw, by + 16], fill=fill_col)
-            draw.text(
-                (bar_x + bar_max_w + 8, by + 2),
-                f"{u_val:.2f} (T:{thals[i]:.2f})",
-                fill=label_col,
-                font=self.font_xs,
-            )
+            if signed:
+                mid = bar_x + bar_max_w // 2
+                draw.line([(mid, by + 2), (mid, by + 16)], fill=(90, 105, 130), width=1)
+                bw = int(abs(val) * (bar_max_w // 2))
+                col = (80, 220, 155) if val >= 0 else (245, 135, 85)
+                if val >= 0:
+                    draw.rectangle([mid, by + 2, mid + bw, by + 16], fill=col)
+                else:
+                    draw.rectangle([mid - bw, by + 2, mid, by + 16], fill=col)
+            else:
+                bw = int(val * bar_max_w)
+                col = (255, 185, 55) if val > 0.45 else (75, 145, 220)
+                draw.rectangle([bar_x, by + 2, bar_x + bw, by + 16], fill=col)
+            draw.text((bar_x + bar_max_w + 8, by + 2), txt, fill=(205, 220, 238), font=self.font_xs)
+
+        # Compact 9-col crosshair visual/flow energy strip from vis_features[0..27]
+        vf = list(telemetry.get("vis_features", [0.0] * 30))
+        while len(vf) < 30:
+            vf.append(0.0)
+        strip_y = ph + 184
+        draw.text((pad, strip_y), "5x9 VIS/FLOW", fill=(140, 200, 240), font=self.font_xs)
+        cell_w = max(12, bar_max_w // 9)
+        for row_i, (off_i, base_col) in enumerate(((0, (90, 220, 160)), (9, (90, 180, 255)), (18, (255, 140, 90)))):
+            ry = strip_y + row_i * 14
+            for ai in range(9):
+                intensity = float(np.clip(vf[off_i + ai], 0.0, 1.0))
+                rgb_c = tuple(int(20 + intensity * (c - 20)) for c in base_col)
+                cx0 = bar_x + ai * cell_w
+                draw.rectangle([cx0, ry, cx0 + cell_w - 2, ry + 11], fill=rgb_c)
 
         # VTA Dopamine TD error sparkline at bottom of Panel 3
         vta_td = float(telemetry.get("vta_dopamine_td", 0.0))
@@ -277,7 +304,7 @@ class DashboardRecorder:
         draw.line([(pad + 4, mid_y), (pw - pad - 4, mid_y)], fill=(45, 58, 78), width=1)
         draw.text(
             (pad + 6, sy0 + 4),
-            f"VTA Dopamine TD={vta_td:+.3f} | Critic V(s)={v_est:+.3f} | PES={telemetry.get('bg_pes_delta', 0.0):.1e}",
+            f"VTA TD={vta_td:+.3f} | PopArt V(s)={v_est:+.3f} | ALIF={eprop_hz:.1f}Hz",
             fill=(165, 225, 255),
             font=self.font_xs,
         )
@@ -333,7 +360,7 @@ class DashboardRecorder:
         key_str = "KEY:YES" if telemetry.get("key_mask", 0) else "KEY:NO"
         lines = [
             f"Scale        : {telemetry.get('scale_preset', '?').upper()} ({n_label} LIF Neurons)",
-            f"Backend      : {backend_str} (100% Pure SPAUN v2)",
+            f"Backend      : {backend_str} (Zero-Backprop e-prop v3)",
             f"Memory       : {vram_str}",
             f"Spike Rate   : {sp_label}  (frame spikes: {telemetry.get('last_frame_spikes', 0):,})",
             f"Step Latency : {telemetry.get('ms_per_brain_tick', 0.0):.2f} ms / 1ms tick  ({telemetry.get('last_frame_wall_ms', 0.0):.1f} ms/frame)",
