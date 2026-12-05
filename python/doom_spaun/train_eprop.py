@@ -650,6 +650,7 @@ def train_eprop(args: argparse.Namespace) -> None:
                         pool.set_curriculum_stage(cur_stage)
                         stage_clear_win.clear()
                         stage_start_frames = frames_done
+                        best_score = -1e18
                         print(
                             f"  >>> [Curriculum Advance] Stage {old_s} -> Stage {cur_stage} at {frames_done:,} frames "
                             f"(rolling clear={st_clr*100:.1f}%)",
