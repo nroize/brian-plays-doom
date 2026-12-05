@@ -280,3 +280,246 @@ class WadGeometryTeacher:
                     door_s[zone] = max(door_s[zone], strength)
 
         return door_s, locked_s, switch_s, exit_s
+
+
+# DOOM thing types for keycards & skull keys (excluded from nearby mid-level spawns!)
+KEYCARD_THING_TYPES: frozenset[int] = frozenset({5, 6, 13, 38, 39, 40})
+# Safe walkable floor thing types (starts, pickups, ammo, weapons, standard monsters)
+WALKABLE_THING_TYPES: frozenset[int] = frozenset(
+    {
+        1, 2, 3, 4, 11,  # player / coop / DM starts
+        9, 3001, 3002, 3004, 58,  # troopers, shotgunners, imps, demons
+        2001, 2002, 2003, 2004, 2005, 2006,  # weapons
+        2007, 2008, 2010, 2011, 2012, 2013, 2014, 2015, 2018, 2019,  # pickups/armor/meds
+        2046, 2047, 2048, 2049, 8,  # ammo boxes & backpack
+    }
+)
+
+
+def _point_to_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-6:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+class WadSpawnSampler:
+    """BSP-verified safe mid-level floor spawn & `door_switch_micro` anchor extractor.
+
+    Strictly offline/training-only (used by `vec_env.py` for mid-map curriculum resets and
+    `door_switch_micro` arenas; never exposed to the brain/policy!).
+    """
+
+    def __init__(self, wad_path: Path | str, map_name: str):
+        self.wad_path = Path(wad_path)
+        self.map_name = map_name.upper()
+        self.solid_walls: list[tuple[float, float, float, float]] = []
+        self.safe_spawns: list[tuple[float, float, float]] = []  # (x, y, angle_deg)
+        # (spawn_x, spawn_y, face_deg, door_mx, door_my, into_nx, into_ny)
+        self.door_anchors: list[tuple[float, float, float, float, float, float, float]] = []
+        self._nodes: list[tuple[float, float, float, float, int, int]] = []
+        self._ssectors: list[tuple[int, int]] = []
+        self._segs: list[tuple[int, int]] = []  # (linedef_idx, side)
+        self._linedefs_sides: list[tuple[int, int]] = []  # (s1, s2)
+        self._sidedefs_sector: list[int] = []
+        self._sector_specials: list[int] = []
+        self._sector_floors: list[int] = []
+        self._sector_ceils: list[int] = []
+        self._parse()
+
+    def _sector_at(self, px: float, py: float) -> int:
+        if not self._nodes or not self._ssectors or not self._segs:
+            return -1
+        node_idx = len(self._nodes) - 1
+        for _ in range(512):
+            if node_idx & 0x8000:
+                ss_idx = node_idx & 0x7FFF
+                if ss_idx >= len(self._ssectors):
+                    return -1
+                _cnt, first_seg = self._ssectors[ss_idx]
+                if first_seg >= len(self._segs):
+                    return -1
+                ld_idx, side = self._segs[first_seg]
+                if ld_idx >= len(self._linedefs_sides):
+                    return -1
+                s1, s2 = self._linedefs_sides[ld_idx]
+                sd = s2 if (side != 0 and s2 != 0xFFFF) else s1
+                if sd >= len(self._sidedefs_sector):
+                    return -1
+                return self._sidedefs_sector[sd]
+            if node_idx >= len(self._nodes):
+                return -1
+            nx, ny, dx, dy, child_r, child_l = self._nodes[node_idx]
+            # DOOM R_PointOnSide: cross = (px - nx) * dy - (py - ny) * dx
+            # <= 0 is front (right child), > 0 is back (left child)
+            cross = (px - nx) * dy - (py - ny) * dx
+            node_idx = child_r if cross <= 0.0 else child_l
+        return -1
+
+    def _is_safe_floor(self, x: float, y: float, min_wall_dist: float = 34.0) -> bool:
+        sec = self._sector_at(x, y)
+        if sec < 0 or sec >= len(self._sector_specials):
+            return False
+        if self._sector_specials[sec] != 0:
+            return False
+        if (self._sector_ceils[sec] - self._sector_floors[sec]) < 60:
+            return False
+        for ax, ay, bx, by in self.solid_walls:
+            if max(ax, bx) < x - min_wall_dist or min(ax, bx) > x + min_wall_dist:
+                continue
+            if max(ay, by) < y - min_wall_dist or min(ay, by) > y + min_wall_dist:
+                continue
+            if _point_to_seg_dist(x, y, ax, ay, bx, by) < min_wall_dist:
+                return False
+        return True
+
+    def _has_los(self, x0: float, y0: float, x1: float, y1: float) -> bool:
+        dx, dy = x1 - x0, y1 - y0
+        dist = math.hypot(dx, dy)
+        if dist < 1e-3:
+            return True
+        shrink = max(0.0, (dist - 10.0) / dist)
+        tx, ty = x0 + dx * shrink, y0 + dy * shrink
+        min_x, max_x = min(x0, tx), max(x0, tx)
+        min_y, max_y = min(y0, ty), max(y0, ty)
+        for ax, ay, bx, by in self.solid_walls:
+            if max(ax, bx) < min_x or min(ax, bx) > max_x or max(ay, by) < min_y or min(ay, by) > max_y:
+                continue
+            if _segments_intersect(x0, y0, tx, ty, ax, ay, bx, by):
+                return False
+        return True
+
+    def _parse(self) -> None:
+        if not self.wad_path.exists():
+            return
+        data = self.wad_path.read_bytes()
+        if len(data) < 12:
+            return
+        ident, num_lumps, dir_ofs = struct.unpack_from("<4sii", data, 0)
+        if ident not in (b"IWAD", b"PWAD") or dir_ofs + num_lumps * 16 > len(data):
+            return
+
+        lumps: list[tuple[str, int, int]] = []
+        for i in range(num_lumps):
+            fpos, fsize, raw_name = struct.unpack_from("<ii8s", data, dir_ofs + i * 16)
+            name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore").upper()
+            lumps.append((name, fpos, fsize))
+
+        map_idx: Optional[int] = None
+        for i, (nm, _, _) in enumerate(lumps):
+            if nm == self.map_name:
+                map_idx = i
+                break
+        if map_idx is None:
+            return
+
+        verts: list[tuple[float, float]] = []
+        linedefs: list[tuple[int, int, int, int, int]] = []
+        things: list[tuple[float, float, float, int]] = []
+
+        for nm, fpos, fsize in lumps[map_idx + 1 : min(len(lumps), map_idx + 14)]:
+            if _MAP_MARKER_RE.match(nm):
+                break
+            if nm == "THINGS":
+                for k in range(0, fsize - 9, 10):
+                    tx, ty, tang, ttype, _tflags = struct.unpack_from("<hhhhh", data, fpos + k)
+                    things.append((float(tx), float(ty), float(tang % 360), int(ttype)))
+            elif nm == "VERTEXES":
+                for k in range(0, fsize - 3, 4):
+                    vx, vy = struct.unpack_from("<hh", data, fpos + k)
+                    verts.append((float(vx), float(vy)))
+            elif nm == "LINEDEFS":
+                for k in range(0, fsize - 13, 14):
+                    v1, v2, _flags, special, _tag, s1, s2 = struct.unpack_from("<HHHHHHH", data, fpos + k)
+                    linedefs.append((v1, v2, special, s1, s2))
+                    self._linedefs_sides.append((s1, s2))
+            elif nm == "SIDEDEFS":
+                for k in range(0, fsize - 29, 30):
+                    (sec_idx,) = struct.unpack_from("<H", data, fpos + k + 28)
+                    self._sidedefs_sector.append(int(sec_idx))
+            elif nm == "SECTORS":
+                for k in range(0, fsize - 25, 26):
+                    fh, ch, _ft, _ct, _lt, spec, _tag = struct.unpack_from("<hh8s8shhh", data, fpos + k)
+                    self._sector_floors.append(int(fh))
+                    self._sector_ceils.append(int(ch))
+                    self._sector_specials.append(int(spec))
+            elif nm == "SEGS":
+                for k in range(0, fsize - 11, 12):
+                    _v1, _v2, _ang, ld, side, _ofs = struct.unpack_from("<HHHHHH", data, fpos + k)
+                    self._segs.append((int(ld), int(side)))
+            elif nm == "SSECTORS":
+                for k in range(0, fsize - 3, 4):
+                    cnt, first_seg = struct.unpack_from("<HH", data, fpos + k)
+                    self._ssectors.append((int(cnt), int(first_seg)))
+            elif nm == "NODES":
+                for k in range(0, fsize - 27, 28):
+                    nx, ny, dx, dy = struct.unpack_from("<hhhh", data, fpos + k)
+                    child_r, child_l = struct.unpack_from("<HH", data, fpos + k + 24)
+                    self._nodes.append((float(nx), float(ny), float(dx), float(dy), int(child_r), int(child_l)))
+
+        exit_pts: list[tuple[float, float]] = []
+        unlocked_doors: list[tuple[float, float, float, float, float, float]] = []
+        for v1, v2, special, _s1, s2 in linedefs:
+            if v1 >= len(verts) or v2 >= len(verts):
+                continue
+            ax, ay = verts[v1]
+            bx, by = verts[v2]
+            if s2 == 0xFFFF:
+                self.solid_walls.append((ax, ay, bx, by))
+            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+            if special in EXIT_SPECIALS:
+                exit_pts.append((mx, my))
+            elif special in UNLOCKED_DOOR_SPECIALS and s2 != 0xFFFF:
+                seg_len = math.hypot(bx - ax, by - ay)
+                if seg_len >= 56.0:
+                    nx = (by - ay) / seg_len
+                    ny = -(bx - ax) / seg_len
+                    unlocked_doors.append((mx, my, nx, ny, seg_len, float(special)))
+
+        key_pts = [(tx, ty) for tx, ty, _ta, tt in things if tt in KEYCARD_THING_TYPES]
+
+        # 1. Safe mid-level floor spawn anchors (non-damaging, >96u from keys, >500u from exits)
+        for tx, ty, tang, tt in things:
+            if tt not in WALKABLE_THING_TYPES:
+                continue
+            if any(math.hypot(tx - kx, ty - ky) < 96.0 for kx, ky in key_pts):
+                continue
+            if any(math.hypot(tx - ex, ty - ey) < 500.0 for ex, ey in exit_pts):
+                continue
+            if not self._is_safe_floor(tx, ty, min_wall_dist=36.0):
+                continue
+            # Deduplicate dense clusters (< 96u apart)
+            if any(math.hypot(tx - sx, ty - sy) < 96.0 for sx, sy, _ in self.safe_spawns):
+                continue
+            self.safe_spawns.append((tx, ty, tang))
+
+        # 2. `door_switch_micro` anchors: 128-160u in front of real unlocked doors with clear LOS
+        for mx, my, nx, ny, _slen, _spec in unlocked_doors:
+            if any(math.hypot(mx - ex, my - ey) < 160.0 for ex, ey in exit_pts):
+                continue
+            for sign in (1.0, -1.0):
+                found = False
+                for dist in (136.0, 112.0, 160.0):
+                    sx = mx + sign * nx * dist
+                    sy = my + sign * ny * dist
+                    if not self._is_safe_floor(sx, sy, min_wall_dist=34.0):
+                        continue
+                    if not self._has_los(sx, sy, mx, my):
+                        continue
+                    # Also check the destination side 72u beyond door is safe walkable floor!
+                    bx_dst = mx - sign * nx * 72.0
+                    by_dst = my - sign * ny * 72.0
+                    if not self._is_safe_floor(bx_dst, by_dst, min_wall_dist=28.0):
+                        continue
+                    # Face toward the door: vector (-sign*nx, -sign*ny)
+                    into_nx = -sign * nx
+                    into_ny = -sign * ny
+                    face_deg = math.degrees(math.atan2(into_ny, into_nx)) % 360.0
+                    self.door_anchors.append((sx, sy, face_deg, mx, my, into_nx, into_ny))
+                    found = True
+                    break
+                if found:
+                    break
+
