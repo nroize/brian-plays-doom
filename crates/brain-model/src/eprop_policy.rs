@@ -588,7 +588,7 @@ impl EpropPolicy {
         let mut probs = [0.0_f32; N_DISC_ACTIONS];
         for a in 0..N_DISC_ACTIONS {
             let row = &self.w_actor_disc[a * n_rec..(a + 1) * n_rec];
-            let logit = (self.b_actor_disc[a] + dot_f32(row, &self.z_filt)).clamp(-6.0, 6.0);
+            let logit = (self.b_actor_disc[a] + dot_f32(row, &self.z_filt)).clamp(-9.5, 9.5);
             probs[a] = 1.0 / (1.0 + (-logit).exp());
         }
 

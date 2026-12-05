@@ -37,12 +37,14 @@ from doom_spaun.eprop_policy import (
 from doom_spaun.vec_env import (
     EGO_DIM,
     FRAME_SKIP,
+    InteroValenceTracker,
     MapEntry,
     SharedMemoryVecDoomEnv,
     VecEnvConfig,
     build_heldout_eval_pool,
     build_micro_pool,
     build_multimap_train_pool,
+    build_single_map_pool,
 )
 from doom_spaun.vision_v7_train import VisualCortexV7
 
@@ -151,6 +153,7 @@ def evaluate_policy(
     hipp.reset_mask()
     lmu = BatchedSpikingLmu(batch_size=b_eval, device=device)
     lmu.reset_mask()
+    intero = InteroValenceTracker(batch_size=b_eval)
     rng = torch.Generator(device=device).manual_seed(seed)
 
     ep_returns: list[float] = []
@@ -170,6 +173,7 @@ def evaluate_policy(
     vec_cfg = VecEnvConfig(num_envs=b_eval, num_workers=w_eval, maps=maps, seed=seed)
     with SharedMemoryVecDoomEnv(vec_cfg) as pool:
         obs_rgb, obs_subtic, obs_ego = pool.reset()
+        intero.reset_from_ego(obs_ego)
         rgb_t = torch.from_numpy(obs_rgb)
         ego_t = torch.from_numpy(obs_ego).to(device)
         grid, it_vsp, g_fx, g_div = vc.forward_pair_uint8(rgb_t)
@@ -228,7 +232,7 @@ def evaluate_policy(
             rgb_t = torch.from_numpy(obs_rgb)
             sub_t = torch.from_numpy(obs_subtic).to(device)
             ego_t = torch.from_numpy(obs_ego).to(device)
-            rew_t = torch.from_numpy(rew_np).to(device)
+            r_intero_t = torch.from_numpy(intero.step(obs_ego, reset_np)).to(device)
             grid, it_vsp, g_fx, g_div = vc.forward_pair_uint8(rgb_t)
 
             dmg_t = (-ego_t[:, 6]).clamp(0.0, 2.0) * cont_f
@@ -236,11 +240,11 @@ def evaluate_policy(
                 subtic_motion=sub_t * cont_f.view(-1, 1, 1),
                 it_vsp=it_vsp,
                 cmd_fwd=prev_act[:, 0] * cont_f,
-                r_ext=rew_t * cont_f,
+                r_ext=r_intero_t * cont_f,
                 damage_signal=dmg_t,
             )
             prev_act = torch.where(reset_t.unsqueeze(1), torch.zeros_like(prev_act), prev_act)
-            prev_rew = torch.where(reset_t, torch.zeros_like(prev_rew), rew_t)
+            prev_rew = torch.where(reset_t, torch.zeros_like(r_intero_t), r_intero_t)
             u_lmu = _build_lmu_input(g_fx, g_div, prev_act, cues_t, ego_t, r_nov_t * cont_f)
             lmu_feat = lmu.step(u_lmu)
             x_obs = _assemble_policy_obs(grid, lmu_feat, cues_t, ego_t, prev_act, prev_rew)
@@ -286,21 +290,51 @@ def train_eprop(args: argparse.Namespace) -> None:
         train_maps = build_micro_pool(args.scenario, wad_path=args.wad)
         eval_maps = train_maps
     elif args.mode == "multimap":
-        train_maps = build_multimap_train_pool(
-            doom1_wad=args.wad,
-            include_freedoom1=not args.no_freedoom,
-            mid_spawn_prob=args.mid_spawn_prob,
-            episode_timeout_tics=args.timeout_tics,
-        )
-        eval_maps = build_heldout_eval_pool(
-            doom1_wad=args.wad,
-            include_freedoom1=not args.no_freedoom,
-            include_e1m8_boss=False,
-            episode_timeout_tics=args.eval_timeout_tics,
-        )
+        if args.single_map:
+            train_maps = build_single_map_pool(
+                doom1_wad=args.wad,
+                doom_map=args.single_map,
+                mid_spawn_prob=args.mid_spawn_prob,
+                episode_timeout_tics=args.timeout_tics,
+            )
+            eval_maps = build_single_map_pool(
+                doom1_wad=args.wad,
+                doom_map=args.single_map,
+                skill_min=2,
+                skill_max=2,
+                mid_spawn_prob=0.0,
+                episode_timeout_tics=args.eval_timeout_tics,
+            )
+        else:
+            d1_maps = (
+                tuple(m.strip().lower() for m in args.doom1_maps.split(",") if m.strip())
+                if args.doom1_maps
+                else None
+            )
+            f1_maps = (
+                tuple(m.strip().lower() for m in args.freedoom1_maps.split(",") if m.strip())
+                if args.freedoom1_maps
+                else None
+            )
+            train_maps = build_multimap_train_pool(
+                doom1_wad=args.wad,
+                include_freedoom1=not args.no_freedoom,
+                mid_spawn_prob=args.mid_spawn_prob,
+                episode_timeout_tics=args.timeout_tics,
+                doom1_maps=d1_maps,
+                freedoom1_maps=f1_maps,
+            )
+            eval_maps = build_heldout_eval_pool(
+                doom1_wad=args.wad,
+                include_freedoom1=not args.no_freedoom,
+                include_e1m8_boss=False,
+                episode_timeout_tics=args.eval_timeout_tics,
+            )
     elif args.mode == "eval":
         assert args.init_weights is not None, "--mode eval requires --init-weights"
-        policy, cg_loaded = EpropActorCritic.load_dsepr001(args.init_weights, batch_size=1, device=device)
+        policy, cg_loaded = EpropActorCritic.load_dsepr001(
+            args.init_weights, batch_size=1, device=device, expected_d_in=d_in
+        )
         assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
         if args.scenario and args.scenario != "multimap":
             ev_maps = build_micro_pool(args.scenario, wad_path=args.wad)
@@ -362,10 +396,13 @@ def train_eprop(args: argparse.Namespace) -> None:
         seed=args.seed,
     )
     if args.init_weights:
-        policy, cg_loaded = EpropActorCritic.load_dsepr001(args.init_weights, batch_size=args.envs, device=device)
+        policy, cg_loaded = EpropActorCritic.load_dsepr001(
+            args.init_weights, batch_size=args.envs, device=device, expected_d_in=d_in
+        )
         assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
         # Override training hyperparameters cleanly while preserving loaded weights!
         policy.cfg = cfg_pol
+        policy.set_p_floor(cfg_pol.p_floor_init)
     else:
         policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)
     policy.reset_mask()
@@ -374,22 +411,30 @@ def train_eprop(args: argparse.Namespace) -> None:
     hipp.reset_mask()
     lmu = BatchedSpikingLmu(batch_size=args.envs, device=device)
     lmu.reset_mask()
+    intero = InteroValenceTracker(batch_size=args.envs)
     rng = torch.Generator(device=device).manual_seed(args.seed + 17)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     best_path = out_path.with_name(out_path.stem + "_best" + out_path.suffix)
 
+    # Phase 4.3: default 64,000-frame Critic warmup whenever --init-weights is provided!
+    c_warmup = args.critic_warmup_frames
+    if c_warmup is None:
+        c_warmup = 64_000 if args.init_weights else 0
+    cur_stage: Optional[int] = args.curriculum_stage
+
     print(
-        f"[train_eprop] mode={args.mode} scenario={args.scenario} | device={device} | "
-        f"B={args.envs} K={args.workers} | D_in={d_in} (C_grid={vc.c_grid}) | "
+        f"[train_eprop] mode={args.mode} scenario={args.single_map or args.scenario} | device={device} | "
+        f"B={args.envs} K={args.workers} | D_in={d_in} (C_grid={vc.c_grid}, C_fov={vc.c_fov}) | "
         f"N_rec={policy.n_rec} ({policy.n_lif} LIF + {policy.n_alif} ALIF) K_sub={policy.k_sub} | "
-        f"total_frames={args.total_frames:,} | lr={args.lr} ent={args.entropy_coef} beta_nov={beta_nov}",
+        f"total_frames={args.total_frames:,} | warmup={c_warmup:,} | stage={cur_stage} (auto={args.auto_curriculum}) | "
+        f"lr={args.lr} ent={args.entropy_coef} beta_nov={beta_nov}",
         flush=True,
     )
 
     total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
-    warmup_steps = args.critic_warmup_frames // max(args.envs, 1)
+    warmup_steps = c_warmup // max(args.envs, 1)
     obs_calib_steps = 0 if args.init_weights else min(60, max(25, total_steps // 25))
     # Jointly warm up Critic & PopArt during initial obs calibration so Actor never sees uncalibrated V=0!
     warmup_steps = max(warmup_steps, obs_calib_steps)
@@ -400,6 +445,7 @@ def train_eprop(args: argparse.Namespace) -> None:
         maps=train_maps,
         seed=args.seed,
         use_smooth_cmd=not args.no_smooth_cmd,
+        curriculum_stage=cur_stage,
     )
 
     ep_ret_win: deque[float] = deque(maxlen=100)
@@ -427,6 +473,9 @@ def train_eprop(args: argparse.Namespace) -> None:
     with SharedMemoryVecDoomEnv(vec_cfg) as pool:
         assert not any(pool.worker_had_torch), f"torch leaked into worker: {pool.worker_had_torch}"
         obs_rgb, obs_subtic, obs_ego = pool.reset()
+        intero.reset_from_ego(obs_ego)
+        stage_start_frames = 0
+        stage_clear_win: deque[float] = deque(maxlen=60)
 
         # Initial step t = 0: forward_step with commit_slow=True to populate E_pi(0), E_V(0), last_value(0)
         rgb_t = torch.from_numpy(obs_rgb)
@@ -455,20 +504,21 @@ def train_eprop(args: argparse.Namespace) -> None:
             lmu.reset_mask(reset_t)
             policy.reset_fast_state_mask(reset_t)
 
-            # 2. Forward frozen DSWGT007 Visual Cortex on exact 1-tic pair `[sub_tic 2, sub_tic 3]`
+            # 2. Forward frozen DSWGT007/008 Visual Cortex on exact 1-tic pair `[sub_tic 2, sub_tic 3]`
             rgb_t = torch.from_numpy(obs_rgb)
             sub_t = torch.from_numpy(obs_subtic).to(device)
             ego_t = torch.from_numpy(obs_ego).to(device)
             rew_ext_t = torch.from_numpy(rew_ext_np).to(device)
+            r_intero_t = torch.from_numpy(intero.step(obs_ego, reset_np)).to(device)
             grid_nxt, it_vsp_nxt, g_fx_nxt, g_div_nxt = vc.forward_pair_uint8(rgb_t)
 
-            # 3. Advance zero-GPS HexSSP Hippocampus (masked to 0 on reset envs so they stay cleanly at origin!)
+            # 3. Advance zero-GPS HexSSP Hippocampus using unified pure zero-GPS `r_intero` (`R3-2`)!
             dmg_t = (-ego_t[:, 6]).clamp(0.0, 2.0) * cont_f
             cues_nxt, r_nov_raw = hipp.step(
                 subtic_motion=sub_t * cont_f.view(-1, 1, 1),
                 it_vsp=it_vsp_nxt,
                 cmd_fwd=prev_act[:, 0] * cont_f,
-                r_ext=rew_ext_t * cont_f,
+                r_ext=r_intero_t * cont_f,
                 damage_signal=dmg_t,
                 prev_td=prev_td * cont_f,
             )
@@ -491,30 +541,39 @@ def train_eprop(args: argparse.Namespace) -> None:
                 ep_ret_win.append(float(cur_ret[b]))
                 ep_ext_win.append(float(cur_ext[b]))
                 ep_len_win.append(int(cur_len[b]))
-                ep_clear_win.append(float(info_np[b, 0]))
+                clr_f = float(info_np[b, 0])
+                ep_clear_win.append(clr_f)
+                stage_clear_win.append(clr_f)
                 ep_kill_win.append(float(info_np[b, 2]))
                 ep_key_win.append(float(bin(int(round(float(info_np[b, 7])))).count("1")))
                 cur_ret[b] = 0.0
                 cur_ext[b] = 0.0
                 cur_len[b] = 0
 
-            # 5. Advance 8-ch ZOH Spiking LMU & assemble `x_{t+1}`
+            # 5. Advance 8-ch ZOH Spiking LMU & assemble `x_{t+1}` using pure zero-GPS `r_intero` (`R3-2`)
             prev_act_for_obs = torch.where(reset_t.unsqueeze(1), torch.zeros_like(prev_act), prev_act)
-            prev_rew_for_obs = torch.where(reset_t, torch.zeros_like(prev_rew), r_total_t)
+            prev_rew_for_obs = torch.where(reset_t, torch.zeros_like(r_intero_t), r_intero_t)
             u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act_for_obs, cues_nxt, ego_t, r_nov_raw * cont_f)
             lmu_nxt = lmu.step(u_lmu_nxt)
             x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act_for_obs, prev_rew_for_obs)
             if step_i <= obs_calib_steps:
                 policy.update_obs_stats(x_nxt)
 
-            # 6. Phase 1 of online TD(lambda): step fast ALIF+LIF states to `t+1` & peek `V(s_{t+1})`
+            # 6. Phase 1 of online TD(lambda): cosine-anneal one-sided `p_floor` (`R3-5`) & peek `V(s_{t+1})`
+            frac = float(step_i) / float(total_steps)
+            cos_w = 0.5 * (1.0 + math.cos(math.pi * frac))
+            pf_cur = (
+                cfg_pol.p_floor_final[0] + (cfg_pol.p_floor_init[0] - cfg_pol.p_floor_final[0]) * cos_w,
+                cfg_pol.p_floor_final[1] + (cfg_pol.p_floor_init[1] - cfg_pol.p_floor_final[1]) * cos_w,
+                cfg_pol.p_floor_final[2] + (cfg_pol.p_floor_init[2] - cfg_pol.p_floor_final[2]) * cos_w,
+            )
+            policy.set_p_floor(pf_cur)
             act_nxt, v_nxt, _ = policy.forward_step(
                 x_nxt, deterministic=False, update_traces=True, commit_slow=False, rng=rng
             )
 
             # 7. Phase 2 of online TD(lambda): broadcast step `t` dopamine TD update using step `t` traces!
-            frac = float(step_i) / float(total_steps)
-            lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.92 + 0.08 if args.cosine_lr else 1.0
+            lr_scale = cos_w * 0.92 + 0.08 if args.cosine_lr else 1.0
             freeze_actor = step_i <= warmup_steps
 
             # Compute unnormalized TD error for next step's positive-only M_salient beacon
@@ -563,8 +622,9 @@ def train_eprop(args: argparse.Namespace) -> None:
                 wpn_str = ",".join(
                     f"W{i}:{100.0 * wpn_hist[i] / wpn_tot:.0f}%" for i in range(1, 8) if wpn_hist[i] > 0
                 )
+                stage_str = f"S{cur_stage} " if cur_stage is not None else ""
                 print(
-                    f"[{frames_done:>9,}/{args.total_frames:,}] {pol_fps:5.0f} pFPS ({tic_fps:5.0f} tFPS) | "
+                    f"[{stage_str}{frames_done:>9,}/{args.total_frames:,}] {pol_fps:5.0f} pFPS ({tic_fps:5.0f} tFPS) | "
                     f"ret={m_ret:+6.2f} (ext={m_ext:+6.2f}) | kills={m_kill:4.2f} clr={m_clr:4.1f}% "
                     f"keys={m_key:.2f} len={m_len:4.0f} | "
                     f"V={td_stats['v_mean']:+5.2f} popS={td_stats['pop_sigma']:4.2f} "
@@ -573,6 +633,28 @@ def train_eprop(args: argparse.Namespace) -> None:
                     f"pck:{rp_step[3]:+.3f} key:{rp_step[4]:+.3f} ex:{rp_step[5]:+.3f}] | {wpn_str}",
                     flush=True,
                 )
+                # Phase 4.4 automatic geodesic reverse-curriculum progression (0 -> 1 -> 2 -> 3 at >= 60% clear!)
+                if (
+                    args.auto_curriculum
+                    and cur_stage is not None
+                    and cur_stage < 3
+                    and step_i > warmup_steps
+                    and (frames_done - stage_start_frames) >= args.min_stage_frames
+                ):
+                    st_clr = float(np.mean(stage_clear_win)) if len(stage_clear_win) >= 24 else 0.0
+                    # Also advance if max_stage_frames budget exceeded so training always reaches full Stage 3!
+                    max_st_f = args.max_stage_frames
+                    if st_clr >= args.stage_advance_clear or (max_st_f > 0 and (frames_done - stage_start_frames) >= max_st_f):
+                        old_s = cur_stage
+                        cur_stage += 1
+                        pool.set_curriculum_stage(cur_stage)
+                        stage_clear_win.clear()
+                        stage_start_frames = frames_done
+                        print(
+                            f"  >>> [Curriculum Advance] Stage {old_s} -> Stage {cur_stage} at {frames_done:,} frames "
+                            f"(rolling clear={st_clr*100:.1f}%)",
+                            flush=True,
+                        )
                 history.append(
                     {
                         "frames": frames_done,
@@ -664,16 +746,24 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--mode", choices=["micro", "multimap", "eval"], default="micro")
     p.add_argument("--scenario", type=str, default="basic")
     p.add_argument("--wad", type=str, default="wads/DOOM1.WAD")
-    p.add_argument("--vision-weights", type=str, default="outputs/dswgt007_multimap.dsweights")
+    p.add_argument("--vision-weights", type=str, default="outputs/dswgt008_multimap.dsweights")
     p.add_argument("--init-weights", type=str, default=None)
     p.add_argument("--output", type=str, default="outputs/eprop_policy.dsepr001")
     p.add_argument("--metrics-out", type=str, default=None)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--envs", type=int, default=64)
-    p.add_argument("--workers", type=int, default=12)
+    p.add_argument("--workers", type=int, default=8)
     p.add_argument("--total-frames", type=int, default=200_000)
-    p.add_argument("--critic-warmup-frames", type=int, default=0)
+    p.add_argument("--critic-warmup-frames", type=int, default=None)
     p.add_argument("--mid-spawn-prob", type=float, default=0.35)
+    p.add_argument("--curriculum-stage", type=int, default=None, help="Geodesic reverse-curriculum stage 0..3")
+    p.add_argument("--auto-curriculum", action="store_true", help="Auto-advance stage 0->1->2->3 at >=60% clear")
+    p.add_argument("--stage-advance-clear", type=float, default=0.60)
+    p.add_argument("--min-stage-frames", type=int, default=160_000)
+    p.add_argument("--max-stage-frames", type=int, default=0, help="Optional cap per stage (0 = no cap)")
+    p.add_argument("--single-map", type=str, default=None, help="Single DOOM1 map (e.g. e1m1 for Gate 4.4)")
+    p.add_argument("--doom1-maps", type=str, default=None, help="Comma-separated DOOM1 train maps override")
+    p.add_argument("--freedoom1-maps", type=str, default=None, help="Comma-separated freedoom1 train maps override")
     p.add_argument("--timeout-tics", type=int, default=8400)
     p.add_argument("--eval-timeout-tics", type=int, default=14000)
     p.add_argument("--no-freedoom", action="store_true")
@@ -693,7 +783,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--max-grad-norm", type=float, default=2.0)
     p.add_argument("--popart-beta", type=float, default=0.002)
     p.add_argument("--td-rms-beta", type=float, default=0.01)
-    p.add_argument("--init-log-std", type=float, default=-0.95)
+    p.add_argument("--init-log-std", type=float, default=-1.25)
     p.add_argument("--accum-steps", type=int, default=4)
     p.add_argument("--lr-hidden-mult", type=float, default=0.35)
     p.add_argument("--beta-nov", type=float, default=None)

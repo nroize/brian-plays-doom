@@ -11,9 +11,9 @@
 
 use crate::config::ScaleConfig;
 use crate::vision_v7_math::{
-    compute_flash_immune_flow_5x9, downsample_to_retina_160x100, extract_stbar_key_patches,
-    weber_fechner_adapt_160x100, Dswgt007Bundle, C1_V7, C3_V7, FLOW_CHANNELS, GRID_A, GRID_E,
-    RETINA_H, RETINA_W, VSP_DIM_V7,
+    compute_flash_immune_flow_all, downsample_to_retina_160x100, extract_stbar_key_patches,
+    weber_fechner_adapt_160x100, Dswgt007Bundle, C1_V7, C3_V7, FLOW_CHANNELS, FOV_A, FOV_E,
+    GRID_A, GRID_E, RETINA_H, RETINA_W, VSP_DIM_V7,
 };
 use nef_core::{ComputeBackend, ConvLayerSpec, ConvMutableState, DeterministicRng, NefError, Result};
 use std::path::Path;
@@ -120,14 +120,17 @@ pub struct VisualCortex<B: ComputeBackend> {
     cur_chw: Vec<f32>,
     dorsal_host: Vec<f32>,
 
-    // Downloaded spiking feature maps for multi-scale 5x9 pooling
+    // Downloaded spiking feature maps for multi-scale 5x9 + 3x8 macular fovea pooling
     v1_host: Vec<f32>,
+    v2_host: Vec<f32>,
     d1_host: Vec<f32>,
+    mt_host: Vec<f32>,
     it_host: Vec<f32>,
     par_host: Vec<f32>,
 
     // Latest 1-tic optical flow & flash-immune STBAR key patches
     last_flow_grid: [f32; GRID_E * GRID_A * FLOW_CHANNELS],
+    last_fovea_flow: [f32; FOV_E * FOV_A * FLOW_CHANNELS],
     last_global_flow_x: f32,
     last_global_flow_div: f32,
     last_stbar_keys: [f32; 9],
@@ -161,7 +164,9 @@ impl<B: ComputeBackend> VisualCortex<B> {
             img_w: cfg.img_w,
             img_h: cfg.img_h,
             v1_host: vec![0.0; specs[0].output_vec_len()],
+            v2_host: vec![0.0; specs[1].output_vec_len()],
             d1_host: vec![0.0; specs[3].output_vec_len()],
+            mt_host: vec![0.0; specs[4].output_vec_len()],
             it_host: vec![0.0; specs[2].output_vec_len()],
             par_host: vec![0.0; specs[5].output_vec_len()],
             specs,
@@ -181,6 +186,7 @@ impl<B: ComputeBackend> VisualCortex<B> {
             cur_chw: vec![0.0; 3 * RETINA_H * RETINA_W],
             dorsal_host: vec![0.0; 6 * RETINA_H * RETINA_W],
             last_flow_grid: [0.0; GRID_E * GRID_A * FLOW_CHANNELS],
+            last_fovea_flow: [0.0; FOV_E * FOV_A * FLOW_CHANNELS],
             last_global_flow_x: 0.0,
             last_global_flow_div: 0.0,
             last_stbar_keys: [0.0; 9],
@@ -196,6 +202,13 @@ impl<B: ComputeBackend> VisualCortex<B> {
             .unwrap_or(DEFAULT_C_GRID)
     }
 
+    pub fn policy_vis_dim(&self) -> usize {
+        self.dswgt007
+            .as_ref()
+            .map(|b| b.policy_vis_dim())
+            .unwrap_or(GRID_E * GRID_A * (DEFAULT_C_GRID + FLOW_CHANNELS))
+    }
+
     /// Clear transient 1-tic temporal frame memory on episode reset.
     pub fn reset_episode(&mut self) {
         self.has_prev_frame = false;
@@ -205,6 +218,7 @@ impl<B: ComputeBackend> VisualCortex<B> {
         self.cur_chw.fill(0.0);
         self.dorsal_host.fill(0.0);
         self.last_flow_grid = [0.0; GRID_E * GRID_A * FLOW_CHANNELS];
+        self.last_fovea_flow = [0.0; FOV_E * FOV_A * FLOW_CHANNELS];
         self.last_global_flow_x = 0.0;
         self.last_global_flow_div = 0.0;
         self.last_stbar_keys = [0.0; 9];
@@ -263,10 +277,11 @@ impl<B: ComputeBackend> VisualCortex<B> {
             self.has_prev_frame = true;
         }
 
-        // 3. Exact 1-tic flash-immune optical flow + smoothed looming divergence
-        let (flow_grid, g_fx, g_div) =
-            compute_flash_immune_flow_5x9(&self.prev_rgb160, &self.cur_rgb160);
+        // 3. Exact 1-tic flash-immune optical flow + smoothed looming divergence (wide + macular fovea)
+        let (flow_grid, fovea_flow, g_fx, g_div) =
+            compute_flash_immune_flow_all(&self.prev_rgb160, &self.cur_rgb160);
         self.last_flow_grid = flow_grid;
+        self.last_fovea_flow = fovea_flow;
         self.last_global_flow_x = g_fx;
         self.last_global_flow_div = g_div;
 
@@ -308,7 +323,7 @@ impl<B: ComputeBackend> VisualCortex<B> {
         Ok(spikes)
     }
 
-    /// Read out spiking V1/D1/IT/Parietal maps into the 2-D `5 x 9 x (C_grid + 3)` grid + `128`-dim `IT_VSP`.
+    /// Read out spiking V1/V2/D1/MT/IT/Parietal maps into wide `5x9` + macular fovea `3x8` + `128`-dim `IT_VSP`.
     pub fn readout(&mut self, backend: &B) -> Result<VisualOutput> {
         backend.download_vec(&self.v1_out, &mut self.v1_host)?;
         backend.download_vec(&self.d1_out, &mut self.d1_host)?;
@@ -316,12 +331,19 @@ impl<B: ComputeBackend> VisualCortex<B> {
         backend.download_vec(&self.par_out, &mut self.par_host)?;
 
         if let Some(ref bundle) = self.dswgt007 {
+            if bundle.has_fovea() {
+                backend.download_vec(&self.v2_out, &mut self.v2_host)?;
+                backend.download_vec(&self.mt_out, &mut self.mt_host)?;
+            }
             let (grid_flat, it_vsp) = bundle.project_grid_and_vsp(
                 &self.v1_host,
                 &self.d1_host,
+                &self.v2_host,
+                &self.mt_host,
                 &self.it_host,
                 &self.par_host,
                 &self.last_flow_grid,
+                &self.last_fovea_flow,
             );
             return Ok(VisualOutput {
                 grid_flat,

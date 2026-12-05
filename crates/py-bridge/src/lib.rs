@@ -502,6 +502,30 @@ fn parity_hex_ssp_steps(
     out
 }
 
+#[pyfunction]
+fn parity_compute_r_intero(ego_steps: Vec<Vec<f32>>) -> PyResult<Vec<f32>> {
+    let mut prev_ammo = [0.0_f32; 4];
+    let mut seen_keys = 0u8;
+    let mut out = Vec::with_capacity(ego_steps.len());
+    for (i, row) in ego_steps.iter().enumerate() {
+        if row.len() != 30 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Expected ego length 30, got {}",
+                row.len()
+            )));
+        }
+        let mut ego = [0.0_f32; 30];
+        ego.copy_from_slice(row);
+        out.push(brain_model::compute_r_intero(
+            &ego,
+            &mut prev_ammo,
+            &mut seen_keys,
+            i == 0,
+        ));
+    }
+    Ok(out)
+}
+
 #[pymodule]
 fn doom_spaun_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDoomSpaunBrain>()?;
@@ -515,5 +539,6 @@ fn doom_spaun_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parity_dswgt007_pair, m)?)?;
     m.add_function(wrap_pyfunction!(parity_stbar_key_patches, m)?)?;
     m.add_function(wrap_pyfunction!(parity_hex_ssp_steps, m)?)?;
+    m.add_function(wrap_pyfunction!(parity_compute_r_intero, m)?)?;
     Ok(())
 }

@@ -1,15 +1,19 @@
 """100% Zero-Backprop Forward-in-Time Supervised `e-prop` Warm-Start (`warmstart_eprop.py`).
 
-Gate 2.3 Track B:
-  - Runs the EXACT same zero-GPS spiking brain pipeline (`DSWGT007` + `BatchedHexSSPHippocampus` +
-    `BatchedSpikingLmu` + `EpropActorCritic`) across `DOOM1.WAD` (`E1M1..E1M4, E1M6, E1M9`) +
-    `freedoom1.wad` training maps at `B = 64`.
-  - Uses DAgger-style teacher-action mixing (`p_teacher` annealing from `0.85 -> 0.25`) so the
-    spiking ALIF+LIF policy visits its own state distribution while updating weights strictly
-    forward-in-time via `EpropActorCritic.apply_supervised_update()` inside `torch.no_grad()`
-    (ZERO backpropagation, ZERO BPTT, `requires_grad = False` everywhere!).
-  - Exports `outputs/eprop_warmstart_v3.dsepr001` ready for `train_eprop.py --init-weights ...
-    --critic-warmup-frames 50000` (mandatory 50k Critic warmup before unfreezing full RL `e-prop`!).
+Phase 4.3 (`R3-2`, `R3-3`, `R3-5`):
+  - Runs the EXACT same zero-GPS spiking brain pipeline (`DSWGT008` + `BatchedHexSSPHippocampus` +
+    `BatchedSpikingLmu` + `EpropActorCritic`) across verified `DOOM1.WAD` + `freedoom1.wad` maps
+    (or `--single-map e1m1` for Gate 4.4 fast sanity validation) at `B = 64`.
+  - Mirrors `train_eprop.py`'s exact 2-phase online trace loop (`commit_slow=True` on `t=0`; each
+    step: `pool.step` -> `reset_fast_state_mask(reset_t)` -> `forward_step(x_{t+1}, commit_slow=False)`
+    -> `apply_critic_only_td_update(r_total_t, v_nxt, done_t, trunc_t)` -> `apply_supervised_update`
+    -> `reset_slow_traces_mask(reset_t)` -> `commit_slow_traces()`), calibrating PopArt + Critic
+    online without polluting supervised Actor/hidden weights!
+  - Uses low-noise student execution (`deterministic=True`: `tanh(mu)` + un-noised `if_accum`)
+    during DAgger rollouts (`p_teacher` annealing `0.85 -> 0.35`) so student steps never jitter off
+    doors or slam rising doors shut!
+  - Uses unified pure zero-GPS `r_intero` (`InteroValenceTracker`) in `x_obs[D_in-1]` and
+    `hippocampus.step(..., r_ext=r_intero)`, matching live Rust `DoomSpaunBrain` bit-for-bit!
 """
 
 from __future__ import annotations
@@ -35,10 +39,12 @@ from doom_spaun.train_eprop import _assemble_policy_obs, _build_lmu_input, evalu
 from doom_spaun.vec_env import (
     EGO_DIM,
     FRAME_SKIP,
+    InteroValenceTracker,
     SharedMemoryVecDoomEnv,
     VecEnvConfig,
     build_heldout_eval_pool,
     build_multimap_train_pool,
+    build_single_map_pool,
 )
 from doom_spaun.vision_v7_train import VisualCortexV7
 
@@ -49,18 +55,38 @@ def run_warmstart(args: argparse.Namespace) -> None:
     vc = VisualCortexV7.load(args.vision_weights, device=device)
     d_in = vc.grid_flat_dim + LMU_DIM + HIPP_DIM + EGO_DIM + N_TOTAL_ACTIONS + 1
 
-    train_maps = build_multimap_train_pool(
-        doom1_wad=args.wad,
-        include_freedoom1=not args.no_freedoom,
-        mid_spawn_prob=args.mid_spawn_prob,
-        episode_timeout_tics=args.timeout_tics,
-    )
-    eval_maps = build_heldout_eval_pool(
-        doom1_wad=args.wad,
-        include_freedoom1=not args.no_freedoom,
-        include_e1m8_boss=False,
-        episode_timeout_tics=args.eval_timeout_tics,
-    )
+    if args.single_map:
+        train_maps = build_single_map_pool(
+            doom1_wad=args.wad,
+            doom_map=args.single_map,
+            mid_spawn_prob=args.mid_spawn_prob,
+            episode_timeout_tics=args.timeout_tics,
+        )
+        eval_maps = build_single_map_pool(
+            doom1_wad=args.wad,
+            doom_map=args.single_map,
+            skill_min=2,
+            skill_max=2,
+            mid_spawn_prob=0.0,
+            episode_timeout_tics=args.eval_timeout_tics,
+        )
+    else:
+        d1_maps = tuple(m.strip().lower() for m in args.doom1_maps.split(",") if m.strip()) if args.doom1_maps else None
+        f1_maps = tuple(m.strip().lower() for m in args.freedoom1_maps.split(",") if m.strip()) if args.freedoom1_maps else None
+        train_maps = build_multimap_train_pool(
+            doom1_wad=args.wad,
+            include_freedoom1=not args.no_freedoom,
+            mid_spawn_prob=args.mid_spawn_prob,
+            episode_timeout_tics=args.timeout_tics,
+            doom1_maps=d1_maps,
+            freedoom1_maps=f1_maps,
+        )
+        eval_maps = build_heldout_eval_pool(
+            doom1_wad=args.wad,
+            include_freedoom1=not args.no_freedoom,
+            include_e1m8_boss=False,
+            episode_timeout_tics=args.eval_timeout_tics,
+        )
 
     cfg_pol = EpropConfig(
         d_in=d_in,
@@ -72,7 +98,8 @@ def run_warmstart(args: argparse.Namespace) -> None:
         reg_rate_coef=0.12,
         weight_decay=1e-4,
         max_grad_norm=2.0,
-        init_log_std=-0.95,
+        init_log_std=-1.25,
+        log_std_min=-2.5,
         seed=args.seed,
     )
     policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)
@@ -82,6 +109,7 @@ def run_warmstart(args: argparse.Namespace) -> None:
     hipp.reset_mask()
     lmu = BatchedSpikingLmu(batch_size=args.envs, device=device)
     lmu.reset_mask()
+    intero = InteroValenceTracker(batch_size=args.envs)
     rng = torch.Generator(device=device).manual_seed(args.seed + 19)
 
     total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
@@ -90,9 +118,10 @@ def run_warmstart(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[warmstart_eprop] ZERO-BACKPROP Supervised e-prop | device={device} | B={args.envs} K={args.workers} | "
-        f"D_in={d_in} (C_grid={vc.c_grid}) | total_frames={args.total_frames:,} | lr={args.lr} | "
-        f"p_teacher={args.p_teacher_start:.2f}->{args.p_teacher_end:.2f}",
+        f"[warmstart_eprop] ZERO-BACKPROP Supervised e-prop + Online PopArt Critic (`R3-3`) | "
+        f"device={device} | B={args.envs} K={args.workers} | D_in={d_in} (C_grid={vc.c_grid}, C_fov={vc.c_fov}) | "
+        f"total_frames={args.total_frames:,} | lr={args.lr} | "
+        f"p_teacher={args.p_teacher_start:.2f}->{args.p_teacher_end:.2f} | stage={args.curriculum_stage}",
         flush=True,
     )
 
@@ -103,6 +132,7 @@ def run_warmstart(args: argparse.Namespace) -> None:
         seed=args.seed,
         use_smooth_cmd=True,
         compute_teacher_actions=True,
+        curriculum_stage=args.curriculum_stage,
     )
 
     ep_ret_win: deque[float] = deque(maxlen=100)
@@ -112,9 +142,11 @@ def run_warmstart(args: argparse.Namespace) -> None:
     cur_ret = np.zeros(args.envs, dtype=np.float64)
     loss_acc = 0.0
     loss_cnt = 0
+    last_crit = {"v_mean": 0.0, "pop_sigma": 1.0, "td_abs": 0.0}
 
     prev_act = torch.zeros((args.envs, N_TOTAL_ACTIONS), device=device)
     prev_rew = torch.zeros((args.envs,), device=device)
+    prev_td = torch.zeros((args.envs,), device=device)
     t_start = time.perf_counter()
     t_log = t_start
     frames_since_log = 0
@@ -123,8 +155,10 @@ def run_warmstart(args: argparse.Namespace) -> None:
         assert not any(pool.worker_had_torch), f"torch leaked into worker: {pool.worker_had_torch}"
         assert pool.teacher_actions is not None
         obs_rgb, obs_subtic, obs_ego = pool.reset()
+        intero.reset_from_ego(obs_ego)
         t_act_t = torch.from_numpy(pool.teacher_actions.copy()).to(device)
 
+        # Step t = 0: populate initial E_out_critic & last_value (`commit_slow=True`, matching train_eprop.py!)
         rgb_t = torch.from_numpy(obs_rgb)
         ego_t = torch.from_numpy(obs_ego).to(device)
         grid, it_vsp, g_fx, g_div = vc.forward_pair_uint8(rgb_t)
@@ -132,38 +166,57 @@ def run_warmstart(args: argparse.Namespace) -> None:
         lmu_feat = lmu.step(u_lmu)
         x_obs = _assemble_policy_obs(grid, lmu_feat, hipp.last_cues, ego_t, prev_act, prev_rew)
         policy.update_obs_stats(x_obs)
+        # Low-noise student execution (`deterministic=True`: tanh(mu) + un-noised if_accum — R3-3!)
+        act_pol, _, _aux = policy.forward_step(
+            x_obs, deterministic=True, update_traces=True, commit_slow=True, rng=rng
+        )
 
         for step_i in range(1, total_steps + 1):
             frac = float(step_i) / float(total_steps)
             p_teach = args.p_teacher_start + (args.p_teacher_end - args.p_teacher_start) * frac
             lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.90 + 0.10
 
-            # Forward spiking ALIF+LIF policy (updating exact local eligibility traces `e_bar`!)
-            act_pol, _, aux = policy.forward_step(
-                x_obs, deterministic=False, update_traces=True, commit_slow=False, rng=rng
-            )
-
-            # Strictly forward-in-time Supervised `e-prop` update after obs standardization stabilizes!
-            if step_i > obs_calib_steps:
-                loss_val = policy.apply_supervised_update(
-                    target_actions=t_act_t,
-                    mu_pred=aux["mu"],
-                    disc_probs=aux["disc_probs"],
-                    lr_scale=lr_scale,
-                )
-                loss_acc += loss_val
-                loss_cnt += 1
-
-            # DAgger mixture: choose teacher vs policy per env for stepping the environment
+            # DAgger mixture: choose teacher vs low-noise student (`tanh(mu)` + `if_accum`) per env
             use_teach = (torch.rand((args.envs, 1), generator=rng, device=device) < p_teach)
             exec_act = torch.where(use_teach, t_act_t, act_pol)
             obs_rgb, obs_subtic, obs_ego, rew_ext_np, done_np, trunc_np, info_np, _rparts = pool.step(
                 exec_act.cpu().numpy()
             )
-            t_act_t = torch.from_numpy(pool.teacher_actions.copy()).to(device)
+            t_act_nxt = torch.from_numpy(pool.teacher_actions.copy()).to(device)
 
-            cur_ret += rew_ext_np
             reset_np = (done_np > 0) | (trunc_np > 0)
+            reset_t = torch.from_numpy(reset_np).to(device)
+            done_t = torch.from_numpy(done_np).to(device)
+            trunc_t = torch.from_numpy(trunc_np).to(device)
+            cont_f = (~reset_t).float()
+
+            # 1. Reset fast episode states BEFORE stepping s_{t+1} (preserving step t slow Critic traces!)
+            hipp.reset_mask(reset_t)
+            lmu.reset_mask(reset_t)
+            policy.reset_fast_state_mask(reset_t)
+
+            # 2. Forward Vision + unified pure zero-GPS `r_intero` (`R3-2`)
+            rgb_t = torch.from_numpy(obs_rgb)
+            sub_t = torch.from_numpy(obs_subtic).to(device)
+            ego_t = torch.from_numpy(obs_ego).to(device)
+            rew_ext_t = torch.from_numpy(rew_ext_np).to(device)
+            r_intero_np = intero.step(obs_ego, reset_np)
+            r_intero_t = torch.from_numpy(r_intero_np).to(device)
+            grid_nxt, it_vsp_nxt, g_fx_nxt, g_div_nxt = vc.forward_pair_uint8(rgb_t)
+
+            dmg_t = (-ego_t[:, 6]).clamp(0.0, 2.0) * cont_f
+            cues_nxt, r_nov_raw = hipp.step(
+                subtic_motion=sub_t * cont_f.view(-1, 1, 1),
+                it_vsp=it_vsp_nxt,
+                cmd_fwd=exec_act[:, 0] * cont_f,
+                r_ext=r_intero_t * cont_f,
+                damage_signal=dmg_t,
+                prev_td=prev_td * cont_f,
+            )
+            r_nov_t = (args.beta_nov * r_nov_raw) * cont_f
+            r_total_t = rew_ext_t + r_nov_t
+
+            cur_ret += rew_ext_np + r_nov_t.cpu().numpy()
             for b in np.nonzero(reset_np)[0]:
                 ep_ret_win.append(float(cur_ret[b]))
                 ep_clear_win.append(float(info_np[b, 0]))
@@ -171,33 +224,50 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 ep_key_win.append(float(bin(int(round(float(info_np[b, 7])))).count("1")))
                 cur_ret[b] = 0.0
 
-            reset_t = torch.from_numpy(reset_np).to(device)
-            cont_f = (~reset_t).float()
-            hipp.reset_mask(reset_t)
-            lmu.reset_mask(reset_t)
-            policy.reset_fast_state_mask(reset_t)
-
-            rgb_t = torch.from_numpy(obs_rgb)
-            sub_t = torch.from_numpy(obs_subtic).to(device)
-            ego_t = torch.from_numpy(obs_ego).to(device)
-            rew_t = torch.from_numpy(rew_ext_np).to(device)
-            grid, it_vsp, g_fx, g_div = vc.forward_pair_uint8(rgb_t)
-
-            dmg_t = (-ego_t[:, 6]).clamp(0.0, 2.0) * cont_f
-            cues_t, r_nov_raw = hipp.step(
-                subtic_motion=sub_t * cont_f.view(-1, 1, 1),
-                it_vsp=it_vsp,
-                cmd_fwd=exec_act[:, 0] * cont_f,
-                r_ext=rew_t * cont_f,
-                damage_signal=dmg_t,
-            )
             prev_act = torch.where(reset_t.unsqueeze(1), torch.zeros_like(exec_act), exec_act)
-            prev_rew = torch.where(reset_t, torch.zeros_like(rew_t), rew_t)
-            u_lmu = _build_lmu_input(g_fx, g_div, prev_act, cues_t, ego_t, r_nov_raw * cont_f)
-            lmu_feat = lmu.step(u_lmu)
-            x_obs = _assemble_policy_obs(grid, lmu_feat, cues_t, ego_t, prev_act, prev_rew)
+            prev_rew = torch.where(reset_t, torch.zeros_like(r_intero_t), r_intero_t)
+            u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act, cues_nxt, ego_t, r_nov_raw * cont_f)
+            lmu_nxt = lmu.step(u_lmu_nxt)
+            x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act, prev_rew)
             if step_i <= obs_calib_steps:
-                policy.update_obs_stats(x_obs)
+                policy.update_obs_stats(x_nxt)
+
+            # 3. Phase 1 (`R3-3`): step fast ALIF+LIF states to t+1 & peek V(s_{t+1}) (`commit_slow=False`)
+            act_nxt, v_nxt, aux_nxt = policy.forward_step(
+                x_nxt, deterministic=True, update_traces=True, commit_slow=False, rng=rng
+            )
+
+            # Update prev_td for next step's positive-only M_salient beacon
+            v_boot_h = torch.where(
+                done_t > 0,
+                torch.zeros_like(v_nxt),
+                torch.where(trunc_t > 0, policy.last_value, v_nxt),
+            )
+            prev_td.copy_(r_total_t + policy.cfg.gamma * v_boot_h - policy.last_value)
+            prev_td.mul_(cont_f)
+
+            # 4. Phase 2 (`R3-3`): Online PopArt Critic TD(lambda_V) on step t traces + Supervised e-prop on step t+1!
+            if step_i > obs_calib_steps:
+                last_crit = policy.apply_critic_only_td_update(
+                    rewards=r_total_t,
+                    v_next=v_nxt,
+                    dones=done_t,
+                    truncs=trunc_t,
+                )
+                loss_val = policy.apply_supervised_update(
+                    target_actions=t_act_nxt,
+                    mu_pred=aux_nxt["mu"],
+                    disc_probs=aux_nxt["disc_probs"],
+                    lr_scale=lr_scale,
+                )
+                loss_acc += loss_val
+                loss_cnt += 1
+
+            # 5. Clear slow traces for finished episodes, then commit step t+1 slow Critic traces!
+            policy.reset_slow_traces_mask(reset_t)
+            policy.commit_slow_traces()
+            act_pol = act_nxt
+            t_act_t = t_act_nxt
 
             frames_since_log += args.envs
             if step_i % args.log_every == 0 or step_i == total_steps:
@@ -212,6 +282,7 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 print(
                     f"[WS {step_i * args.envs:>8,}/{args.total_frames:,}] {pfps:5.0f} pFPS ({pfps*FRAME_SKIP:5.0f} tFPS) | "
                     f"loss={mean_loss:.4f} p_teach={p_teach:.2f} Hz={policy.last_mean_hz:4.1f} | "
+                    f"V={last_crit['v_mean']:+5.2f} popS={last_crit['pop_sigma']:4.2f} td={last_crit['td_abs']:4.2f} | "
                     f"mix_ep: ret={m_ret:+6.2f} kills={m_kill:4.2f} clr={m_clr:4.1f}% keys={m_key:.2f}",
                     flush=True,
                 )
@@ -220,11 +291,14 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 frames_since_log = 0
                 t_log = now
 
+    # Ensure log_std stays cleanly at init_log_std = -1.25 upon handoff to RL
+    policy.log_std.fill_(cfg_pol.init_log_std)
     policy.save_dsepr001(out_path, c_grid=vc.c_grid)
     elapsed = time.perf_counter() - t_start
     print(
         f"[warmstart_eprop DONE] {total_steps * args.envs:,} frames in {elapsed:.1f}s | "
-        f"saved {out_path} ({out_path.stat().st_size / 1e6:.2f} MB)",
+        f"saved {out_path} ({out_path.stat().st_size / 1e6:.2f} MB) | "
+        f"pop_mu={policy.pop_mu:+.2f} pop_sigma={policy.pop_sigma:.2f}",
         flush=True,
     )
 
@@ -232,28 +306,34 @@ def run_warmstart(args: argparse.Namespace) -> None:
         ev = evaluate_policy(
             vc, policy, eval_maps, num_episodes=args.eval_episodes,
             num_envs=min(16, max(len(eval_maps), 8)), num_workers=min(8, args.workers),
-            deterministic=True, device=device, seed=args.seed + 777, label="warmstart_heldout",
+            deterministic=True, device=device, seed=args.seed + 777,
+            label=f"warmstart_{args.single_map or 'heldout'}",
         )
         if args.metrics_out:
             Path(args.metrics_out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.metrics_out).write_text(json.dumps({"elapsed_sec": round(elapsed, 1), "heldout_eval": ev}, indent=2))
+            Path(args.metrics_out).write_text(json.dumps({"elapsed_sec": round(elapsed, 1), "eval": ev}, indent=2))
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Zero-Backprop Forward-in-Time Supervised e-prop Warm-Start")
+    p = argparse.ArgumentParser(description="Zero-Backprop Forward-in-Time Supervised e-prop Warm-Start (v3.1)")
     p.add_argument("--wad", type=str, default="wads/DOOM1.WAD")
-    p.add_argument("--vision-weights", type=str, default="outputs/dswgt007_multimap.dsweights")
-    p.add_argument("--output", type=str, default="outputs/eprop_warmstart_v3.dsepr001")
-    p.add_argument("--metrics-out", type=str, default="outputs/warmstart_v3.json")
+    p.add_argument("--vision-weights", type=str, default="outputs/dswgt008_multimap.dsweights")
+    p.add_argument("--output", type=str, default="outputs/eprop_warmstart_v31.dsepr001")
+    p.add_argument("--metrics-out", type=str, default="outputs/warmstart_v31.json")
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--envs", type=int, default=64)
-    p.add_argument("--workers", type=int, default=12)
-    p.add_argument("--total-frames", type=int, default=160_000)
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--total-frames", type=int, default=1_000_000)
     p.add_argument("--lr", type=float, default=1.2e-3)
     p.add_argument("--lr-hidden-mult", type=float, default=0.5)
+    p.add_argument("--beta-nov", type=float, default=0.045)
     p.add_argument("--p-teacher-start", type=float, default=0.85)
-    p.add_argument("--p-teacher-end", type=float, default=0.20)
-    p.add_argument("--mid-spawn-prob", type=float, default=0.35)
+    p.add_argument("--p-teacher-end", type=float, default=0.35)
+    p.add_argument("--mid-spawn-prob", type=float, default=0.0)
+    p.add_argument("--curriculum-stage", type=int, default=3)
+    p.add_argument("--single-map", type=str, default=None, help="Single DOOM1 map (e.g. e1m1 for Gate 4.4)")
+    p.add_argument("--doom1-maps", type=str, default=None, help="Comma-separated DOOM1 train maps override")
+    p.add_argument("--freedoom1-maps", type=str, default=None, help="Comma-separated freedoom1 train maps override")
     p.add_argument("--timeout-tics", type=int, default=8400)
     p.add_argument("--eval-timeout-tics", type=int, default=14000)
     p.add_argument("--no-freedoom", action="store_true")

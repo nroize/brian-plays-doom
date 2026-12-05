@@ -30,9 +30,14 @@ def compute_visited_map_correlation(
     bounds: tuple[float, float, float, float],
     trajectory: list[tuple[float, float]],
     sigma_world: float = 110.0,
+    start_angle_deg: Optional[float] = None,
 ) -> float:
     """Pearson correlation between the spiking Hippocampal `visited` SSP heatmap and
-    the ground-truth Gaussian-kernel occupancy density of the agent's trajectory."""
+    the ground-truth Gaussian-kernel occupancy density of the agent's trajectory.
+
+    When `start_angle_deg` is supplied (real ViZDoom WAD spawns, e.g. `90°` on `E1M1`),
+    displacements `(px - x0, py - y0)` are rotated by `-start_angle_deg` into the zero-GPS
+    HexSSP SLAM frame (`hd_theta = 0` facing `+X` at episode reset!)."""
     if len(trajectory) < 3:
         return 0.0
     x_min, x_max, y_min, y_max = bounds
@@ -40,9 +45,18 @@ def compute_visited_map_correlation(
     ys = np.linspace(y_min, y_max, grid_res, dtype=np.float32)
     gx, gy = np.meshgrid(xs, ys)
 
-    # Align zero-GPS trajectory frame to starting origin `(x0, y0)` if map is origin-centered
+    # Align zero-GPS trajectory frame to starting origin `(x0, y0)` & heading `start_angle_deg`
     x0, y0 = trajectory[0]
-    pts = [(px - x0, py - y0) for px, py in trajectory[:: max(1, len(trajectory) // 80)]]
+    sub_traj = trajectory[:: max(1, len(trajectory) // 80)]
+    if start_angle_deg is not None:
+        rad0 = math.radians(float(start_angle_deg))
+        c0, s0 = math.cos(rad0), math.sin(rad0)
+        pts = [
+            ((px - x0) * c0 + (py - y0) * s0, -(px - x0) * s0 + (py - y0) * c0)
+            for px, py in sub_traj
+        ]
+    else:
+        pts = [(px - x0, py - y0) for px, py in sub_traj]
     gt = np.zeros((grid_res, grid_res), dtype=np.float32)
     inv_2s2 = 1.0 / (2.0 * sigma_world * sigma_world)
     for px, py in pts:
@@ -56,11 +70,10 @@ def compute_visited_map_correlation(
     b_std = float(np.std(b))
     if a_std < 1e-7 or b_std < 1e-7:
         return 0.0
-    # Also check raw world coordinates (for synthetic env where start=(0,0))
     c_rel = float(np.corrcoef(a, b)[0, 1])
-    if abs(x0) > 1.0 or abs(y0) > 1.0:
+    if start_angle_deg is None and (abs(x0) > 1.0 or abs(y0) > 1.0):
         gt_raw = np.zeros((grid_res, grid_res), dtype=np.float32)
-        for px, py in trajectory[:: max(1, len(trajectory) // 80)]:
+        for px, py in sub_traj:
             gt_raw += np.exp(-((gx - px) ** 2 + (gy - py) ** 2) * inv_2s2)
         if float(np.std(gt_raw)) > 1e-7:
             c_raw = float(np.corrcoef(a, gt_raw.ravel())[0, 1])
@@ -108,7 +121,7 @@ def evaluate_scenario(
         for _ep in range(episodes):
             brain.reset_episode()
             st = env.reset()
-            x0, y0 = st.x, st.y
+            x0, y0, angle0 = st.x, st.y, st.angle_deg
             traj: list[tuple[float, float]] = [(x0, y0)]
             cells: set[tuple[int, int]] = {(int(x0 // 64), int(y0 // 64))}
             tot_rew = 0.0
@@ -175,7 +188,7 @@ def evaluate_scenario(
                     break
 
             _, _, _, visited, bounds, _ = brain.query_hippocampal_map(map_res)
-            corr = compute_visited_map_correlation(visited, map_res, bounds, traj)
+            corr = compute_visited_map_correlation(visited, map_res, bounds, traj, start_angle_deg=angle0)
 
             ep_rewards.append(tot_rew)
             ep_kills.append(max_kills)

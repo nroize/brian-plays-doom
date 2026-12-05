@@ -181,9 +181,11 @@ class EpropConfig:
     max_grad_norm: float = 2.0
     popart_beta: float = 0.002
     td_rms_beta: float = 0.01
-    log_std_min: float = -2.2
+    log_std_min: float = -2.5
     log_std_max: float = -0.4
-    init_log_std: float = -0.95
+    init_log_std: float = -1.25
+    p_floor_init: tuple[float, float, float] = (0.008, 0.006, 0.002)
+    p_floor_final: tuple[float, float, float] = (0.001, 0.001, 0.0002)
     accum_steps: int = 4
     lr_hidden_mult: float = 0.35
     use_random_feedback: bool = False
@@ -246,8 +248,9 @@ class EpropActorCritic:
         self.log_std = torch.full((N_CONT_ACTIONS,), cfg.init_log_std, device=self.device, dtype=torch.float32)
 
         self.w_actor_disc = torch.randn((N_DISC_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
-        # Start discrete probabilities moderate (~0.22 attack, ~0.14 use, ~0.05 weapon_switch)
-        self.b_actor_disc = torch.tensor([-1.25, -1.8, -3.0], device=self.device, dtype=torch.float32)
+        # Phase 4.3 clean low idle priors (`sigmoid([-3.0, -3.2, -4.2]) = [0.047, 0.039, 0.015]`)
+        self.b_actor_disc = torch.tensor([-3.0, -3.2, -4.2], device=self.device, dtype=torch.float32)
+        self.p_floor = torch.tensor(cfg.p_floor_init, device=self.device, dtype=torch.float32)
 
         # Small zero-mean balanced Critic weights so L_V has zero uniform saturation pressure!
         w_c = torch.randn((self.n_rec,), generator=gen, device=self.device) * (0.12 / math.sqrt(self.n_rec))
@@ -580,7 +583,7 @@ class EpropActorCritic:
         mu = mu.clamp(-3.5, 3.5)
         std = torch.exp(self.log_std).unsqueeze(0)              # [1, 3]
 
-        logits = (self.z_filt @ self.w_actor_disc.T + self.b_actor_disc).clamp(-6.0, 6.0)
+        logits = (self.z_filt @ self.w_actor_disc.T + self.b_actor_disc).clamp(-9.5, 9.5)
         probs = torch.sigmoid(logits)
 
         y_val = self.z_filt @ self.w_critic + self.b_critic     # [B]
@@ -612,7 +615,11 @@ class EpropActorCritic:
             g_mu = (u_act - mu).clamp(-2.5, 2.5)
             g_log_std = (((u_act - mu) / std).pow(2) - 1.0).clamp(-3.0, 3.0) * 0.25
             g_disc = a_disc - probs
-            ent_disc = -probs * (1.0 - probs) * logits
+            # Phase 4.3 (`R3-5`): normalized one-sided discrete exploration floor — strictly 0 whenever
+            # `probs >= p_floor` (never pushes empty-room fire/use/switch upward!), preserving O(c_h)
+            # restoring gradient whenever `probs < p_floor` even at `p_floor = 0.0002`!
+            pf = self.p_floor.unsqueeze(0)
+            ent_disc = ((pf - probs) / pf.clamp(min=1e-6)).clamp(min=0.0) * (1.0 - probs) * 0.25
 
             self.pending_g_mu.copy_(g_mu)
             self.pending_g_log_std.copy_(g_log_std)
@@ -749,8 +756,8 @@ class EpropActorCritic:
             # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1`!)
             g_w_mu = (delta_pi.view(-1, 1, 1) * self.E_out_mu).sum(dim=0) * inv_b
             g_b_mu = (delta_pi.unsqueeze(1) * self.E_out_b_mu).sum(dim=0) * inv_b
-            # Only apply continuous-std floor entropy if log_std approaches minimum (allows crisp aiming!)
-            std_floor_push = (self.log_std < -1.8).float() * (c_h * 0.25)
+            # Only apply continuous-std floor entropy if log_std approaches minimum (-2.5 -> crisp aiming!)
+            std_floor_push = (self.log_std < -2.3).float() * (c_h * 0.25)
             g_log_std = (delta_pi.unsqueeze(1) * self.E_out_log_std).sum(dim=0) * inv_b + std_floor_push
 
             g_w_disc = (
@@ -883,6 +890,74 @@ class EpropActorCritic:
         }
 
     @torch.no_grad()
+    def set_p_floor(self, p_floor: tuple[float, float, float]) -> None:
+        """Update per-head one-sided discrete exploration floor `[attack, use, weapon_switch]`."""
+        self.p_floor[0] = float(p_floor[0])
+        self.p_floor[1] = float(p_floor[1])
+        self.p_floor[2] = float(p_floor[2])
+
+    @torch.no_grad()
+    def apply_critic_only_td_update(
+        self,
+        rewards: torch.Tensor,
+        v_next: torch.Tensor,
+        dones: torch.Tensor,
+        truncs: torch.Tensor,
+    ) -> dict[str, float]:
+        """Phase 4.3 (`R3-3`): Pure PopArt + Critic readout TD(lambda_V) update for simultaneous
+        online Critic calibration during supervised warm-start. Touches ONLY `(pop_mu, pop_nu,
+        pop_sigma, td_rms_sq, w_critic, b_critic)` — ZERO mutations to Actor, `w_in`, `w_rec`, `b_rec`,
+        `log_std`, or Adam accumulators!"""
+        done_f = dones.float()
+        trunc_f = truncs.float()
+        v_boot = torch.where(
+            done_f > 0.5,
+            torch.zeros_like(v_next),
+            torch.where(trunc_f > 0.5, self.last_value, v_next),
+        )
+        g_target = rewards + self.cfg.gamma * v_boot
+        td_raw = g_target - self.last_value
+
+        old_mu = self.pop_mu
+        old_sigma = self.pop_sigma
+        b_pop = self.cfg.popart_beta
+        g_mean = float(g_target.mean().item())
+        g_sq_mean = float((g_target * g_target).mean().item())
+        self.pop_mu = (1.0 - b_pop) * self.pop_mu + b_pop * g_mean
+        self.pop_nu = (1.0 - b_pop) * self.pop_nu + b_pop * g_sq_mean
+        self.pop_sigma = math.sqrt(max(self.pop_nu - self.pop_mu * self.pop_mu, 1e-2))
+
+        ratio = old_sigma / self.pop_sigma
+        self.w_critic.mul_(ratio)
+        self.b_critic.mul_(ratio).add_((old_mu - self.pop_mu) / self.pop_sigma)
+
+        delta_v = 3.0 * torch.tanh(td_raw / (3.0 * max(self.pop_sigma, 0.1)))
+        td_sq = float((td_raw * td_raw).mean().item())
+        self.td_rms_sq = (1.0 - self.cfg.td_rms_beta) * self.td_rms_sq + self.cfg.td_rms_beta * td_sq
+
+        inv_b = 1.0 / float(self.B)
+        g_w_crit = (delta_v.unsqueeze(1) * self.E_out_critic).sum(dim=0) * inv_b
+        g_b_crit = (delta_v * self.E_out_b_critic).sum(dim=0, keepdim=True) * inv_b
+
+        inner_ez_w = float((self.E_out_critic * self.z_filt).sum(dim=1).abs().mean().item())
+        inner_ez_b = float(self.E_out_b_critic.abs().mean().item())
+        lr_w_crit = 0.10 / max(1.0 + inner_ez_w, 1.0)
+        lr_b_crit = 0.15 / max(1.0 + inner_ez_b, 1.0)
+        self.w_critic.add_(g_w_crit, alpha=lr_w_crit)
+        self.w_critic.sub_(self.w_critic.mean())
+        self.b_critic.add_(g_b_crit, alpha=lr_b_crit)
+        wc_norm = float(self.w_critic.norm().item())
+        if wc_norm > 4.0:
+            self.w_critic.mul_(4.0 / wc_norm)
+
+        return {
+            "td_abs": float(td_raw.abs().mean().item()),
+            "v_mean": float(self.last_value.mean().item()),
+            "pop_mu": self.pop_mu,
+            "pop_sigma": self.pop_sigma,
+        }
+
+    @torch.no_grad()
     def apply_supervised_update(
         self,
         target_actions: torch.Tensor,
@@ -1001,7 +1076,13 @@ class EpropActorCritic:
                 f.write(np_arr.tobytes())
 
     @classmethod
-    def load_dsepr001(cls, path: Path | str, batch_size: int = 1, device: torch.device | str = "cpu") -> tuple["EpropActorCritic", int]:
+    def load_dsepr001(
+        cls,
+        path: Path | str,
+        batch_size: int = 1,
+        device: torch.device | str = "cpu",
+        expected_d_in: Optional[int] = None,
+    ) -> tuple["EpropActorCritic", int]:
         data = Path(path).read_bytes()
         assert data[:8] == EPROP_WEIGHTS_MAGIC, f"Invalid DSEPR001 magic: {data[:8]!r}"
         pos = 8
@@ -1010,6 +1091,11 @@ class EpropActorCritic:
             dt_sub, tau_m, beta_a, v_th, tau_out, pop_mu, pop_sigma, _max_turn,
         ) = struct.unpack_from("<6I8f", data, pos)
         pos += 56
+        if expected_d_in is not None:
+            assert int(d_in) == int(expected_d_in), (
+                f"DSEPR001 d_in mismatch (`R3-5`): policy d_in={d_in} != expected {expected_d_in} "
+                "(check DSWGT007 vs DSWGT008 vision weights!)"
+            )
 
         cfg = EpropConfig(
             d_in=d_in, n_lif=n_lif, n_alif=n_alif, k_substeps=k_sub,

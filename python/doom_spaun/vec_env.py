@@ -63,6 +63,7 @@ REWARD_PARTS_DIM: int = 6  # [combat, survival, pickup, key, exit, living_and_wa
 INFO_DIM: int = 8    # [level_completed, died, kills, items, health, map_idx, sel_wpn, key_bits]
 
 MAX_TURN_DEG_PER_TIC: float = 9.5
+MAX_TURN_4TIC_DEG: float = 34.0
 MAX_TURN_ACCEL_DEG: float = 4.2
 
 KEY_COLOR_BY_NAME: dict[str, int] = {
@@ -126,6 +127,7 @@ class VecEnvConfig:
     frame_skip: int = FRAME_SKIP
     use_smooth_cmd: bool = True
     compute_teacher_actions: bool = False  # Strictly offline warm-start ONLY (never RL/eval!)
+    curriculum_stage: Optional[int] = None  # Phase 4.4 geodesic reverse-curriculum (0..3 or None)
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +164,72 @@ def extract_stbar_key_patches(rgb320: np.ndarray) -> np.ndarray:
     out[3:6] = y - ref
     out[6:9] = r - ref
     return out
+
+
+def compute_r_intero_step(
+    ego: np.ndarray,
+    prev_ammo_ego: np.ndarray,
+    seen_key_bits: np.ndarray,
+    is_first_mask: np.ndarray,
+) -> np.ndarray:
+    """Unified pure zero-GPS interoceptive valence `r_intero` (`R3-2`), bit-for-bit identical
+    to Rust `brain_model::compute_r_intero`. Accepts batched `[B, 30]` float32 `ego`."""
+    cur_ammo = ego[:, 10:14].astype(np.float32, copy=False)
+    kp = ego[:, 21:30].reshape(-1, 3, 3)
+    chroma = np.sqrt(np.sum(kp * kp, axis=2, dtype=np.float32))
+    cur_keys = (
+        ((chroma[:, 0] > 0.18).astype(np.uint8) << 0)
+        | ((chroma[:, 1] > 0.18).astype(np.uint8) << 1)
+        | ((chroma[:, 2] > 0.18).astype(np.uint8) << 2)
+    )
+    d_hp = ego[:, 6] * np.float32(25.0)
+    d_armor = ego[:, 7] * np.float32(25.0)
+    d_kills = ego[:, 8]
+    d_items = ego[:, 9]
+    d_ammo = np.maximum(np.float32(0.0), cur_ammo - prev_ammo_ego)
+    ammo_gain = (
+        np.float32(1.0) * d_ammo[:, 0]
+        + np.float32(2.0) * d_ammo[:, 1]
+        + np.float32(6.0) * d_ammo[:, 2]
+        + np.float32(3.0) * d_ammo[:, 3]
+    )
+    newly_seen = cur_keys & (~seen_key_bits & np.uint8(0x7))
+    new_keys = (
+        ((newly_seen & 1) > 0).astype(np.float32)
+        + ((newly_seen & 2) > 0).astype(np.float32)
+        + ((newly_seen & 4) > 0).astype(np.float32)
+    )
+    r_intero = (
+        np.float32(1.5) * d_kills
+        + np.float32(0.25) * d_items
+        + np.float32(0.02) * np.maximum(np.float32(0.0), d_hp)
+        - np.float32(0.04) * np.maximum(np.float32(0.0), -d_hp)
+        + np.float32(0.02) * np.maximum(np.float32(0.0), d_armor)
+        + ammo_gain
+        + np.float32(3.0) * new_keys
+    ).astype(np.float32)
+    first_b = np.asarray(is_first_mask, dtype=bool)
+    r_intero = np.where(first_b, np.float32(0.0), r_intero)
+    prev_ammo_ego[:] = cur_ammo
+    seen_key_bits[:] = np.where(first_b, cur_keys, seen_key_bits | cur_keys)
+    return r_intero
+
+
+class InteroValenceTracker:
+    """Zero-GPS batched tracker computing `r_intero` identically across Python training/eval & Rust."""
+
+    def __init__(self, batch_size: int) -> None:
+        self.batch_size = int(batch_size)
+        self.prev_ammo = np.zeros((self.batch_size, 4), dtype=np.float32)
+        self.seen_keys = np.zeros((self.batch_size,), dtype=np.uint8)
+
+    def reset_from_ego(self, ego: np.ndarray) -> np.ndarray:
+        return compute_r_intero_step(
+            ego, self.prev_ammo, self.seen_keys, np.ones(self.batch_size, dtype=bool)
+        )
+
+    def step(self, ego: np.ndarray, reset_mask: np.ndarray) -> np.ndarray:
+        return compute_r_intero_step(ego, self.prev_ammo, self.seen_keys, reset_mask)
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +358,7 @@ class _SingleManagedEnv:
         use_smooth_cmd: bool = True,
         teachers: Optional[dict[tuple[str, str], WadGeometryTeacher]] = None,
         compute_teacher_actions: bool = False,
+        curriculum_stage: Optional[int] = None,
     ) -> None:
         import vizdoom as vzd
 
@@ -298,6 +367,7 @@ class _SingleManagedEnv:
         self.maps = maps
         self.samplers = samplers
         self.teachers = teachers or {}
+        self.curriculum_stage: Optional[int] = curriculum_stage
         self.compute_teacher_actions = compute_teacher_actions
         self.offline_teacher = None
         if compute_teacher_actions:
@@ -578,6 +648,49 @@ class _SingleManagedEnv:
                 self.door_goal = (mx, my, inx, iny)
         elif (
             self.cur_entry.kind == "wad"
+            and self.curriculum_stage is not None
+            and self.cur_entry.wad_path
+            and self.cur_entry.doom_map
+        ):
+            # Phase 4.4 Generalized Geodesic Reverse-Curriculum (`d_goal` at key_mask=0, legally clearable!)
+            sampler = self.samplers.get((self.cur_entry.wad_path, self.cur_entry.doom_map.upper()))
+            if sampler is not None:
+                c_spawn = sampler.sample_curriculum_spawn(int(self.curriculum_stage), self.rng)
+                if c_spawn is not None:
+                    sx, sy, sang, _d_goal, dist_start = c_spawn
+                    self.game.send_game_command("sv_cheats 1")
+                    self.game.send_game_command(f"warp {int(round(sx))} {int(round(sy))}")
+                    self.game.make_action([0.0] * 8, 1)
+                    st_w = self.game.get_state()
+                    if st_w is not None:
+                        cur_ang = float(st_w.game_variables[3])
+                        target_ang = (sang + float(self.rng.uniform(-75.0, 75.0))) % 360.0
+                        diff = ((target_ang - cur_ang + 180.0) % 360.0) - 180.0
+                        self.game.make_action([0.0, 0.0, 0.0, 0.0, -diff, 0.0, 0.0, 0.0], 1)
+
+                    # `R3-4` Mid-Map Loadout Randomization (strictly Stages 0-2 ONLY, NEVER Stage 3 or eval,
+                    # when distance from map start > 600u; strictly preserves `key_mask = 0`!)
+                    if int(self.curriculum_stage) in (0, 1, 2) and dist_start > 600.0:
+                        u_lo = float(self.rng.random())
+                        target_wpn = 0
+                        if u_lo < 0.50:
+                            self.game.send_game_command("give shotgun")
+                            self.game.send_game_command("give shells")
+                            self.game.send_game_command("use shotgun")
+                            target_wpn = 3
+                        elif u_lo < 0.75:
+                            self.game.send_game_command("give chaingun")
+                            self.game.send_game_command("give clipbox")
+                            self.game.send_game_command("use chaingun")
+                            target_wpn = 4
+                        if target_wpn > 0:
+                            for _ in range(18):
+                                self.game.make_action([0.0] * 8, 1)
+                                st_l = self.game.get_state()
+                                if st_l is not None and int(round(float(st_l.game_variables[9]))) == target_wpn:
+                                    break
+        elif (
+            self.cur_entry.kind == "wad"
             and self.cur_entry.mid_spawn_prob > 0.0
             and self.cur_entry.wad_path
             and self.cur_entry.doom_map
@@ -775,22 +888,28 @@ class _SingleManagedEnv:
             d_armor, d_kills, d_items, d_hits, d_wpn, new_keys = 0.0, 0, 0, 0, 0, 0
             d_ammo = np.zeros(4, dtype=np.float32)
 
+        turn_norm = float(np.clip(act[2] / MAX_TURN_4TIC_DEG, -1.0, 1.0))
+        r_miss_attack = -0.02 if (want_attack and d_hits == 0) else 0.0
+        r_wpn_cost = -0.02 if want_wpn_sw else 0.0
+        r_use_cost = -0.003 if want_use else 0.0
+        r_turn_effort = -0.003 * (turn_norm * turn_norm)
+
         if self.cur_entry.use_native_reward:
             reward = float(native_reward_sum)
             reward_parts_slot[0] = reward
         elif self.cur_entry.kind == "door_switch_micro":
             r_exit = 5.0 if door_crossed else 0.0
             r_surv = -0.04 * max(0.0, -d_hp) - (4.0 if died else 0.0)
-            r_liv = -0.004
+            r_liv = -0.004 + r_miss_attack + r_wpn_cost + r_use_cost + r_turn_effort
             reward_parts_slot[1] = r_surv
             reward_parts_slot[4] = r_exit
             reward_parts_slot[5] = r_liv
             reward = float(r_exit + r_surv + r_liv)
         else:
-            # Unified exploit-free domain-general reward (P0-1, P0-4, anti-masochism, calibrated ammo waste)
+            # Unified exploit-free domain-general reward (P0-1, P0-4, Phase 4.3 effort & per-pool ammo costs)
             r_combat = 1.5 * float(d_kills) + 0.15 * float(d_hits)
             r_surv = -0.04 * max(0.0, -d_hp) - (4.0 if died else 0.0)
-            # Weighted total-inventory ammo pickups (per-bullet <= wasted-ammo cost to block max-cap farm!)
+            # Weighted total-inventory ammo pickups (per-pool <= wasted-ammo cost to block max-cap farm!)
             ammo_gain = (
                 0.005 * max(0.0, float(d_ammo[0]))   # Bullets
                 + 0.04 * max(0.0, float(d_ammo[1]))  # Shells
@@ -806,9 +925,18 @@ class _SingleManagedEnv:
             )
             r_key = 3.0 * float(new_keys)
             r_exit = 20.0 if level_completed else 0.0
-            ammo_spent = float(np.maximum(0.0, -d_ammo).sum())
-            r_ammo_waste = (-0.005 * ammo_spent) if (d_hits == 0 and ammo_spent > 0.0) else 0.0
-            r_liv_waste = -0.002 + r_ammo_waste
+            spent = np.maximum(0.0, -d_ammo)
+            r_ammo_waste = (
+                -(
+                    0.01 * float(spent[0])
+                    + 0.04 * float(spent[1])
+                    + 0.12 * float(spent[2])
+                    + 0.01 * float(spent[3])
+                )
+                if d_hits == 0
+                else 0.0
+            )
+            r_liv_waste = -0.002 + r_miss_attack + r_ammo_waste + r_wpn_cost + r_use_cost + r_turn_effort
 
             reward_parts_slot[0] = r_combat
             reward_parts_slot[1] = r_surv
@@ -883,6 +1011,7 @@ def _worker_main(
     frame_skip: int,
     use_smooth_cmd: bool,
     compute_teacher_actions: bool,
+    curriculum_stage: Optional[int],
     conn,
 ) -> None:
     _enable_linux_pdeathsig()
@@ -930,7 +1059,9 @@ def _worker_main(
         samplers: dict[tuple[str, str], WadSpawnSampler] = {}
         teachers: dict[tuple[str, str], WadGeometryTeacher] = {}
         for m in maps:
-            if m.wad_path and m.doom_map and (m.kind == "door_switch_micro" or m.mid_spawn_prob > 0.0):
+            if m.wad_path and m.doom_map and (
+                m.kind == "door_switch_micro" or m.mid_spawn_prob > 0.0 or curriculum_stage is not None
+            ):
                 k = (m.wad_path, m.doom_map.upper())
                 if k not in samplers:
                     samplers[k] = WadSpawnSampler(m.wad_path, m.doom_map)
@@ -951,6 +1082,7 @@ def _worker_main(
                     use_smooth_cmd=use_smooth_cmd,
                     teachers=teachers,
                     compute_teacher_actions=compute_teacher_actions,
+                    curriculum_stage=curriculum_stage,
                 )
             )
 
@@ -981,6 +1113,16 @@ def _worker_main(
                     reward_parts[b].fill(0.0)
                     dones[b] = 0
                     truncs[b] = 0
+                conn.send(("ok",))
+            elif cmd == "set_curriculum_stage":
+                new_stage = msg[1]
+                for m in maps:
+                    if m.wad_path and m.doom_map and m.kind == "wad" and new_stage is not None:
+                        k = (m.wad_path, m.doom_map.upper())
+                        if k not in samplers:
+                            samplers[k] = WadSpawnSampler(m.wad_path, m.doom_map)
+                for env in envs:
+                    env.curriculum_stage = new_stage
                 conn.send(("ok",))
             elif cmd == "step":
                 for local_i, env in enumerate(envs):
@@ -1052,6 +1194,19 @@ class SharedMemoryVecDoomEnv:
                 pass
 
         tag = f"ds_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        shm_tag = f"d{os.getpid() % 10000:04d}{uuid.uuid4().hex[:4]}"
+        short_keys = {
+            "obs_rgb": "rgb",
+            "obs_subtic": "sub",
+            "obs_ego": "ego",
+            "actions": "act",
+            "rewards": "rew",
+            "reward_parts": "rpt",
+            "dones": "don",
+            "truncs": "trc",
+            "infos": "inf",
+            "teacher_actions": "tea",
+        }
         specs = {
             "obs_rgb": ((self.num_envs, 2, RETINA_H, RETINA_W, 3), np.uint8),
             "obs_subtic": ((self.num_envs, self.frame_skip, SUBTIC_DIM), np.float32),
@@ -1071,7 +1226,8 @@ class SharedMemoryVecDoomEnv:
         try:
             for key, (shape, dtype) in specs.items():
                 nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
-                shm = SharedMemory(name=f"{tag}_{key}", create=True, size=max(nbytes, 16))
+                shm_name = f"{shm_tag}_{short_keys.get(key, key[:3])}"
+                shm = SharedMemory(name=shm_name, create=True, size=max(nbytes, 16))
                 self._shms[key] = shm
                 self._shm_names[key] = shm.name
 
@@ -1149,6 +1305,7 @@ class SharedMemoryVecDoomEnv:
                         self.frame_skip,
                         cfg.use_smooth_cmd,
                         cfg.compute_teacher_actions,
+                        cfg.curriculum_stage,
                     )
                 )
                 self._conns.append(conn)
@@ -1173,6 +1330,15 @@ class SharedMemoryVecDoomEnv:
             if reply[0] == "error":
                 raise RuntimeError(f"Worker {w} failed during reset:\n{reply[1]}")
         return self.obs_rgb, self.obs_subtic, self.obs_ego
+
+    def set_curriculum_stage(self, stage: Optional[int]) -> None:
+        """Dynamically update Phase 4.4 geodesic reverse-curriculum stage (`0..3` or `None`) on all workers."""
+        for conn in self._conns:
+            conn.send(("set_curriculum_stage", stage))
+        for w, conn in enumerate(self._conns):
+            reply = conn.recv()
+            if reply[0] == "error":
+                raise RuntimeError(f"Worker {w} failed during set_curriculum_stage:\n{reply[1]}")
 
     def step(
         self, action_batch: np.ndarray
@@ -1306,17 +1472,43 @@ def build_micro_pool(scenario: str, wad_path: Optional[str] = None) -> list[MapE
     ]
 
 
+def build_single_map_pool(
+    doom1_wad: str,
+    doom_map: str = "e1m1",
+    skill_min: int = 1,
+    skill_max: int = 3,
+    mid_spawn_prob: float = 0.0,
+    episode_timeout_tics: int = 8400,
+) -> list[MapEntry]:
+    return [
+        MapEntry(
+            kind="wad",
+            name=f"doom1_{doom_map.lower()}",
+            wad_path=str(Path(doom1_wad).resolve()),
+            doom_map=doom_map.lower(),
+            skill_min=skill_min,
+            skill_max=skill_max,
+            episode_timeout_tics=episode_timeout_tics,
+            mid_spawn_prob=mid_spawn_prob,
+            use_native_reward=False,
+        )
+    ]
+
+
 def build_multimap_train_pool(
     doom1_wad: Optional[str] = None,
     include_freedoom1: bool = True,
     mid_spawn_prob: float = 0.35,
     episode_timeout_tics: int = 8400,
+    doom1_maps: Optional[tuple[str, ...]] = None,
+    freedoom1_maps: Optional[tuple[str, ...]] = None,
 ) -> list[MapEntry]:
     entries: list[MapEntry] = []
     if doom1_wad and Path(doom1_wad).exists():
         # Double-weight DOOM1 train maps relative to Freedoom1 for crisp DOOM1 mastery + cross-WAD transfer
+        d1_list = doom1_maps if doom1_maps is not None else DOOM1_TRAIN_MAPS
         for _ in range(2):
-            for m in DOOM1_TRAIN_MAPS:
+            for m in d1_list:
                 entries.append(
                     MapEntry(
                         kind="wad",
@@ -1332,7 +1524,8 @@ def build_multimap_train_pool(
                 )
     if include_freedoom1:
         f1 = _bundled_wad("freedoom1.wad")
-        for m in FREEDOOM1_TRAIN_MAPS:
+        f1_list = freedoom1_maps if freedoom1_maps is not None else FREEDOOM1_TRAIN_MAPS
+        for m in f1_list:
             entries.append(
                 MapEntry(
                     kind="wad",

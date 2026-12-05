@@ -46,13 +46,12 @@ pub use hippocampus::{HippocampalMapSnapshot, HippocampusCues, HIPP_CUE_DIM};
 use lmu::{LmuReadout, SpikingLmu};
 pub use motor_cortex::MotorCmd;
 use motor_cortex::{MotorCerebellum, MAX_TURN_DEG};
-use nef_core::{ComputeBackend, DeviceMemInfo, Result, Vocabulary};
+use nef_core::{ComputeBackend, DeviceMemInfo, NefError, Result, Vocabulary};
 use pfc::{PfcGoalState, PrefrontalCortex, NUM_PFC_GOALS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
-use vision_v7_math::{FLOW_CHANNELS, GRID_A, GRID_E};
 use visual_cortex::{VisualCortex, VisualOutput, DEFAULT_C_GRID};
 
 pub const EGO_DIM: usize = 30;
@@ -156,6 +155,9 @@ pub struct DoomSpaunBrain<B: ComputeBackend> {
     decision_prev_armor: f32,
     decision_prev_kills: u32,
     decision_prev_items: u32,
+    decision_prev_ammo_ego: [f32; 4],
+    decision_seen_key_bits: u8,
+    eprop_loaded: bool,
     prev_act_eprop: [f32; N_TOTAL_ACTIONS],
     prev_rew_eprop: f32,
     prev_td_eprop: f32,
@@ -171,8 +173,52 @@ pub struct DoomSpaunBrain<B: ComputeBackend> {
     pub last_telemetry: BrainTelemetry,
 }
 
-fn policy_input_dim(c_grid: usize) -> usize {
-    GRID_E * GRID_A * (c_grid + FLOW_CHANNELS) + CLEAN_LMU_DIM + HIPP_CUE_DIM + EGO_DIM + N_TOTAL_ACTIONS + 1
+pub fn policy_input_dim(vis_dim: usize) -> usize {
+    vis_dim + CLEAN_LMU_DIM + HIPP_CUE_DIM + EGO_DIM + N_TOTAL_ACTIONS + 1
+}
+
+/// Unified pure zero-GPS interoceptive valence `r_intero` (`R3-2`), computed bit-for-bit
+/// identically in Python (`vec_env.py::compute_r_intero`) and live Rust (`DoomSpaunBrain`).
+/// Uses ONLY `ego_30` deltas + flash-immune `STBAR` keybox chroma (ZERO GPS, ZERO `st.objects`, ZERO `HITCOUNT`!).
+pub fn compute_r_intero(
+    ego: &[f32; EGO_DIM],
+    prev_ammo_ego: &mut [f32; 4],
+    seen_key_bits: &mut u8,
+    is_first_step: bool,
+) -> f32 {
+    let cur_ammo = [ego[10], ego[11], ego[12], ego[13]];
+    let mut cur_keys = 0u8;
+    for k in 0..3 {
+        let r = ego[21 + k * 3];
+        let g = ego[21 + k * 3 + 1];
+        let b = ego[21 + k * 3 + 2];
+        if (r * r + g * g + b * b).sqrt() > 0.18 {
+            cur_keys |= 1 << k;
+        }
+    }
+    if is_first_step {
+        *prev_ammo_ego = cur_ammo;
+        *seen_key_bits = cur_keys;
+        return 0.0;
+    }
+    let d_hp = ego[6] * 25.0;
+    let d_armor = ego[7] * 25.0;
+    let d_kills = ego[8];
+    let d_items = ego[9];
+    let ammo_gain = 1.0 * (cur_ammo[0] - prev_ammo_ego[0]).max(0.0)
+        + 2.0 * (cur_ammo[1] - prev_ammo_ego[1]).max(0.0)
+        + 6.0 * (cur_ammo[2] - prev_ammo_ego[2]).max(0.0)
+        + 3.0 * (cur_ammo[3] - prev_ammo_ego[3]).max(0.0);
+    let new_keys = (cur_keys & !*seen_key_bits).count_ones() as f32;
+    *prev_ammo_ego = cur_ammo;
+    *seen_key_bits |= cur_keys;
+    1.5 * d_kills
+        + 0.25 * d_items
+        + 0.02 * d_hp.max(0.0)
+        - 0.04 * (-d_hp).max(0.0)
+        + 0.02 * d_armor.max(0.0)
+        + ammo_gain
+        + 3.0 * new_keys
 }
 
 impl<B: ComputeBackend> DoomSpaunBrain<B> {
@@ -188,7 +234,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         let basal_ganglia = BasalGangliaThalamus::new(&backend, &config)?;
         let motor = MotorCerebellum::new(&backend, &config)?;
 
-        let d_in = policy_input_dim(DEFAULT_C_GRID);
+        let d_in = policy_input_dim(visual.policy_vis_dim());
         let eprop = EpropPolicy::new_untrained(d_in, 384, 384, DEFAULT_C_GRID, config.seed);
 
         let init_tel = BrainTelemetry {
@@ -245,6 +291,9 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             decision_prev_armor: 0.0,
             decision_prev_kills: 0,
             decision_prev_items: 0,
+            decision_prev_ammo_ego: [0.0; 4],
+            decision_seen_key_bits: 0,
+            eprop_loaded: false,
             prev_act_eprop: [0.0; N_TOTAL_ACTIONS],
             prev_rew_eprop: 0.0,
             prev_td_eprop: 0.0,
@@ -260,22 +309,42 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         })
     }
 
-    /// Load zero-backprop `DSWGT007` Visual Cortex weights and upload to `ComputeBackend`.
+    /// Load zero-backprop `DSWGT007` / `DSWGT008` Visual Cortex weights and upload to `ComputeBackend`.
     pub fn load_vision_weights(&mut self, path: &Path) -> Result<()> {
         self.visual.load_weights(&self.backend, path)?;
         let c_grid = self.visual.c_grid();
-        let expected_d_in = policy_input_dim(c_grid);
+        let expected_d_in = policy_input_dim(self.visual.policy_vis_dim());
+        if self.eprop_loaded && self.eprop.d_in != expected_d_in {
+            return Err(NefError::DimensionMismatch {
+                expected: expected_d_in,
+                got: self.eprop.d_in,
+            });
+        }
         if self.eprop.d_in != expected_d_in {
             self.eprop =
                 EpropPolicy::new_untrained(expected_d_in, 384, 384, c_grid, self.config.seed);
         }
+        self.obs_buf = Vec::with_capacity(expected_d_in);
         Ok(())
     }
 
     /// Load trained zero-backprop `DSEPR001` `e-prop` ALIF+LIF policy weights.
+    /// Strictly validates `eprop.d_in == visual.policy_vis_dim() + 99` (`R3-5`) when vision weights are loaded!
     pub fn load_eprop_weights(&mut self, path: &Path) -> Result<()> {
-        self.eprop = EpropPolicy::load_dsepr001(path)?;
-        self.eprop.reset_episode();
+        let mut loaded = EpropPolicy::load_dsepr001(path)?;
+        if self.visual.dswgt007.is_some() {
+            let expected_d_in = policy_input_dim(self.visual.policy_vis_dim());
+            if loaded.d_in != expected_d_in {
+                return Err(NefError::DimensionMismatch {
+                    expected: expected_d_in,
+                    got: loaded.d_in,
+                });
+            }
+        }
+        loaded.reset_episode();
+        self.obs_buf = Vec::with_capacity(loaded.d_in);
+        self.eprop = loaded;
+        self.eprop_loaded = true;
         Ok(())
     }
 
@@ -306,6 +375,8 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         self.decision_prev_armor = 0.0;
         self.decision_prev_kills = 0;
         self.decision_prev_items = 0;
+        self.decision_prev_ammo_ego = [0.0; 4];
+        self.decision_seen_key_bits = 0;
         self.prev_act_eprop = [0.0; N_TOTAL_ACTIONS];
         self.prev_rew_eprop = 0.0;
         self.prev_td_eprop = 0.0;
@@ -458,6 +529,15 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                 &vis_out.stbar_key_patches,
             );
 
+            // Unified zero-GPS interoceptive valence `r_intero` (`R3-2`), bit-for-bit identical to Python!
+            let r_intero = compute_r_intero(
+                &ego,
+                &mut self.decision_prev_ammo_ego,
+                &mut self.decision_seen_key_bits,
+                is_first_frame,
+            );
+            self.rew_4tic_acc = 0.0;
+
             // Step zero-GPS HexSSP Hippocampus on frames 4, 8, 12, ... (stay at origin on frame 0!)
             let (cues, r_nov_raw) = if is_first_frame {
                 (self.hippocampus.readout_cues(), 0.0)
@@ -468,14 +548,13 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                     &self.subtic_motion_buf,
                     &vis_out.it_vsp,
                     self.prev_act_eprop[0],
-                    self.rew_4tic_acc,
+                    r_intero,
                     dmg,
                     self.prev_td_eprop,
                 )?
             };
 
-            let prev_rew_for_obs = if is_first_frame { 0.0 } else { self.rew_4tic_acc };
-            self.rew_4tic_acc = 0.0;
+            let prev_rew_for_obs = if is_first_frame { 0.0 } else { r_intero };
 
             // Advance clean 8-channel 3-timescale LMU (`P0-3`, zero semantic dependencies!)
             let pain = (-ego[6]).clamp(0.0, 2.0);
@@ -894,8 +973,10 @@ mod tests {
             ammo_pools: [20.0, 8.0, 0.0, 0.0],
         };
         let mut last_cmd = MotorCmd::default();
-        for _ in 0..8 {
-            last_cmd = brain.step_frame(6, &rgb, w, h, meta).unwrap();
+        for f in 0..8u32 {
+            let mut m = meta;
+            m.items = 1 + (f / 4);
+            last_cmd = brain.step_frame(6, &rgb, w, h, m).unwrap();
         }
         assert!(brain.telemetry().last_frame_spikes > 0);
         assert!(last_cmd.selected_action < NUM_ACTIONS);

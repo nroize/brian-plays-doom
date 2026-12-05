@@ -252,27 +252,177 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     )
     assert hipp_err < 1e-4, f"HexSSP Hippocampus parity drift: {hipp_err}"
 
-    # 5. DSWGT007 Visual Cortex analytical parity (< 1e-4) if weights file is present locally
-    dswgt_path = Path("outputs/dswgt007_multimap.dsweights")
-    if dswgt_path.exists():
-        from doom_spaun.vision_v7_train import VisualCortexV7
+    # 5. DSWGT007 / DSWGT008 Visual Cortex analytical parity (< 1e-5 on synthetic DSWGT008 + real weights)
+    from doom_spaun.vision_v7_train import (
+        C1_V7,
+        C2_V7,
+        C3_V7,
+        DEFAULT_C_FOV,
+        GRID_A,
+        GRID_E,
+        RAW_CELL_DIM_V7,
+        RAW_FOVEA_DIM_V8,
+        VSP_DIM_V7,
+        VisualCortexV7,
+    )
 
-        vc = VisualCortexV7.load(dswgt_path, device="cpu")
-        f1 = rng.integers(0, 256, size=(100, 160, 3), dtype=np.uint8)
-        f2 = rng.integers(0, 256, size=(100, 160, 3), dtype=np.uint8)
-        pair_t = torch.from_numpy(np.stack([f1, f2], axis=0)[None])
-        py_grid, py_vsp, py_fx, py_div = vc.forward_pair_uint8(pair_t)
-        rs_grid, rs_vsp, rs_fx, rs_div = rs.parity_dswgt007_pair(str(dswgt_path), f1.tobytes(), f2.tobytes())
-        g_err = float(np.max(np.abs(py_grid[0].numpy() - np.array(rs_grid, dtype=np.float32))))
-        v_err = float(np.max(np.abs(py_vsp[0].numpy() - np.array(rs_vsp, dtype=np.float32))))
-        assert g_err < 1e-4, f"DSWGT007 grid parity drift: {g_err}"
-        assert v_err < 1e-4, f"DSWGT007 IT_VSP parity drift: {v_err}"
-        assert abs(float(py_fx[0].item()) - float(rs_fx)) < 1e-5
-        assert abs(float(py_div[0].item()) - float(rs_div)) < 1e-5
-        print(
-            f"\n  [v3 Parity] LMU={lmu_err:.2e} | DSEPR act={max_act_err:.2e} val={max_val_err:.2e} "
-            f"zf={max_zf_err:.2e} | HexSSP={hipp_err:.2e} | DSWGT007 grid={g_err:.2e} vsp={v_err:.2e}"
+    f1 = rng.integers(0, 256, size=(100, 160, 3), dtype=np.uint8)
+    f2 = rng.integers(0, 256, size=(100, 160, 3), dtype=np.uint8)
+    pair_t = torch.from_numpy(np.stack([f1, f2], axis=0)[None])
+
+    # 5a. Synthetic DSWGT008 (wide 5x9 + central macular fovea 3x8) round-trip & < 1e-5 Rust parity
+    c_grid_syn = 16
+    c_fov_syn = DEFAULT_C_FOV
+    conv_shapes = [
+        (C1_V7, 3, 3, 3),
+        (C2_V7, C1_V7, 3, 3),
+        (C3_V7, C2_V7, 3, 3),
+        (C1_V7, 6, 3, 3),
+        (C2_V7, C1_V7, 3, 3),
+        (C3_V7, C2_V7, 3, 3),
+    ]
+    convs_syn = [
+        (
+            torch.from_numpy(rng.normal(0.0, 0.08, size=shp).astype(np.float32)),
+            torch.from_numpy(rng.uniform(-0.05, 0.15, size=(shp[0],)).astype(np.float32)),
         )
+        for shp in conv_shapes
+    ]
+    w_cell_s = torch.from_numpy(rng.normal(0.0, 0.05, size=(c_grid_syn, RAW_CELL_DIM_V7)).astype(np.float32))
+    b_cell_s = torch.from_numpy(rng.uniform(0.0, 0.3, size=(c_grid_syn,)).astype(np.float32))
+    w_vsp_s = torch.from_numpy(rng.normal(0.0, 0.05, size=(VSP_DIM_V7, GRID_E * GRID_A * c_grid_syn)).astype(np.float32))
+    w_fov_s = torch.from_numpy(rng.normal(0.0, 0.08, size=(c_fov_syn, RAW_FOVEA_DIM_V8)).astype(np.float32))
+    b_fov_s = torch.from_numpy(rng.uniform(0.0, 0.3, size=(c_fov_syn,)).astype(np.float32))
+    vc_syn = VisualCortexV7(convs_syn, w_cell_s, b_cell_s, w_vsp_s, w_fovea=w_fov_s, b_fovea=b_fov_s, device="cpu")
+    syn_v8_path = tmp_path / "syn_v8.dsweights"
+    vc_syn.save(syn_v8_path)
+    assert syn_v8_path.read_bytes()[:8] == b"DSWGT008"
+    py_g8, py_v8, py_fx8, py_div8 = vc_syn.forward_pair_uint8(pair_t)
+    rs_g8, rs_v8, rs_fx8, rs_div8 = rs.parity_dswgt007_pair(str(syn_v8_path), f1.tobytes(), f2.tobytes())
+    assert len(rs_g8) == vc_syn.grid_flat_dim == GRID_E * GRID_A * (c_grid_syn + 3) + 3 * 8 * (c_fov_syn + 3)
+    g8_err = float(np.max(np.abs(py_g8[0].numpy() - np.array(rs_g8, dtype=np.float32))))
+    v8_err = float(np.max(np.abs(py_v8[0].numpy() - np.array(rs_v8, dtype=np.float32))))
+    assert g8_err < 1e-5, f"DSWGT008 synthetic grid+fovea parity drift: {g8_err}"
+    assert v8_err < 1e-5, f"DSWGT008 synthetic IT_VSP parity drift: {v8_err}"
+    assert abs(float(py_fx8[0].item()) - float(rs_fx8)) < 1e-5
+    assert abs(float(py_div8[0].item()) - float(rs_div8)) < 1e-5
+
+    # Verify strict R3-5 d_in mismatch rejection in Rust DoomSpaunBrain
+    brain_chk = rs.DoomSpaunBrain(scale="tiny", backend="cpu")
+    brain_chk.load_vision_weights(str(syn_v8_path))
+    with pytest.raises(RuntimeError):
+        brain_chk.load_eprop_weights(str(dsepr_file))
+
+    # 5b. Real trained DSWGT008 / DSWGT007 weights parity if present locally
+    for dswgt_path in (Path("outputs/dswgt008_multimap.dsweights"), Path("outputs/dswgt007_multimap.dsweights")):
+        if dswgt_path.exists():
+            vc = VisualCortexV7.load(dswgt_path, device="cpu")
+            py_grid, py_vsp, py_fx, py_div = vc.forward_pair_uint8(pair_t)
+            rs_grid, rs_vsp, rs_fx, rs_div = rs.parity_dswgt007_pair(str(dswgt_path), f1.tobytes(), f2.tobytes())
+            g_err = float(np.max(np.abs(py_grid[0].numpy() - np.array(rs_grid, dtype=np.float32))))
+            v_err = float(np.max(np.abs(py_vsp[0].numpy() - np.array(rs_vsp, dtype=np.float32))))
+            assert g_err < 1e-5, f"{dswgt_path.name} grid parity drift: {g_err}"
+            assert v_err < 1e-5, f"{dswgt_path.name} IT_VSP parity drift: {v_err}"
+            assert abs(float(py_fx[0].item()) - float(rs_fx)) < 1e-5
+            assert abs(float(py_div[0].item()) - float(rs_div)) < 1e-5
+            print(f"\n  [{dswgt_path.name} Parity] grid={g_err:.2e} vsp={v_err:.2e}")
+
+    # 6. Unified zero-GPS interoceptive valence `r_intero` (`R3-2`) bit-for-bit Python vs Rust parity
+    from doom_spaun.vec_env import InteroValenceTracker
+
+    ego_seq = np.zeros((8, 30), dtype=np.float32)
+    ego_seq[:, 10] = 0.25  # 50 starting bullets (step 0 baseline -> 0.0 reward!)
+    ego_seq[1, 6] = -0.4   # -10 HP damage -> -0.40
+    ego_seq[2, 8] = 2.0    # 2 kills -> +3.00
+    ego_seq[3, 9] = 1.0    # 1 item -> +0.25
+    ego_seq[3, 11] = 0.16  # +8 shells -> +0.32
+    ego_seq[4, 21:24] = [0.0, 0.05, 0.35]  # Blue keycard chroma > 0.18 -> +3.00
+    ego_seq[5, 21:24] = [0.0, 0.05, 0.35]  # Held blue keycard -> +0.00 (monotonic!)
+    ego_seq[6, 6] = 0.8    # +20 HP heal -> +0.40
+    ego_seq[6, 7] = 1.0    # +25 armor -> +0.50
+    ego_seq[7, 27:30] = [0.40, 0.0, 0.0]   # Red keycard -> +3.00
+    tracker = InteroValenceTracker(batch_size=1)
+    py_ri = [float(tracker.reset_from_ego(ego_seq[0:1])[0])]
+    for i in range(1, len(ego_seq)):
+        py_ri.append(float(tracker.step(ego_seq[i : i + 1], np.array([False]))[0]))
+    rs_ri = rs.parity_compute_r_intero(ego_seq.tolist())
+    ri_err = max(abs(a - float(b)) for a, b in zip(py_ri, rs_ri))
+    assert ri_err < 1e-6, f"r_intero Python vs Rust parity drift: {ri_err}"
+    assert py_ri[0] == 0.0 and abs(py_ri[4] - 3.0) < 1e-5 and abs(py_ri[5] - 0.0) < 1e-5
+
+
+def test_phase4_v31_warmstart_traces_critic_pfloor_and_heading_corr():
+    """Phase 4.3 (`R3-3`, `R3-5`) & Bugfix B verification:
+    1. Multi-step recurrent kappa / ALIF rho persistence in `e_bar_in`/`e_bar_rec`
+    2. Simultaneous `apply_critic_only_td_update` PopArt convergence without mutating Actor/hidden weights
+    3. Normalized one-sided `p_floor` discrete exploration gradient
+    4. Heading-aligned `compute_visited_map_correlation` (`Bugfix B`)"""
+    torch = pytest.importorskip("torch")
+    from doom_spaun.eprop_policy import EpropActorCritic, EpropConfig
+
+    cfg = EpropConfig(d_in=32, n_lif=16, n_alif=16, k_substeps=12, seed=123, popart_beta=0.1)
+    pol = EpropActorCritic(cfg, batch_size=4, device="cpu")
+    pol.reset_mask()
+    for p in pol._all_params():
+        assert not p.requires_grad
+
+    # 1. Verify one-sided p_floor (`R3-5`): strictly 0 when probs >= p_floor, > 0 when probs < p_floor
+    pol.set_p_floor((0.008, 0.006, 0.0002))
+    pol.b_actor_disc.copy_(torch.tensor([0.0, -2.0, -10.0]))  # sigmoid ~ [0.5, 0.119, 4.5e-5 < 0.0002]
+    pol.w_actor_disc.zero_()
+    x0 = torch.randn((4, 32))
+    pol.forward_step(x0, deterministic=True, update_traces=True, commit_slow=True)
+    assert float(pol.pending_ent_disc[:, 0].abs().max().item()) == 0.0
+    assert float(pol.pending_ent_disc[:, 1].abs().max().item()) == 0.0
+    assert float(pol.pending_ent_disc[:, 2].min().item()) > 0.05  # O(1) normalized restoring force even at 0.0002!
+
+    # 2. Verify multi-step trace persistence & exact 2-phase Critic-only TD update (`R3-3`)
+    pol2 = EpropActorCritic(cfg, batch_size=4, device="cpu")
+    pol2.reset_mask()
+    x_const = torch.ones((4, 32)) * 0.5
+    pol2.forward_step(x_const, deterministic=True, update_traces=True, commit_slow=True)
+    # Step with zero input: kappa & ALIF rho persistence must keep e_bar_in / e_bar_rec strictly non-zero!
+    pol2.forward_step(torch.zeros((4, 32)), deterministic=True, update_traces=True, commit_slow=False)
+    assert float(pol2.e_bar_in.abs().max().item()) > 1e-4
+    assert float(pol2.e_bar_rec.abs().max().item()) > 1e-4
+
+    w_in_before = pol2.w_in.clone()
+    w_rec_before = pol2.w_rec.clone()
+    w_mu_before = pol2.w_actor_mu.clone()
+    log_std_before = pol2.log_std.clone()
+    v_init = float(pol2.last_value.mean().item())
+    for _ in range(30):
+        _, v_nxt, _ = pol2.forward_step(x_const, deterministic=True, update_traces=True, commit_slow=False)
+        pol2.apply_critic_only_td_update(
+            rewards=torch.full((4,), 2.0),
+            v_next=v_nxt,
+            dones=torch.zeros(4, dtype=torch.uint8),
+            truncs=torch.zeros(4, dtype=torch.uint8),
+        )
+        pol2.commit_slow_traces()
+    # Critic & PopArt converged strongly upward while Actor & hidden weights stayed bit-for-bit frozen!
+    assert float(pol2.last_value.mean().item()) > v_init + 5.0
+    assert pol2.pop_mu > 1.0
+    assert torch.equal(pol2.w_in, w_in_before)
+    assert torch.equal(pol2.w_rec, w_rec_before)
+    assert torch.equal(pol2.w_actor_mu, w_mu_before)
+    assert torch.equal(pol2.log_std, log_std_before)
+
+    # 3. Verify heading-aligned `compute_visited_map_correlation` (`Bugfix B`: 90 deg north spawn!)
+    g = 32
+    bounds = (-200.0, 600.0, -200.0, 600.0)
+    xs = np.linspace(bounds[0], bounds[1], g, dtype=np.float32)
+    ys = np.linspace(bounds[2], bounds[3], g, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    # Agent walks +400u NORTH in DOOM world (`angle_0 = 90 deg`), which is +x in ego SLAM frame!
+    world_pts = [(100.0, 50.0 + float(d)) for d in range(0, 420, 20)]
+    vis = np.zeros((g, g), dtype=np.float32)
+    for d in range(0, 420, 20):
+        vis += np.exp(-((gx - float(d)) ** 2 + (gy - 0.0) ** 2) / (2.0 * 110.0 * 110.0))
+    corr_aligned = compute_visited_map_correlation(vis.ravel().tolist(), g, bounds, world_pts, start_angle_deg=90.0)
+    corr_unaligned = compute_visited_map_correlation(vis.ravel().tolist(), g, bounds, world_pts, start_angle_deg=0.0)
+    assert corr_aligned > 0.99, f"Heading-aligned correlation too low: {corr_aligned}"
+    assert corr_aligned > corr_unaligned + 0.50
 
 
 def test_wad_teacher_and_freedoom_level_step():
