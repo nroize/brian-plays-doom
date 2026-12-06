@@ -112,6 +112,11 @@ class OfflineMultiMapTeacher:
         self.prev_y: float = 0.0
         self.prev_hp: float = 100.0
         self.stall_count: int = 0
+        # Execution-gated DAgger supervisor latches (`R4-1a`): committed on next step ONLY if prev_exec_act pulsed!
+        self._pending_use: Optional[tuple] = None
+        self._pending_shoot: Optional[tuple] = None
+        self._pending_wpn_sw: bool = False
+        self._prev_teacher_act: Optional[np.ndarray] = None
 
     def reset(self, wad_teacher: Optional[WadGeometryTeacher], x: float, y: float) -> None:
         self.teacher = wad_teacher
@@ -137,6 +142,53 @@ class OfflineMultiMapTeacher:
         self.prev_y = y
         self.prev_hp = 100.0
         self.stall_count = 0
+        self._pending_use = None
+        self._pending_shoot = None
+        self._pending_wpn_sw = False
+        self._prev_teacher_act = None
+
+    def _commit_pending_latches(self, prev_exec_act: Optional[np.ndarray]) -> None:
+        """Commit pending DAgger teacher latches ONLY when `prev_exec_act` actually pulsed that button,
+        then unconditionally clear all pending latches so stale proposals can never misfire later."""
+        if prev_exec_act is not None:
+            if self._pending_wpn_sw and float(prev_exec_act[5]) > 0.5:
+                self.wpn_cooldown = 7
+            if self._pending_use is not None and float(prev_exec_act[4]) > 0.5:
+                kind = self._pending_use[0]
+                if kind == "nav_exit":
+                    _, idx = self._pending_use
+                    self.node_cooldown[idx] = self.step_i + 5
+                elif kind == "nav_trigger":
+                    _, idx, tag, is_temp = self._pending_use
+                    self.node_cooldown[idx] = self.step_i + 20
+                    if tag > 0:
+                        self.activated_tags.add(tag)
+                        self.tag_press_step[tag] = self.step_i
+                        if not is_temp:
+                            self.use_wait_steps = 22
+                        self.last_plan_step = -100
+                elif kind == "nav_door":
+                    _, tx, ty = self._pending_use
+                    cd_until = self.step_i + 20
+                    if self.nav is not None:
+                        for nd_c in self.nav.nodes:
+                            if nd_c.kind in ("door", "lift") and math.hypot(nd_c.x - tx, nd_c.y - ty) < 72.0:
+                                self.node_cooldown[nd_c.idx] = cd_until
+                    self.use_wait_steps = 8
+                elif kind == "lm_door":
+                    _, lm_idx, lm_kind = self._pending_use
+                    self.door_cooldown[lm_idx] = self.step_i + (18 if lm_kind == "exit" else 42)
+                    if lm_kind in ("door", "locked_door"):
+                        self.use_wait_steps = 8
+            if self._pending_shoot is not None and float(prev_exec_act[3]) > 0.5:
+                _, idx, tag = self._pending_shoot
+                self.node_cooldown[idx] = self.step_i + 30
+                if tag > 0:
+                    self.activated_tags.add(tag)
+                    self.last_plan_step = -100
+        self._pending_use = None
+        self._pending_shoot = None
+        self._pending_wpn_sw = False
 
     def compute_action(
         self,
@@ -149,19 +201,60 @@ class OfflineMultiMapTeacher:
         ammo_pools: np.ndarray,
         owned_wpns: np.ndarray,
         acquired_key_mask: int,
+        prev_exec_act: Optional[np.ndarray] = None,
+        supervisor_mode: bool = False,
     ) -> np.ndarray:
         """Compute `[fwd, strafe, turn_4tic_deg, attack, use, weapon_switch]` for current state."""
+        act = self._compute_action_inner(
+            st, x, y, ang_deg, hp, sel_wpn, ammo_pools, owned_wpns, acquired_key_mask,
+            prev_exec_act=prev_exec_act, supervisor_mode=supervisor_mode,
+        )
+        self._prev_teacher_act = act.copy()
+        return act
+
+    def _compute_action_inner(
+        self,
+        st,
+        x: float,
+        y: float,
+        ang_deg: float,
+        hp: float,
+        sel_wpn: int,
+        ammo_pools: np.ndarray,
+        owned_wpns: np.ndarray,
+        acquired_key_mask: int,
+        prev_exec_act: Optional[np.ndarray] = None,
+        supervisor_mode: bool = False,
+    ) -> np.ndarray:
         act = np.zeros(6, dtype=np.float32)
         if st is None:
+            self._pending_use = None
+            self._pending_shoot = None
+            self._pending_wpn_sw = False
             return act
 
         self.step_i += 1
+        if supervisor_mode:
+            self._commit_pending_latches(prev_exec_act)
         cell = (int(math.floor(x / 64.0)), int(math.floor(y / 64.0)))
         self.visited[cell] = self.visited.get(cell, 0) + 1
 
         moved = math.hypot(x - self.prev_x, y - self.prev_y)
         self.prev_x, self.prev_y = x, y
-        if moved < 5.0 and self.use_wait_steps <= 0:
+        followed_teacher = True
+        if supervisor_mode and prev_exec_act is not None:
+            if self._prev_teacher_act is None:
+                followed_teacher = False
+            else:
+                followed_teacher = (
+                    abs(float(prev_exec_act[0]) - float(self._prev_teacher_act[0])) < 0.25
+                    and abs(float(prev_exec_act[2]) - float(self._prev_teacher_act[2])) < 8.0
+                )
+        if not followed_teacher:
+            # Student diverged from teacher steering (e.g. rubbing a wall): never corrupt teacher labels with unstuck!
+            self.unstuck_steps = 0
+            self.stall_count = max(0, self.stall_count - 1)
+        elif moved < 5.0 and self.use_wait_steps <= 0:
             self.stall_count += 1
         else:
             self.stall_count = max(0, self.stall_count - 1)
@@ -188,7 +281,10 @@ class OfflineMultiMapTeacher:
                 want_wpn_switch = True
         if want_wpn_switch:
             act[5] = 1.0
-            self.wpn_cooldown = 7
+            if supervisor_mode:
+                self._pending_wpn_sw = True
+            else:
+                self.wpn_cooldown = 7
 
         # 2. Parse visible sprites (`st.labels`)
         best_enemy = None  # (score, u_err, dist_est, is_melee)
@@ -278,6 +374,14 @@ class OfflineMultiMapTeacher:
                 strafe = 0.0
             elif best_proj is not None:
                 strafe = 0.85 if best_proj >= 0.0 else -0.85
+            elif supervisor_mode:
+                # `R4-1b`: deterministic observable strafe only (wall clearance); remove hidden RNG strafe MSE!
+                if d_r < 10.0 and d_l >= 10.0:
+                    strafe = -0.55
+                elif d_l < 10.0 and d_r >= 10.0:
+                    strafe = 0.55
+                else:
+                    strafe = 0.0
             else:
                 strafe = 0.65 * self.strafe_sign
                 if strafe > 0.0 and d_r < 10.0:
@@ -330,9 +434,14 @@ class OfflineMultiMapTeacher:
             self.use_wait_steps = 0
             return act
 
-        # 4b. Ambush awareness (strictly offline teacher!): if hit from behind/side with no enemy in front FOV,
-        #     turn decisively toward the nearest living monster in `st.objects` within 550u instead of dying passively!
+        # 4b. Ambush awareness: in standalone mode uses `st.objects`; in `supervisor_mode` (`R4-1b`) uses
+        #     strictly visually observable open-flank turn (`±28 deg`) so student never trains on omniscient snaps!
         if took_dmg and best_enemy is None and not in_slime:
+            if supervisor_mode:
+                act[0] = 0.0 if near_drop else -0.35
+                act[1] = 0.0
+                act[2] = 28.0 if (d_l + d_fl) >= (d_r + d_fr) else -28.0
+                return act
             objs = getattr(st, "objects", None)
             if objs:
                 rad_a = math.radians(ang_deg)
@@ -351,6 +460,9 @@ class OfflineMultiMapTeacher:
                     act[2] = float(np.clip(math.degrees(best_amb[1]) * 0.85, -MAX_TURN_4TIC_DEG, MAX_TURN_4TIC_DEG))
                     return act
         # 5. Priority 2: Currently waiting for a freshly-pressed door/bridge to rise (~0.9-2.5s patience!)
+        if supervisor_mode and 0 < self.use_wait_steps <= 10 and d_c > 17.0:
+            # Door is visually wide open -> cancel remaining wait early so teacher steers cleanly through!
+            self.use_wait_steps = 0
         if self.use_wait_steps > 0:
             self.use_wait_steps -= 1
             rad_w = math.radians(ang_deg)
@@ -531,7 +643,8 @@ class OfflineMultiMapTeacher:
                     act[0] = fwd_s
                     act[1] = u_str
                     act[2] = self.unstuck_turn_sign * 18.0
-                    act[4] = 1.0  # Pulse USE in case an unmarked door/lift is right in front!
+                    if not supervisor_mode:
+                        act[4] = 1.0  # Pulse USE only in standalone rollout; never label solid wall stalls USE=1!
                     return act
 
                 dx_t = tgt.x - x
@@ -585,23 +698,31 @@ class OfflineMultiMapTeacher:
                             act[0] = 0.40 if cur_reach_dist > 34.0 else 0.0
                             act[2] = turn_deg * 0.35
                             act[4] = 1.0
-                            if tgt.kind == "exit":
-                                self.node_cooldown[tgt.idx] = self.step_i + 5
-                            elif tgt.kind == "trigger":
-                                self.node_cooldown[tgt.idx] = self.step_i + 20
-                                if tgt.trigger_tag > 0:
-                                    self.activated_tags.add(tgt.trigger_tag)
-                                    self.tag_press_step[tgt.trigger_tag] = self.step_i
-                                    if not tgt.is_temp_trigger:
-                                        # Let slow raising bridges/stairs (e.g. E1M3 tag 14, E1M4 tag 2) finish rising!
-                                        self.use_wait_steps = 22
-                                    self.last_plan_step = -100
+                            if supervisor_mode:
+                                if tgt.kind == "exit":
+                                    self._pending_use = ("nav_exit", tgt.idx)
+                                elif tgt.kind == "trigger":
+                                    self._pending_use = ("nav_trigger", tgt.idx, tgt.trigger_tag, tgt.is_temp_trigger)
+                                else:
+                                    self._pending_use = ("nav_door", tgt.x, tgt.y)
                             else:
-                                cd_until = self.step_i + 20
-                                for nd_c in self.nav.nodes:
-                                    if nd_c.kind in ("door", "lift") and math.hypot(nd_c.x - tgt.x, nd_c.y - tgt.y) < 72.0:
-                                        self.node_cooldown[nd_c.idx] = cd_until
-                                self.use_wait_steps = 8
+                                if tgt.kind == "exit":
+                                    self.node_cooldown[tgt.idx] = self.step_i + 5
+                                elif tgt.kind == "trigger":
+                                    self.node_cooldown[tgt.idx] = self.step_i + 20
+                                    if tgt.trigger_tag > 0:
+                                        self.activated_tags.add(tgt.trigger_tag)
+                                        self.tag_press_step[tgt.trigger_tag] = self.step_i
+                                        if not tgt.is_temp_trigger:
+                                            # Let slow raising bridges/stairs (e.g. E1M3 tag 14, E1M4 tag 2) finish rising!
+                                            self.use_wait_steps = 22
+                                        self.last_plan_step = -100
+                                else:
+                                    cd_until = self.step_i + 20
+                                    for nd_c in self.nav.nodes:
+                                        if nd_c.kind in ("door", "lift") and math.hypot(nd_c.x - tgt.x, nd_c.y - tgt.y) < 72.0:
+                                            self.node_cooldown[nd_c.idx] = cd_until
+                                    self.use_wait_steps = 8
                             return act
                         else:
                             act[0] = 0.0
@@ -612,10 +733,13 @@ class OfflineMultiMapTeacher:
                         act[2] = turn_deg
                         if abs(rel_ccw) < 0.14:
                             act[3] = 1.0
-                            self.node_cooldown[tgt.idx] = self.step_i + 30
-                            if tgt.trigger_tag > 0:
-                                self.activated_tags.add(tgt.trigger_tag)
-                                self.last_plan_step = -100
+                            if supervisor_mode:
+                                self._pending_shoot = ("nav_shoot", tgt.idx, tgt.trigger_tag)
+                            else:
+                                self.node_cooldown[tgt.idx] = self.step_i + 30
+                                if tgt.trigger_tag > 0:
+                                    self.activated_tags.add(tgt.trigger_tag)
+                                    self.last_plan_step = -100
                         return act
                     elif tgt.interact == "walk" and dist_t < 42.0 and tgt.trigger_tag > 0:
                         self.activated_tags.add(tgt.trigger_tag)
@@ -699,9 +823,12 @@ class OfflineMultiMapTeacher:
                     act[0] = 0.35
                     act[2] = turn_deg * 0.4
                     act[4] = 1.0
-                    self.door_cooldown[lm_idx] = self.step_i + (18 if kind == "exit" else 42)
-                    if kind in ("door", "locked_door"):
-                        self.use_wait_steps = 8
+                    if supervisor_mode:
+                        self._pending_use = ("lm_door", lm_idx, kind)
+                    else:
+                        self.door_cooldown[lm_idx] = self.step_i + (18 if kind == "exit" else 42)
+                        if kind in ("door", "locked_door"):
+                            self.use_wait_steps = 8
                     return act
                 else:
                     act[0] = 0.85 if abs(rel_ccw) < 0.65 else 0.30
@@ -720,10 +847,11 @@ class OfflineMultiMapTeacher:
             self.unstuck_steps = 6
             self.unstuck_turn_sign = 1.0 if (d_l + d_fl) >= (d_r + d_fr) else -1.0
             self.stall_count = 0
-            # Try pulsing USE on the first unstuck tick in case of unmarked door/switch
+            # Try pulsing USE on the first unstuck tick only in standalone mode (never label solid walls USE=1!)
             act[0] = 0.15
             act[2] = self.unstuck_turn_sign * 14.0
-            act[4] = 1.0
+            if not supervisor_mode:
+                act[4] = 1.0
             return act
 
         # 10. Priority 7: Frontier exploration + open-corridor steering!

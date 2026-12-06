@@ -93,27 +93,36 @@ def run_warmstart(args: argparse.Namespace) -> None:
         n_lif=args.n_lif,
         n_alif=args.n_alif,
         k_substeps=args.k_substeps,
+        beta_a=0.10,
+        gamma=args.gamma,
+        lambda_pi=0.82,
+        lambda_v=0.92,
         lr=args.lr,
         lr_hidden_mult=args.lr_hidden_mult,
-        reg_rate_coef=0.12,
+        accum_steps=args.accum_steps,
+        reg_rate_coef=0.08,
         weight_decay=1e-4,
         max_grad_norm=2.0,
         init_log_std=-1.25,
         log_std_min=-2.5,
+        d_wide=vc.wide_grid_dim,
+        d_fov=vc.fovea_dim,
         seed=args.seed,
     )
+    total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
     if args.init_weights:
         policy, cg_loaded = EpropActorCritic.load_dsepr001(
             args.init_weights, batch_size=args.envs, device=device, expected_d_in=d_in
         )
         assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
-        policy.cfg = cfg_pol
+        policy.set_config(cfg_pol)
         policy.reset_mask()
         obs_calib_steps = 0
     else:
         policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)
         policy.reset_mask()
-        obs_calib_steps = min(60, max(30, max(1, (args.total_frames + args.envs - 1) // args.envs) // 20))
+        # ~300 steps (~34s = ~2x the 18s LMU window) so keys, W3/W4, & steady-state LMU/Hipp are observed!
+        obs_calib_steps = min(300, max(60, total_steps // 10))
 
     hipp = BatchedHexSSPHippocampus(batch_size=args.envs, device=device, vsp_dim=vc.vsp_dim, seed=args.seed + 3)
     hipp.reset_mask()
@@ -122,15 +131,15 @@ def run_warmstart(args: argparse.Namespace) -> None:
     intero = InteroValenceTracker(batch_size=args.envs)
     rng = torch.Generator(device=device).manual_seed(args.seed + 19)
 
-    total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[warmstart_eprop] ZERO-BACKPROP Supervised e-prop + Online PopArt Critic (`R3-3`) | "
+        f"[warmstart_eprop] ZERO-BACKPROP Supervised e-prop + Unbiased PopArt Critic (`v3.2`) | "
         f"device={device} | B={args.envs} K={args.workers} | D_in={d_in} (C_grid={vc.c_grid}, C_fov={vc.c_fov}) | "
-        f"total_frames={args.total_frames:,} | lr={args.lr} | "
-        f"p_teacher={args.p_teacher_start:.2f}->{args.p_teacher_end:.2f} | stage={args.curriculum_stage}",
+        f"total_frames={args.total_frames:,} | lr={args.lr} accum={args.accum_steps} gamma={args.gamma} | "
+        f"p_teacher={args.p_teacher_start:.2f}->{args.p_teacher_end:.2f} (ep_dagger={args.episode_dagger}) | "
+        f"obs_calib={obs_calib_steps} | stage={args.curriculum_stage}",
         flush=True,
     )
 
@@ -149,7 +158,8 @@ def run_warmstart(args: argparse.Namespace) -> None:
     ep_clear_win: deque[float] = deque(maxlen=100)
     ep_key_win: deque[float] = deque(maxlen=100)
     cur_ret = np.zeros(args.envs, dtype=np.float64)
-    loss_acc = 0.0
+    cont_mse_acc = 0.0
+    disc_bce_acc = 0.0
     loss_cnt = 0
     last_crit = {"v_mean": 0.0, "pop_sigma": 1.0, "td_abs": 0.0}
 
@@ -230,7 +240,8 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 damage_signal=dmg_t,
                 prev_td=prev_td * cont_f,
             )
-            r_nov_t = (args.beta_nov * r_nov_raw) * cont_f
+            # Thresholded non-farmable novelty matching RL (`u_lmu[:, 7]` still receives raw `r_nov_raw`!)
+            r_nov_t = (args.beta_nov * (r_nov_raw - 0.35).clamp(min=0.0)) * cont_f
             r_total_t = rew_ext_t + r_nov_t
 
             cur_ret += rew_ext_np + r_nov_t.cpu().numpy()
@@ -263,21 +274,23 @@ def run_warmstart(args: argparse.Namespace) -> None:
             prev_td.copy_(r_total_t + policy.cfg.gamma * v_boot_h - policy.last_value)
             prev_td.mul_(cont_f)
 
-            # 4. Phase 2 (`R3-3`): Online PopArt Critic TD(lambda_V) on step t traces + Supervised e-prop on step t+1!
+            # 4. Phase 2 (`R3-3` / `v3.2`): Online Unbiased PopArt Critic + Supervised e-prop on step t+1!
             if step_i > obs_calib_steps:
                 last_crit = policy.apply_critic_only_td_update(
                     rewards=r_total_t,
                     v_next=v_nxt,
                     dones=done_t,
                     truncs=trunc_t,
+                    fast_popart=(step_i <= obs_calib_steps + 250),
                 )
-                loss_val = policy.apply_supervised_update(
+                policy.apply_supervised_update(
                     target_actions=t_act_nxt,
                     mu_pred=aux_nxt["mu"],
                     disc_probs=aux_nxt["disc_probs"],
                     lr_scale=lr_scale,
                 )
-                loss_acc += loss_val
+                cont_mse_acc += policy.last_sup_cont_mse
+                disc_bce_acc += policy.last_sup_disc_bce
                 loss_cnt += 1
 
             # 5. Clear slow traces for finished episodes, then commit step t+1 slow Critic traces!
@@ -291,19 +304,21 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 now = time.perf_counter()
                 dt = max(now - t_log, 1e-6)
                 pfps = frames_since_log / dt
-                mean_loss = loss_acc / max(loss_cnt, 1)
+                mean_mse = cont_mse_acc / max(loss_cnt, 1)
+                mean_bce = disc_bce_acc / max(loss_cnt, 1)
                 m_ret = float(np.mean(ep_ret_win)) if ep_ret_win else 0.0
                 m_kill = float(np.mean(ep_kill_win)) if ep_kill_win else 0.0
                 m_clr = float(np.mean(ep_clear_win)) * 100.0 if ep_clear_win else 0.0
                 m_key = float(np.mean(ep_key_win)) if ep_key_win else 0.0
                 print(
                     f"[WS {step_i * args.envs:>8,}/{args.total_frames:,}] {pfps:5.0f} pFPS ({pfps*FRAME_SKIP:5.0f} tFPS) | "
-                    f"loss={mean_loss:.4f} p_teach={p_teach:.2f} Hz={policy.last_mean_hz:4.1f} | "
+                    f"mse={mean_mse:.4f} bce={mean_bce:.4f} p_teach={p_teach:.2f} Hz={policy.last_mean_hz:4.1f} | "
                     f"V={last_crit['v_mean']:+5.2f} popS={last_crit['pop_sigma']:4.2f} td={last_crit['td_abs']:4.2f} | "
                     f"mix_ep: ret={m_ret:+6.2f} kills={m_kill:4.2f} clr={m_clr:4.1f}% keys={m_key:.2f}",
                     flush=True,
                 )
-                loss_acc = 0.0
+                cont_mse_acc = 0.0
+                disc_bce_acc = 0.0
                 loss_cnt = 0
                 frames_since_log = 0
                 t_log = now
@@ -345,9 +360,11 @@ def main() -> None:
     p.add_argument("--total-frames", type=int, default=1_000_000)
     p.add_argument("--lr", type=float, default=1.2e-3)
     p.add_argument("--lr-hidden-mult", type=float, default=0.5)
-    p.add_argument("--beta-nov", type=float, default=0.001)
+    p.add_argument("--accum-steps", type=int, default=4)
+    p.add_argument("--gamma", type=float, default=0.995)
+    p.add_argument("--beta-nov", type=float, default=0.005)
     p.add_argument("--p-teacher-start", type=float, default=0.85)
-    p.add_argument("--p-teacher-end", type=float, default=0.35)
+    p.add_argument("--p-teacher-end", type=float, default=0.40)
     p.add_argument("--mid-spawn-prob", type=float, default=0.0)
     p.add_argument("--curriculum-stage", type=int, default=3)
     p.add_argument("--single-map", type=str, default=None, help="Single DOOM1 map (e.g. e1m1 for Gate 4.4)")

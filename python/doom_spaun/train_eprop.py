@@ -96,8 +96,8 @@ def _assemble_policy_obs(
 
 def _default_beta_nov(mode: str, scenario: str) -> float:
     if mode == "multimap":
-        # Strictly bounded below |r_living| = 0.002 so novelty farming can NEVER exceed level-clear value!
-        return 0.001
+        # Thresholded novelty `0.005 * (r_nov_raw - 0.35).clamp(min=0)`: strictly <= +0.00325 < |r_living|=0.0035!
+        return 0.005
     sc = scenario.lower()
     if sc == "my_way_home":
         return 0.03
@@ -378,10 +378,13 @@ def train_eprop(args: argparse.Namespace) -> None:
         n_lif=args.n_lif,
         n_alif=args.n_alif,
         k_substeps=args.k_substeps,
+        beta_a=0.10,
         gamma=args.gamma,
         lambda_pi=args.lambda_pi,
         lambda_v=args.lambda_v,
         lr=args.lr,
+        lr_w_crit=args.lr_w_crit,
+        lr_b_crit=args.lr_b_crit,
         critic_coef=args.critic_coef,
         entropy_coef=args.entropy_coef,
         reg_rate_coef=args.reg_rate_coef,
@@ -393,6 +396,8 @@ def train_eprop(args: argparse.Namespace) -> None:
         init_log_std=args.init_log_std,
         accum_steps=args.accum_steps,
         lr_hidden_mult=args.lr_hidden_mult,
+        d_wide=vc.wide_grid_dim,
+        d_fov=vc.fovea_dim,
         use_random_feedback=args.random_feedback,
         seed=args.seed,
     )
@@ -403,8 +408,8 @@ def train_eprop(args: argparse.Namespace) -> None:
         assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
         # Warm-started policies already know discrete actions: never push idle weapon_switch UP to 0.025!
         cfg_pol.p_floor_init = (0.015, 0.015, 0.0015)
-        # Override training hyperparameters cleanly while preserving loaded weights!
-        policy.cfg = cfg_pol
+        # Override training hyperparameters cleanly & rebuild pathway column LR multipliers!
+        policy.set_config(cfg_pol)
         policy.log_std.fill_(float(args.init_log_std))
         policy.set_p_floor(cfg_pol.p_floor_init)
     else:
@@ -421,27 +426,32 @@ def train_eprop(args: argparse.Namespace) -> None:
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     best_path = out_path.with_name(out_path.stem + "_best" + out_path.suffix)
+    snap75_path = out_path.with_name(out_path.stem + "_75pct" + out_path.suffix)
 
     # Phase 4.3: default 64,000-frame Critic warmup whenever --init-weights is provided!
     c_warmup = args.critic_warmup_frames
     if c_warmup is None:
         c_warmup = 64_000 if args.init_weights else 0
     cur_stage: Optional[int] = args.curriculum_stage
+    use_bc_anchor = (args.mode == "multimap" and float(args.bc_anchor_coef) > 0.0)
 
     print(
         f"[train_eprop] mode={args.mode} scenario={args.single_map or args.scenario} | device={device} | "
         f"B={args.envs} K={args.workers} | D_in={d_in} (C_grid={vc.c_grid}, C_fov={vc.c_fov}) | "
-        f"N_rec={policy.n_rec} ({policy.n_lif} LIF + {policy.n_alif} ALIF) K_sub={policy.k_sub} | "
-        f"total_frames={args.total_frames:,} | warmup={c_warmup:,} | stage={cur_stage} (auto={args.auto_curriculum}) | "
-        f"lr={args.lr} ent={args.entropy_coef} beta_nov={beta_nov}",
+        f"N_rec={policy.n_rec} ({policy.n_lif} LIF + {policy.n_alif} ALIF, beta_a={policy.beta_alif:.2f}) K_sub={policy.k_sub} | "
+        f"total_frames={args.total_frames:,} | warmup={c_warmup:,} stage_warmup={args.stage_warmup_frames:,} | "
+        f"stage={cur_stage} (auto={args.auto_curriculum}) | gamma={args.gamma} lpi={args.lambda_pi} lv={args.lambda_v} | "
+        f"lr={args.lr} ent={args.entropy_coef} beta_nov={beta_nov} bc={args.bc_anchor_coef}",
         flush=True,
     )
 
     total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
     warmup_steps = c_warmup // max(args.envs, 1)
-    obs_calib_steps = 0 if args.init_weights else min(60, max(25, total_steps // 25))
+    obs_calib_steps = 0 if args.init_weights else min(150, max(30, total_steps // 20))
     # Jointly warm up Critic & PopArt during initial obs calibration so Actor never sees uncalibrated V=0!
     warmup_steps = max(warmup_steps, obs_calib_steps)
+    stage_warmup_until_step = 0
+    saved_75pct = False
 
     vec_cfg = VecEnvConfig(
         num_envs=args.envs,
@@ -449,6 +459,7 @@ def train_eprop(args: argparse.Namespace) -> None:
         maps=train_maps,
         seed=args.seed,
         use_smooth_cmd=not args.no_smooth_cmd,
+        compute_teacher_actions=use_bc_anchor,
         curriculum_stage=cur_stage,
     )
 
@@ -465,6 +476,7 @@ def train_eprop(args: argparse.Namespace) -> None:
     wpn_hist = np.zeros(8, dtype=np.int64)
     history: list[dict[str, object]] = []
     best_score = -1e18
+    best_eval_score = -1e18
 
     prev_act = torch.zeros((args.envs, N_TOTAL_ACTIONS), device=device)
     prev_rew = torch.zeros((args.envs,), device=device)
@@ -496,6 +508,11 @@ def train_eprop(args: argparse.Namespace) -> None:
         for step_i in range(1, total_steps + 1):
             act_np = act_t.cpu().numpy()
             obs_rgb, obs_subtic, obs_ego, rew_ext_np, done_np, trunc_np, info_np, rparts_np = pool.step(act_np)
+            t_act_nxt = (
+                torch.from_numpy(pool.teacher_actions.copy()).to(device)
+                if (use_bc_anchor and pool.teacher_actions is not None)
+                else None
+            )
 
             reset_np = (done_np > 0) | (trunc_np > 0)
             reset_t = torch.from_numpy(reset_np).to(device)
@@ -526,7 +543,11 @@ def train_eprop(args: argparse.Namespace) -> None:
                 damage_signal=dmg_t,
                 prev_td=prev_td * cont_f,
             )
-            r_nov_t = (beta_nov * r_nov_raw) * cont_f
+            if args.mode == "multimap":
+                # Non-farmable thresholded novelty: <= +0.00325 < |r_living|=0.0035, 0.0 on Room-1 pacing!
+                r_nov_t = (beta_nov * (r_nov_raw - 0.35).clamp(min=0.0)) * cont_f
+            else:
+                r_nov_t = (beta_nov * r_nov_raw) * cont_f
             r_total_t = rew_ext_t + r_nov_t
 
             # 4. Track episodic & component telemetry
@@ -572,13 +593,22 @@ def train_eprop(args: argparse.Namespace) -> None:
                 cfg_pol.p_floor_final[2] + (cfg_pol.p_floor_init[2] - cfg_pol.p_floor_final[2]) * cos_w,
             )
             policy.set_p_floor(pf_cur)
-            act_nxt, v_nxt, _ = policy.forward_step(
+            act_nxt, v_nxt, aux_nxt = policy.forward_step(
                 x_nxt, deterministic=False, update_traces=True, commit_slow=False, rng=rng
             )
 
             # 7. Phase 2 of online TD(lambda): broadcast step `t` dopamine TD update using step `t` traces!
             lr_scale = cos_w * 0.92 + 0.08 if args.cosine_lr else 1.0
-            freeze_actor = step_i <= warmup_steps
+            freeze_actor = (step_i <= warmup_steps) or (step_i <= stage_warmup_until_step)
+            # Annealed DAPG teacher anchor (`R4-4`): linearly decays `coef -> 0.0` at 75% of frames (final 25% = 100% pure RL!)
+            if use_bc_anchor and frac < 0.75:
+                cur_bc = float(args.bc_anchor_coef) * (1.0 - frac / 0.75)
+            else:
+                cur_bc = 0.0
+                if use_bc_anchor and not saved_75pct and frac >= 0.75:
+                    policy.save_dsepr001(snap75_path, c_grid=vc.c_grid)
+                    saved_75pct = True
+                    print(f"  >>> [BC Anchor -> 0.0] Saved 75% snapshot -> {snap75_path} (final 25% = pure RL!)", flush=True)
 
             # Compute unnormalized TD error for next step's positive-only M_salient beacon
             v_boot_hipp = torch.where(
@@ -596,6 +626,10 @@ def train_eprop(args: argparse.Namespace) -> None:
                 truncs=trunc_t,
                 freeze_actor=freeze_actor,
                 lr_scale=lr_scale,
+                bc_anchor_coef=cur_bc,
+                bc_target_actions=t_act_nxt,
+                bc_mu_pred=aux_nxt["mu"],
+                bc_disc_probs=aux_nxt["disc_probs"],
             )
 
             # 8. Clear slow traces for finished episodes, then commit step `t+1`'s traces!
@@ -627,37 +661,51 @@ def train_eprop(args: argparse.Namespace) -> None:
                     f"W{i}:{100.0 * wpn_hist[i] / wpn_tot:.0f}%" for i in range(1, 8) if wpn_hist[i] > 0
                 )
                 stage_str = f"S{cur_stage} " if cur_stage is not None else ""
+                gv_ratio = td_stats["g_v_hid"] / max(td_stats["g_pi_hid"], 1e-6)
+                bc_tag = f" bc={cur_bc:.3f}" if use_bc_anchor else ""
+                frz_tag = " [CRIT-WARM]" if freeze_actor else ""
                 print(
                     f"[{stage_str}{frames_done:>9,}/{args.total_frames:,}] {pol_fps:5.0f} pFPS ({tic_fps:5.0f} tFPS) | "
                     f"ret={m_ret:+6.2f} (ext={m_ext:+6.2f}) | kills={m_kill:4.2f} clr={m_clr:4.1f}% "
                     f"keys={m_key:.2f} len={m_len:4.0f} | "
                     f"V={td_stats['v_mean']:+5.2f} popS={td_stats['pop_sigma']:4.2f} "
-                    f"td={td_stats['td_abs']:4.2f} Hz={td_stats['mean_hz']:4.1f} std={td_stats['std_mean']:.2f} | "
+                    f"td={td_stats['td_abs']:4.2f} gV/Pi={gv_ratio:4.2f} Hz={td_stats['mean_hz']:4.1f} std={td_stats['std_mean']:.2f}{bc_tag}{frz_tag} | "
                     f"r=[nov:{rp_step[0]:+.3f} cmb:{rp_step[1]:+.3f} srv:{rp_step[2]:+.3f} "
                     f"pck:{rp_step[3]:+.3f} key:{rp_step[4]:+.3f} ex:{rp_step[5]:+.3f}] | {wpn_str}",
                     flush=True,
                 )
-                # Phase 4.4 automatic geodesic reverse-curriculum progression (0 -> 1 -> 2 -> 3 at >= 60% clear!)
+                # Phase 4.4 / v3.2 automatic geodesic reverse-curriculum progression (0 -> 1 -> 2 -> 3)
+                # Strictly guarded against premature promotion & triggers 48k-frame Critic re-warmup (`R4-3`)!
                 if (
                     args.auto_curriculum
                     and cur_stage is not None
                     and cur_stage < 3
-                    and step_i > warmup_steps
+                    and not freeze_actor
                     and (frames_done - stage_start_frames) >= args.min_stage_frames
                 ):
                     st_clr = float(np.mean(stage_clear_win)) if len(stage_clear_win) >= 24 else 0.0
-                    # Also advance if max_stage_frames budget exceeded so training always reaches full Stage 3!
                     max_st_f = args.max_stage_frames
-                    if st_clr >= args.stage_advance_clear or (max_st_f > 0 and (frames_done - stage_start_frames) >= max_st_f):
+                    if st_clr >= args.stage_advance_clear or (
+                        max_st_f > 0 and (frames_done - stage_start_frames) >= max_st_f and st_clr >= 0.45
+                    ):
                         old_s = cur_stage
                         cur_stage += 1
                         pool.set_curriculum_stage(cur_stage)
                         stage_clear_win.clear()
+                        ep_ret_win.clear()
+                        ep_ext_win.clear()
+                        ep_clear_win.clear()
+                        ep_kill_win.clear()
+                        ep_key_win.clear()
+                        ep_len_win.clear()
                         stage_start_frames = frames_done
                         best_score = -1e18
+                        if args.stage_warmup_frames > 0:
+                            sw_steps = max(args.stage_warmup_frames // max(args.envs, 1), 500)
+                            stage_warmup_until_step = step_i + sw_steps
                         print(
                             f"  >>> [Curriculum Advance] Stage {old_s} -> Stage {cur_stage} at {frames_done:,} frames "
-                            f"(rolling clear={st_clr*100:.1f}%)",
+                            f"(rolling clear={st_clr*100:.1f}%, Critic re-warmup={args.stage_warmup_frames:,}f)",
                             flush=True,
                         )
                 history.append(
@@ -673,9 +721,10 @@ def train_eprop(args: argparse.Namespace) -> None:
                         "mean_hz": round(td_stats["mean_hz"], 2),
                         "pop_sigma": round(td_stats["pop_sigma"], 3),
                         "v_mean": round(td_stats["v_mean"], 3),
+                        "g_v_over_pi": round(gv_ratio, 3),
                     }
                 )
-                if n_ep >= 10 and m_ext > best_score:
+                if n_ep >= 10 and (not freeze_actor) and m_ext > best_score:
                     best_score = m_ext
                     policy.save_dsepr001(best_path, c_grid=vc.c_grid)
                 t_log = now
@@ -687,7 +736,7 @@ def train_eprop(args: argparse.Namespace) -> None:
             if args.save_every > 0 and step_i % args.save_every == 0:
                 policy.save_dsepr001(out_path, c_grid=vc.c_grid)
 
-            # Periodic deterministic evaluation (note: pause train workers? No, train workers stay idle while eval runs!)
+            # Periodic deterministic evaluation (separate `best_eval_score` from training `best_score`!)
             if args.eval_every > 0 and step_i % args.eval_every == 0:
                 ev = evaluate_policy(
                     vc, policy, eval_maps, num_episodes=args.eval_episodes,
@@ -695,8 +744,8 @@ def train_eprop(args: argparse.Namespace) -> None:
                     deterministic=not args.stochastic_eval, device=device,
                     seed=args.seed + step_i, label=f"step_{step_i * args.envs}",
                 )
-                if float(ev["mean_return"]) > best_score:
-                    best_score = float(ev["mean_return"])
+                if float(ev["mean_return"]) > best_eval_score:
+                    best_eval_score = float(ev["mean_return"])
                     policy.save_dsepr001(best_path, c_grid=vc.c_grid)
 
     policy.save_dsepr001(out_path, c_grid=vc.c_grid)
@@ -760,6 +809,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--total-frames", type=int, default=200_000)
     p.add_argument("--critic-warmup-frames", type=int, default=None)
+    p.add_argument("--stage-warmup-frames", type=int, default=48_000)
+    p.add_argument("--bc-anchor-coef", type=float, default=0.0, help="Optional annealed DAPG teacher anchor (0.12->0.0 at 75%%)")
     p.add_argument("--mid-spawn-prob", type=float, default=0.35)
     p.add_argument("--curriculum-stage", type=int, default=None, help="Geodesic reverse-curriculum stage 0..3")
     p.add_argument("--auto-curriculum", action="store_true", help="Auto-advance stage 0->1->2->3 at >=60% clear")
@@ -776,11 +827,13 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--n-lif", type=int, default=384)
     p.add_argument("--n-alif", type=int, default=384)
     p.add_argument("--k-substeps", type=int, default=12)
-    p.add_argument("--gamma", type=float, default=0.99)
-    p.add_argument("--lambda-pi", type=float, default=0.92)
+    p.add_argument("--gamma", type=float, default=0.995)
+    p.add_argument("--lambda-pi", type=float, default=0.82)
     p.add_argument("--lambda-v", type=float, default=0.92)
     p.add_argument("--lr", type=float, default=3.0e-4)
-    p.add_argument("--critic-coef", type=float, default=0.50)
+    p.add_argument("--lr-w-crit", type=float, default=3.0e-4)
+    p.add_argument("--lr-b-crit", type=float, default=0.015)
+    p.add_argument("--critic-coef", type=float, default=0.08)
     p.add_argument("--entropy-coef", type=float, default=0.015)
     p.add_argument("--reg-rate-coef", type=float, default=0.08)
     p.add_argument("--target-rate-hz", type=float, default=10.0)

@@ -668,17 +668,18 @@ class _SingleManagedEnv:
                         diff = ((target_ang - cur_ang + 180.0) % 360.0) - 180.0
                         self.game.make_action([0.0, 0.0, 0.0, 0.0, -diff, 0.0, 0.0, 0.0], 1)
 
-                    # `R3-4` Mid-Map Loadout Randomization (strictly Stages 0-2 ONLY, NEVER Stage 3 or eval,
-                    # when distance from map start > 600u; strictly preserves `key_mask = 0`!)
-                    if int(self.curriculum_stage) in (0, 1, 2) and dist_start > 600.0:
+                    # `R3-4` / `R4-4` Mid-Map Loadout Randomization (strictly on warped mid-map spawns
+                    # with dist_start > 600u — NEVER natural spawns or eval; preserves `key_mask = 0`!
+                    # 25% W3 Shotgun, 15% W4 Chaingun, 60% natural W2 Pistol so W2 stays fluent!)
+                    if int(self.curriculum_stage) in (0, 1, 2, 3) and dist_start > 600.0:
                         u_lo = float(self.rng.random())
                         target_wpn = 0
-                        if u_lo < 0.50:
+                        if u_lo < 0.25:
                             self.game.send_game_command("give shotgun")
                             self.game.send_game_command("give shells")
                             self.game.send_game_command("use shotgun")
                             target_wpn = 3
-                        elif u_lo < 0.75:
+                        elif u_lo < 0.40:
                             self.game.send_game_command("give chaingun")
                             self.game.send_game_command("give clipbox")
                             self.game.send_game_command("use chaingun")
@@ -750,7 +751,8 @@ class _SingleManagedEnv:
             if teacher_slot is not None:
                 owned_wpns = np.array([float(st.game_variables[i]) for i in range(14, 21)], dtype=np.float32)
                 teacher_slot[:] = self.offline_teacher.compute_action(
-                    st, x, y, ang, hp, sel_wpn, ammo_pools, owned_wpns, self.acquired_key_mask
+                    st, x, y, ang, hp, sel_wpn, ammo_pools, owned_wpns, self.acquired_key_mask,
+                    prev_exec_act=None, supervisor_mode=True,
                 )
 
     def step(
@@ -951,7 +953,7 @@ class _SingleManagedEnv:
                 if d_hits == 0
                 else 0.0
             )
-            r_liv_waste = -0.002 + r_miss_attack + r_ammo_waste + r_wpn_cost + r_use_cost + r_turn_effort
+            r_liv_waste = -0.0035 + r_miss_attack + r_ammo_waste + r_wpn_cost + r_use_cost + r_turn_effort
 
             reward_parts_slot[0] = r_combat
             reward_parts_slot[1] = r_surv
@@ -998,7 +1000,8 @@ class _SingleManagedEnv:
         if teacher_slot is not None and self.offline_teacher is not None and last_st is not None:
             owned_wpns = np.array([float(last_st.game_variables[i]) for i in range(14, 21)], dtype=np.float32)
             teacher_slot[:] = self.offline_teacher.compute_action(
-                last_st, _x, _y, _ang, hp, sel_wpn, ammo_pools, owned_wpns, self.acquired_key_mask
+                last_st, _x, _y, _ang, hp, sel_wpn, ammo_pools, owned_wpns, self.acquired_key_mask,
+                prev_exec_act=act, supervisor_mode=True,
             )
         return reward, False, False
 

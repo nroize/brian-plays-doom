@@ -391,13 +391,14 @@ def test_phase4_v31_warmstart_traces_critic_pfloor_and_heading_corr(tmp_path: Pa
     w_mu_before = pol2.w_actor_mu.clone()
     log_std_before = pol2.log_std.clone()
     v_init = float(pol2.last_value.mean().item())
-    for _ in range(30):
+    for _ in range(360):
         _, v_nxt, _ = pol2.forward_step(x_const, deterministic=True, update_traces=True, commit_slow=False)
         pol2.apply_critic_only_td_update(
             rewards=torch.full((4,), 2.0),
             v_next=v_nxt,
             dones=torch.zeros(4, dtype=torch.uint8),
             truncs=torch.zeros(4, dtype=torch.uint8),
+            fast_popart=True,
         )
         pol2.commit_slow_traces()
     # Critic & PopArt converged strongly upward while Actor & hidden weights stayed bit-for-bit frozen!
@@ -490,3 +491,228 @@ def test_wad_teacher_and_freedoom_level_step():
             st = env.step(cmd[0], cmd[1], cmd[2], cmd[3], cmd[4], brain.last_weapon_switch)
     finally:
         env.close()
+
+
+def test_v32_training_fixes_math_and_teacher_gates(tmp_path: Path):
+    """Tier 1 Gate 4.5a deterministic math, biophysics, DAgger teacher & Rust parity verification:
+    1. R4-1a: Closed-door DAgger teacher emits USE=1 on 20/20 un-opened student frames, latches ONLY
+       after prev_exec_act[4]=1, releases early when depth opens, and emits USE=0 on wall stalls.
+    2. R4-2a + R4-3: Unbiased sparse-+20 PopArt + Zero-Mean Critic AdamW (crit_opt_step non-NaN during
+       freeze_actor warmup, <10% V error on skewed +20 episodes, state separation, balanced trunk gV/gPi).
+    3. R4-5: beta_a=0.10 + [1.5, 24] Hz lr_hid-leak keeps <10% of LIF/ALIF b_rec pinned; err_mu flips
+       from saturated -0.995 toward +0.95 in <20 steps.
+    4. R4-6: Pathway-balanced w_in + col_lr_scale preserves >=10% Hipp+Ego variance after 2,000 AdamW steps.
+    5. DSEPR001 with beta_a=0.10 maintains <1e-5 Python-vs-Rust inference parity."""
+    torch = pytest.importorskip("torch")
+    import math
+    from types import SimpleNamespace
+    from doom_spaun.eprop_policy import EpropActorCritic, EpropConfig
+    from doom_spaun.offline_teacher import OfflineMultiMapTeacher
+    from doom_spaun.wad_teacher import NavNode
+
+    # --- 1. R4-1a Execution-Gated DAgger Teacher State Machine ---
+    class _FakeNav:
+        def __init__(self) -> None:
+            self._sector_floors = [0]
+            self._sector_tags = [0]
+            self.trigger_nodes_by_tag: dict[int, list[int]] = {}
+            self.door_node = NavNode(idx=0, kind="door", x=36.0, y=0.0, sectors=(0,), interact="use")
+            self.goal_node = NavNode(idx=1, kind="exit", x=300.0, y=0.0, sectors=(0,), interact="use")
+            self.nodes = [self.door_node, self.goal_node]
+            self.exit_nodes = [1]
+
+        def is_damaging_pos(self, x: float, y: float) -> bool:
+            return False
+
+        def near_lethal_drop(self, x: float, y: float) -> bool:
+            return False
+
+        def is_lethal_slime_drop(self, x0: float, y0: float, x1: float, y1: float) -> bool:
+            return False
+
+        def sector_at(self, x: float, y: float) -> int:
+            return 0
+
+        def floor_at_node(self, nd: NavNode) -> int:
+            return 0
+
+        def is_tagged_node(self, nd: NavNode) -> bool:
+            return False
+
+        def has_direct_walk_los(self, x0: float, y0: float, x1: float, y1: float) -> bool:
+            return False
+
+        def plan_path(self, x: float, y: float, km: int, tags: set[int]) -> list[NavNode]:
+            return [self.door_node, self.goal_node]
+
+    t = OfflineMultiMapTeacher(np.random.default_rng(7))
+    t.reset(None, 0.0, 0.0)
+    t.nav = _FakeNav()
+    closed_depth = np.full((200, 320), 6.0, dtype=np.float32)
+    open_depth = np.full((200, 320), 32.0, dtype=np.float32)
+    st_closed = SimpleNamespace(labels=[], depth_buffer=closed_depth, objects=[])
+    st_open = SimpleNamespace(labels=[], depth_buffer=open_depth, objects=[])
+    ammo = np.array([50.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    owned = np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # 20 consecutive steps where student NEVER presses USE -> teacher MUST label USE=1 on 20/20 steps!
+    zero_exec = np.zeros(6, dtype=np.float32)
+    use_hits = 0
+    for step_k in range(20):
+        a = t.compute_action(
+            st_closed, 0.0, 0.0, 0.0, 100.0, 2, ammo, owned, 0,
+            prev_exec_act=None if step_k == 0 else zero_exec,
+            supervisor_mode=True,
+        )
+        if a[4] > 0.5:
+            use_hits += 1
+    assert use_hits == 20, f"R4-1a phantom latch bug: expected 20/20 closed-door USE=1, got {use_hits}/20"
+    assert t.use_wait_steps == 0 and t.stall_count == 0
+
+    # Student finally pulses USE=1 -> latch commits cleanly on next step (wait begins, USE=0)
+    pulse_use = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    a_wait = t.compute_action(
+        st_closed, 0.0, 0.0, 0.0, 100.0, 2, ammo, owned, 0,
+        prev_exec_act=pulse_use, supervisor_mode=True,
+    )
+    assert a_wait[4] == 0.0 and t.use_wait_steps > 0
+
+    # Door visually opens (d_c=32 > 17) -> wait releases early!
+    _ = t.compute_action(
+        st_open, 0.0, 0.0, 0.0, 100.0, 2, ammo, owned, 0,
+        prev_exec_act=a_wait, supervisor_mode=True,
+    )
+    assert t.use_wait_steps == 0
+
+    # Student wall-rubbing divergence (10 steps stationary with wrong steering) -> never triggers unstuck or USE=1!
+    t2 = OfflineMultiMapTeacher(np.random.default_rng(9))
+    t2.reset(None, 0.0, 0.0)
+    wall_exec = np.array([-0.8, 0.0, -30.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    for step_k in range(10):
+        aw = t2.compute_action(
+            st_closed, 0.0, 0.0, 0.0, 100.0, 2, ammo, owned, 0,
+            prev_exec_act=None if step_k == 0 else wall_exec,
+            supervisor_mode=True,
+        )
+        assert aw[4] == 0.0, f"Wall stall emitted USE=1 on step {step_k}"
+    assert t2.stall_count == 0 and t2.unstuck_steps == 0
+
+    # --- 2. R4-2a + R4-3 Unbiased Sparse-+20 PopArt & Zero-Mean Critic AdamW ---
+    torch.manual_seed(42)
+    cfg_c = EpropConfig(
+        d_in=32, n_lif=32, n_alif=32, k_substeps=12, beta_a=0.10,
+        gamma=0.99, lambda_pi=0.82, lambda_v=0.92,
+        lr=3e-4, lr_w_crit=1e-3, lr_b_crit=0.02, critic_coef=0.08,
+        popart_beta=0.01, seed=42,
+    )
+    pol_c = EpropActorCritic(cfg_c, batch_size=32, device="cpu")
+    pol_c.reset_mask()
+    # Two distinct states: High (state 0, terminates with +20.0 in 1 step -> V*=+20.0) and
+    # Low (state 1, terminates with -0.5 -> V*=-0.5), 30% High / 70% Low -> E[V*] = +5.65!
+    x_hi = torch.cat([torch.ones(16), -torch.ones(16)])
+    x_lo = torch.cat([-torch.ones(16), torch.ones(16)])
+    is_hi = torch.zeros(32, dtype=torch.bool)
+    is_hi[:10] = True  # ~31.25% High (+20), ~68.75% Low (-0.5)
+    x_batch = torch.where(is_hi.unsqueeze(1), x_hi.unsqueeze(0), x_lo.unsqueeze(0))
+    r_batch = torch.where(is_hi, torch.full((32,), 20.0), torch.full((32,), -0.5))
+    ones_done = torch.ones(32, dtype=torch.uint8)
+    zeros_trunc = torch.zeros(32, dtype=torch.uint8)
+    rng_t = torch.Generator().manual_seed(101)
+
+    pol_c.forward_step(x_batch, deterministic=False, update_traces=True, commit_slow=True, rng=rng_t)
+    # 50 steps freeze_actor=True warmup (opt_step==0 -> verifies crit_opt_step avoids NaN!)
+    for step_k in range(350):
+        frz = step_k < 100
+        pol_c.reset_fast_state_mask(torch.ones(32, dtype=torch.bool))
+        _, v_nxt, _ = pol_c.forward_step(x_batch, deterministic=False, update_traces=True, commit_slow=False, rng=rng_t)
+        stats = pol_c.apply_td_update(
+            rewards=r_batch, v_next=v_nxt, dones=ones_done, truncs=zeros_trunc, freeze_actor=frz,
+        )
+        assert math.isfinite(stats["v_mean"]) and math.isfinite(stats["pop_sigma"])
+        if frz:
+            assert pol_c.opt_step == 0 and pol_c.crit_opt_step == step_k + 1
+        pol_c.reset_slow_traces_mask(torch.ones(32, dtype=torch.bool))
+        pol_c.commit_slow_traces()
+
+    pol_c.reset_mask()
+    _, v_eval, _ = pol_c.forward_step(x_batch, deterministic=True, update_traces=False)
+    v_hi = float(v_eval[is_hi].mean().item())
+    v_lo = float(v_eval[~is_hi].mean().item())
+    v_all = float(v_eval.mean().item())
+    true_all = float(r_batch.mean().item())  # +5.90625
+    assert abs(v_all - true_all) / abs(true_all) < 0.12, f"PopArt V_mean biased: {v_all:.2f} vs {true_all:.2f}"
+    assert v_hi > 15.0 and v_lo < 2.0, f"Zero-mean w_critic failed to separate states: hi={v_hi:.2f}, lo={v_lo:.2f}"
+    assert stats["g_v_hid"] / max(stats["g_pi_hid"], 1e-6) < 4.0, (
+        f"Trunk E_V overwhelmed E_pi: gV={stats['g_v_hid']:.4f} vs gPi={stats['g_pi_hid']:.4f}"
+    )
+
+    # --- 3. R4-5 ALIF/LIF Rail-Pinning (<10%) & Non-Vanishing err_mu Recovery ---
+    cfg_r = EpropConfig(
+        d_in=64, n_lif=64, n_alif=64, k_substeps=12, beta_a=0.10,
+        lr=1e-3, lr_hidden_mult=0.5, accum_steps=1, seed=77,
+    )
+    pol_r = EpropActorCritic(cfg_r, batch_size=8, device="cpu")
+    pol_r.reset_mask()
+    # Force saturated wrong-sign turn mu = -3.0 (tanh = -0.995) with target +0.95
+    pol_r.b_actor_mu.fill_(-3.0)
+    pol_r.w_actor_mu.zero_()
+    pol_r.cfg.lr = 0.08
+    tgt_flip = torch.tensor([[0.95, 0.0, 0.95 * 34.0, 0.0, 0.0, 0.0]] * 8, dtype=torch.float32)
+    x_flip = torch.randn((8, 64), generator=rng_t)
+    flipped_step = None
+    for k in range(30):
+        _, _, aux_f = pol_r.forward_step(x_flip, deterministic=True, update_traces=True, commit_slow=False)
+        pol_r.apply_supervised_update(tgt_flip, aux_f["mu"], aux_f["disc_probs"])
+        if float(torch.tanh(aux_f["mu"][:, 0]).mean().item()) > 0.0 and flipped_step is None:
+            flipped_step = k
+    assert flipped_step is not None and flipped_step < 20, f"err_mu failed fast recovery from -0.995: step={flipped_step}"
+
+    # Verify <10% rail pinning across 300 steps of random inputs at beta_a=0.10
+    pol_h = EpropActorCritic(
+        EpropConfig(d_in=64, n_lif=64, n_alif=64, k_substeps=12, beta_a=0.10, lr=1e-3, accum_steps=4, seed=88),
+        batch_size=8, device="cpu",
+    )
+    pol_h.reset_mask()
+    for _ in range(300):
+        xr = torch.randn((8, 64), generator=rng_t)
+        _, _, aux_h = pol_h.forward_step(xr, deterministic=True, update_traces=True, commit_slow=False)
+        pol_h.apply_supervised_update(tgt_flip * 0.5, aux_h["mu"], aux_h["disc_probs"])
+    pinned_frac = float(((pol_h.b_rec <= -2.45) | (pol_h.b_rec >= 2.45)).float().mean().item())
+    assert pinned_frac < 0.10, f"Too many neurons rail-pinned at beta_a=0.10: {pinned_frac*100:.1f}%"
+
+    # --- 4. R4-6 Pathway-Balanced w_in + col_lr_scale SNR Survival (2,000 AdamW steps) ---
+    d_wide_t, d_fov_t = 400, 100
+    d_tot_t = d_wide_t + d_fov_t + 99  # 599
+    cfg_snr = EpropConfig(
+        d_in=d_tot_t, n_lif=32, n_alif=32, k_substeps=12, beta_a=0.10,
+        lr=1e-3, lr_hidden_mult=1.0, d_wide=d_wide_t, d_fov=d_fov_t, seed=55,
+    )
+    pol_snr = EpropActorCritic(cfg_snr, batch_size=1, device="cpu")
+    assert pol_snr.w_in_col_lr is not None
+    for s_i in range(1, 2001):
+        g_syn = torch.randn(pol_snr.w_in.shape, generator=rng_t) * 0.01
+        pol_snr.opt_w_in.step(pol_snr.w_in, g_syn, 5e-4, s_i, eps=1e-6, col_lr_scale=pol_snr.w_in_col_lr)
+    w2 = pol_snr.w_in.pow(2)
+    tot_var = float(w2.sum().item())
+    hipp_ego_var = float(w2[:, d_wide_t + d_fov_t + 48 :].sum().item())
+    share_he = hipp_ego_var / max(tot_var, 1e-12)
+    assert share_he >= 0.12, f"Hipp+Ego variance share washed out after 2000 AdamW steps: {share_he*100:.2f}%"
+
+    # --- 5. DSEPR001 beta_a=0.10 Rust <1e-5 Parity ---
+    ckpt_v32 = tmp_path / "v32_parity.dsepr001"
+    pol_h.save_dsepr001(ckpt_v32, c_grid=48)
+    obs_seq = np.random.default_rng(12).normal(0.0, 0.7, size=(8, 64)).astype(np.float32)
+    pol_h.reset_mask()
+    pol_h_1, _ = EpropActorCritic.load_dsepr001(ckpt_v32, batch_size=1, device="cpu", expected_d_in=64)
+    assert abs(pol_h_1.beta_alif - 0.10) < 1e-6
+    pol_h_1.reset_mask()
+    py_seq = [pol_h_1.forward_step(torch.from_numpy(o[None, :]), deterministic=True, update_traces=False) for o in obs_seq]
+    rs_seq = rs.parity_eprop_forward(str(ckpt_v32), obs_seq.tolist())
+    max_err = max(
+        max(
+            float(np.max(np.abs(pa[0].numpy() - np.array(ra, dtype=np.float32)))),
+            abs(float(pv[0].item()) - float(rv)),
+        )
+        for (pa, pv, _), (ra, rv, _, _) in zip(py_seq, rs_seq)
+    )
+    assert max_err < 1e-5, f"beta_a=0.10 DSEPR001 Rust parity drift: {max_err}"

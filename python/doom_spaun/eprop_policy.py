@@ -138,6 +138,7 @@ class _LocalAdamWSlot:
         beta1: float = 0.9,
         beta2: float = 0.999,
         eps: float = 1e-5,
+        col_lr_scale: Optional[torch.Tensor] = None,
     ) -> None:
         # Note: `grad` here is ascent direction (`+delta_W`), so we ADD the normalized step!
         self.m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
@@ -147,8 +148,12 @@ class _LocalAdamWSlot:
         m_hat = self.m / bc1
         v_hat = self.v / bc2
         if self.weight_decay > 0.0:
+            # Uniform weight decay across all columns (never scaled by col_lr_scale!)
             param.mul_(1.0 - lr * self.weight_decay)
-        param.addcdiv_(m_hat, v_hat.sqrt().add_(eps), value=lr)
+        if col_lr_scale is not None:
+            param.add_((m_hat / v_hat.sqrt().add_(eps)) * col_lr_scale, alpha=lr)
+        else:
+            param.addcdiv_(m_hat, v_hat.sqrt().add_(eps), value=lr)
 
 
 # ---------------------------------------------------------------------------
@@ -165,15 +170,17 @@ class EpropConfig:
     tau_m: float = 0.020
     tau_a_min: float = 0.30
     tau_a_max: float = 5.00
-    beta_a: float = 0.25
+    beta_a: float = 0.10
     v_th: float = 1.0
     tau_out: float = 0.040
     gamma_pd: float = 0.30
-    gamma: float = 0.99
-    lambda_pi: float = 0.92
+    gamma: float = 0.995
+    lambda_pi: float = 0.82
     lambda_v: float = 0.92
     lr: float = 3.0e-4
-    critic_coef: float = 0.50
+    lr_w_crit: float = 3.0e-4
+    lr_b_crit: float = 0.015
+    critic_coef: float = 0.08
     entropy_coef: float = 0.015
     reg_rate_coef: float = 0.08
     target_rate_hz: float = 10.0
@@ -188,6 +195,8 @@ class EpropConfig:
     p_floor_final: tuple[float, float, float] = (0.001, 0.001, 0.0002)
     accum_steps: int = 4
     lr_hidden_mult: float = 0.35
+    d_wide: int = 0
+    d_fov: int = 0
     use_random_feedback: bool = False
     seed: int = 2026
 
@@ -238,6 +247,8 @@ class EpropActorCritic:
         out_scale = 0.45 / math.sqrt(self.n_rec)
 
         self.w_in = torch.randn((self.n_rec, self.d_in), generator=gen, device=self.device) * in_scale
+        self.w_in_col_lr: Optional[torch.Tensor] = None
+        self.rebuild_w_in_col_lr(rescale_init=True)
         self.w_rec = torch.randn((self.n_rec, self.n_rec), generator=gen, device=self.device) * rec_scale
         self.w_rec.fill_diagonal_(0.0)
         # Positive tonic bias so neurons start firing smoothly around ~8-14 Hz (never dead!)
@@ -284,6 +295,7 @@ class EpropActorCritic:
         # Synapse-local AdamW moments (`< 15 MB` total, NO weight decay on biases / log_std / PopArt!)
         wd = cfg.weight_decay
         self.opt_step: int = 0
+        self.crit_opt_step: int = 0
         self.opt_w_in = _LocalAdamWSlot(self.w_in.shape, self.device, weight_decay=wd)
         self.opt_w_rec = _LocalAdamWSlot(self.w_rec.shape, self.device, weight_decay=wd)
         self.opt_b_rec = _LocalAdamWSlot(self.b_rec.shape, self.device, weight_decay=0.0)
@@ -297,6 +309,8 @@ class EpropActorCritic:
 
         # Forward-in-time synaptic consolidation buffers (accumulate K_accum local e-prop steps -> 4x lower variance!)
         self._acc_count: int = 0
+        self.last_sup_cont_mse: float = 0.0
+        self.last_sup_disc_bce: float = 0.0
         self._acc_w_in = torch.zeros_like(self.w_in)
         self._acc_w_rec = torch.zeros_like(self.w_rec)
         self._acc_b_rec = torch.zeros_like(self.b_rec)
@@ -319,6 +333,53 @@ class EpropActorCritic:
             self.w_actor_disc, self.b_actor_disc,
             self.w_critic, self.b_critic,
         ]
+
+    @torch.no_grad()
+    def rebuild_w_in_col_lr(self, rescale_init: bool = False) -> None:
+        """Build per-pathway `w_in` column LR multipliers (`R4-6`) so AdamW preserves balanced
+        membrane variance across `wide_vis / fovea / lmu / hipp / ego+eff` without format changes.
+        Falls back cleanly to `None` (uniform `1.0`) for synthetic small-`d_in` unit tests."""
+        d_wide = int(self.cfg.d_wide)
+        d_fov = int(self.cfg.d_fov)
+        non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1  # 48 + 14 + 30 + 6 + 1 = 99
+        if d_wide <= 0 or (d_wide + d_fov + non_vis) != self.d_in:
+            self.w_in_col_lr = None
+            return
+
+        d_vis = d_wide + d_fov
+        d_lmu = LMU_DIM
+        d_hipp = 14
+        d_ego_eff = 30 + N_TOTAL_ACTIONS + 1  # 37
+        if d_fov > 0:
+            slices = [
+                (0, d_wide, 0.35),
+                (d_wide, d_vis, 0.25),
+                (d_vis, d_vis + d_lmu, 0.12),
+                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.14),
+                (d_vis + d_lmu + d_hipp, self.d_in, 0.14),
+            ]
+        else:
+            slices = [
+                (0, d_wide, 0.60),
+                (d_vis, d_vis + d_lmu, 0.12),
+                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.14),
+                (d_vis + d_lmu + d_hipp, self.d_in, 0.14),
+            ]
+
+        col_scale = torch.ones((1, self.d_in), device=self.device, dtype=torch.float32)
+        for lo, hi, share in slices:
+            width = max(hi - lo, 1)
+            # Ratio `sigma_P / sigma_uniform = sqrt(share / (width / d_in))`
+            col_scale[0, lo:hi] = math.sqrt(share / (float(width) / float(self.d_in)))
+        self.w_in_col_lr = col_scale
+        if rescale_init:
+            self.w_in.mul_(col_scale)
+
+    @torch.no_grad()
+    def set_config(self, cfg: EpropConfig) -> None:
+        """Replace training hyperparameters cleanly after `load_dsepr001` & rebuild `w_in_col_lr`."""
+        self.cfg = cfg
+        self.rebuild_w_in_col_lr(rescale_init=False)
 
     def _alloc_batch_state(self, B: int) -> None:
         dev = self.device
@@ -649,7 +710,9 @@ class EpropActorCritic:
         # Balanced E/I feedback: subtract per-step mean across hidden units so neither Actor nor
         # Critic can push the whole recurrent layer into uniform firing-rate saturation!
         L_pi = L_pi - L_pi.mean(dim=1, keepdim=True)
-        L_V = (w_crit_fb - w_crit_fb.mean()).unsqueeze(0)                     # [1, N_rec]
+        # Fixed L2 norm (`0.25`) zero-mean `L_V` so trunk `E_V` never explodes as `||w_critic||` grows!
+        w_c0 = w_crit_fb - w_crit_fb.mean()
+        L_V = (w_c0 / w_c0.norm().clamp(min=1e-4)).unsqueeze(0) * 0.25        # [1, N_rec]
 
         gl_pi = self.cfg.gamma * self.cfg.lambda_pi
         gl_v = self.cfg.gamma * self.cfg.lambda_v
@@ -669,7 +732,10 @@ class EpropActorCritic:
         self.E_out_disc.mul_(gl_pi).addcmul_(self.pending_g_disc.unsqueeze(2), self.z_filt.unsqueeze(1))
         self.E_out_b_disc.mul_(gl_pi).add_(self.pending_g_disc)
 
-        self.E_out_critic.mul_(gl_v).add_(self.z_filt)
+        # Accumulate centered `z_filt - mean(z_filt)` so zero-mean Critic AdamW sees true per-neuron
+        # covariance instead of positive common-mode DC that `w_critic -= mean` would cancel!
+        z_centered = self.z_filt - self.z_filt.mean(dim=1, keepdim=True)
+        self.E_out_critic.mul_(gl_v).add_(z_centered)
         self.E_out_b_critic.mul_(gl_v).add_(1.0)
         self.last_value.copy_(self.pending_value)
 
@@ -681,6 +747,64 @@ class EpropActorCritic:
         raise NotImplementedError("Use online 1-step delayed update (`apply_td_update`) with next `v_next`!")
 
     @torch.no_grad()
+    def _step_popart_and_critic(
+        self,
+        g_target: torch.Tensor,
+        td_raw: torch.Tensor,
+        fast_popart: bool = False,
+    ) -> torch.Tensor:
+        """Unbiased PopArt update (`R4-2a`, `pop_sigma >= 0.50`, linear `delta_v` in `[-40, +40]`) +
+        zero-mean Critic AdamW (`R4-3`) with dedicated `crit_opt_step`, moment rescaling on BOTH
+        `opt_w_critic` and `opt_b_critic`, and `b_critic` mean-drift compensation."""
+        old_mu = self.pop_mu
+        old_sigma = self.pop_sigma
+        b_pop = max(self.cfg.popart_beta, 0.01) if fast_popart else self.cfg.popart_beta
+        g_mean = float(g_target.mean().item())
+        g_sq_mean = float((g_target * g_target).mean().item())
+        self.pop_mu = (1.0 - b_pop) * self.pop_mu + b_pop * g_mean
+        self.pop_nu = (1.0 - b_pop) * self.pop_nu + b_pop * g_sq_mean
+        self.pop_sigma = math.sqrt(max(self.pop_nu - self.pop_mu * self.pop_mu, 0.25))
+
+        ratio = old_sigma / self.pop_sigma
+        self.w_critic.mul_(ratio)
+        self.b_critic.mul_(ratio).add_((old_mu - self.pop_mu) / self.pop_sigma)
+        # Keep AdamW moments exactly scale-consistent across PopArt sigma rescaling
+        self.opt_w_critic.m.mul_(ratio)
+        self.opt_w_critic.v.mul_(ratio * ratio)
+        self.opt_b_critic.m.mul_(ratio)
+        self.opt_b_critic.v.mul_(ratio * ratio)
+
+        # Unbiased linear normalized TD error on Critic readout (`[-40, +40]`: zero +20 exit clipping!)
+        delta_v = (td_raw / max(self.pop_sigma, 0.50)).clamp(-40.0, 40.0)
+
+        inv_b = 1.0 / float(self.B)
+        g_w_crit = (delta_v.unsqueeze(1) * self.E_out_critic).sum(dim=0) * inv_b
+        g_w_crit = g_w_crit - g_w_crit.mean()
+        g_b_crit = (delta_v * self.E_out_b_critic).sum(dim=0, keepdim=True) * inv_b
+
+        # Mild outlier norm protection without altering linear expectation
+        gwc_norm = float(g_w_crit.norm().item())
+        if gwc_norm > 4.0:
+            g_w_crit.mul_(4.0 / gwc_norm)
+        g_b_crit.clamp_(-15.0, 15.0)
+
+        self.crit_opt_step += 1
+        lr_w = self.cfg.lr_w_crit * (1.5 if fast_popart else 1.0)
+        lr_b = self.cfg.lr_b_crit * (2.0 if fast_popart else 1.0)
+        self.opt_w_critic.step(self.w_critic, g_w_crit, lr_w, self.crit_opt_step, eps=1e-6)
+        self.opt_b_critic.step(self.b_critic, g_b_crit, lr_b, self.crit_opt_step, eps=1e-6)
+
+        # Compensate any residual elementwise Adam mean drift in `w_critic` so `V_hat` stays invariant
+        c_drift = self.w_critic.mean()
+        self.w_critic.sub_(c_drift)
+        self.b_critic.add_(c_drift * self.z_filt.sum(dim=1).mean())
+
+        wc_norm = float(self.w_critic.norm().item())
+        if wc_norm > 4.0:
+            self.w_critic.mul_(4.0 / wc_norm)
+        return delta_v
+
+    @torch.no_grad()
     def apply_td_update(
         self,
         rewards: torch.Tensor,
@@ -689,8 +813,13 @@ class EpropActorCritic:
         truncs: torch.Tensor,
         freeze_actor: bool = False,
         lr_scale: float = 1.0,
+        bc_anchor_coef: float = 0.0,
+        bc_target_actions: Optional[torch.Tensor] = None,
+        bc_mu_pred: Optional[torch.Tensor] = None,
+        bc_disc_probs: Optional[torch.Tensor] = None,
     ) -> dict[str, float]:
-        """Broadcast dopamine TD(lambda) update + PopArt affine rescaling + direct entropy + homeostasis.
+        """Broadcast dopamine TD(lambda) update + unbiased PopArt Critic AdamW + direct entropy +
+        optional zero-BPTT DAPG teacher anchor (`t+1`) + gentle `[1.5, 24] Hz` homeostasis.
 
         MUST be called using step `t`'s cached traces & `self.last_value` alongside `(r_t, V_{t+1}, d_t, tr_t)`
         BEFORE overwriting traces with step `t+1`!
@@ -706,44 +835,23 @@ class EpropActorCritic:
         g_target = rewards + self.cfg.gamma * v_boot
         td_raw = g_target - self.last_value  # Exact unnormalized TD error!
 
-        # 1. Exact PopArt Affine Value Normalization (`R2-1`: preserves V_hat & exact TD(lambda_V)!)
-        #    Update stats only on finite targets; rescale readout BEFORE stepping so V_hat is invariant!
-        old_mu = self.pop_mu
-        old_sigma = self.pop_sigma
-        b_pop = self.cfg.popart_beta
-        g_mean = float(g_target.mean().item())
-        g_sq_mean = float((g_target * g_target).mean().item())
-        self.pop_mu = (1.0 - b_pop) * self.pop_mu + b_pop * g_mean
-        self.pop_nu = (1.0 - b_pop) * self.pop_nu + b_pop * g_sq_mean
-        self.pop_sigma = math.sqrt(max(self.pop_nu - self.pop_mu * self.pop_mu, 1e-2))
+        # 1. Unbiased PopArt + Zero-Mean Critic AdamW (`R4-2a`, `R4-3`)
+        delta_v = self._step_popart_and_critic(g_target, td_raw, fast_popart=freeze_actor)
 
-        ratio = old_sigma / self.pop_sigma
-        self.w_critic.mul_(ratio)
-        self.b_critic.mul_(ratio).add_((old_mu - self.pop_mu) / self.pop_sigma)
-
-        # Smooth biological VTA dopamine saturation (tanh prevents single -100 death spikes
-        # from destabilizing weights while preserving exact linear gradient near zero!)
-        delta_v = 3.0 * torch.tanh(td_raw / (3.0 * max(self.pop_sigma, 0.1)))
-
-        # 2. Uncentered EMA-RMS Actor dopamine scaling (`P1-1`: NEVER subtract batch mean!)
+        # 2. Hierarchy-preserving uncentered EMA-RMS Actor dopamine scaling (`R4-2b`: scale=15, floor=0.50!)
         td_sq = float((td_raw * td_raw).mean().item())
         self.td_rms_sq = (1.0 - self.cfg.td_rms_beta) * self.td_rms_sq + self.cfg.td_rms_beta * td_sq
-        td_rms = math.sqrt(max(self.td_rms_sq, 1e-2))
-        delta_pi = 3.0 * torch.tanh(td_raw / (3.0 * td_rms))
+        td_rms = math.sqrt(max(self.td_rms_sq, 0.25))
+        delta_pi = 15.0 * torch.tanh(td_raw / (15.0 * td_rms))
 
         inv_b = 1.0 / float(self.B)
         c_v = self.cfg.critic_coef
         c_h = self.cfg.entropy_coef
-        c_reg = self.cfg.reg_rate_coef
 
-        # 3. Compute batch-averaged forward `e-prop` ascent updates
-        # Readout Critic
-        g_w_crit = (delta_v.unsqueeze(1) * self.E_out_critic).sum(dim=0) * inv_b
-        g_b_crit = (delta_v * self.E_out_b_critic).sum(dim=0, keepdim=True) * inv_b
-
+        g_pi_hid_norm = 0.0
+        g_v_hid_norm = 0.0
         if freeze_actor:
-            # Strict Critic-only warmup: calibrate PopArt `(pop_mu, pop_sigma)` & `(w_critic, b_critic)`
-            # without disturbing warm-started `(w_in, w_rec, b_rec, w_actor_*, b_actor_*)`!
+            # Strict Critic-only warmup: calibrate PopArt & Critic without touching Actor or hidden weights!
             g_w_mu = torch.zeros_like(self.w_actor_mu)
             g_b_mu = torch.zeros_like(self.b_actor_mu)
             g_log_std = torch.zeros_like(self.log_std)
@@ -773,48 +881,72 @@ class EpropActorCritic:
             w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
             L_ent = self.pending_ent_disc @ w_disc_fb  # [B, N_rec]
 
+            # Decoupled trunk Critic gradient (`R4-2a`): bounded `delta_v_hid` + fixed-norm `L_V` + `c_v=0.08`
+            delta_v_hid = delta_v.clamp(-12.0, 12.0)
             dpi_row = inv_b * delta_pi.unsqueeze(0)
-            dv_row = (c_v * inv_b) * delta_v.unsqueeze(0)
-            g_w_in = (
-                (dpi_row @ self.E_pi_in.view(self.B, -1)).view(self.n_rec, self.d_in)
-                + (dv_row @ self.E_V_in.view(self.B, -1)).view(self.n_rec, self.d_in)
+            dv_row = (c_v * inv_b) * delta_v_hid.unsqueeze(0)
+
+            g_pi_in = (dpi_row @ self.E_pi_in.view(self.B, -1)).view(self.n_rec, self.d_in)
+            g_v_in = (dv_row @ self.E_V_in.view(self.B, -1)).view(self.n_rec, self.d_in)
+            g_pi_rec = (dpi_row @ self.E_pi_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
+            g_v_rec = (dv_row @ self.E_V_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
+
+            g_pi_hid_norm = math.sqrt(
+                max(float((g_pi_in * g_pi_in).sum().item() + (g_pi_rec * g_pi_rec).sum().item()), 1e-12)
             )
-            g_w_rec = (
-                (dpi_row @ self.E_pi_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
-                + (dv_row @ self.E_V_rec.view(self.B, -1)).view(self.n_rec, self.n_rec)
+            g_v_hid_norm = math.sqrt(
+                max(float((g_v_in * g_v_in).sum().item() + (g_v_rec * g_v_rec).sum().item()), 1e-12)
             )
+
+            g_w_in = g_pi_in + g_v_in
+            g_w_rec = g_pi_rec + g_v_rec
             if c_h > 0.0:
                 g_w_in.add_(torch.einsum("bj,bji->ji", L_ent, self.e_bar_in), alpha=c_h * inv_b)
                 g_w_rec.add_(torch.einsum("bj,bji->ji", L_ent, self.e_bar_rec), alpha=c_h * inv_b)
             g_b_rec = (
                 (delta_pi.unsqueeze(1) * self.E_pi_bias).sum(dim=0)
-                + (c_v * delta_v.unsqueeze(1) * self.E_V_bias).sum(dim=0)
+                + (c_v * delta_v_hid.unsqueeze(1) * self.E_V_bias).sum(dim=0)
                 + c_h * (L_ent * self.e_bar_bias).sum(dim=0)
             ) * inv_b
 
-        # 4. Intrinsic Excitability Firing-Rate Homeostasis (`6–16 Hz` deadband on `b_rec` ONLY!
-        #    Biological Turrigiano intrinsic plasticity — NEVER contaminates visual `w_in`/`w_rec`!)
-        f_lo = 6.0 * self.cfg.dt_sub
-        f_hi = 16.0 * self.cfg.dt_sub
-        rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
-        self.b_rec.sub_(rate_excess, alpha=max(c_reg, 0.12)).clamp_(-1.5, 2.0)
+            # Optional annealed zero-BPTT DAPG teacher anchor (`R4-4`, strictly paired with `t+1` state!)
+            if (
+                bc_anchor_coef > 0.0
+                and bc_target_actions is not None
+                and bc_mu_pred is not None
+                and bc_disc_probs is not None
+            ):
+                tgt_cont = torch.stack(
+                    [
+                        bc_target_actions[:, 0].clamp(-0.98, 0.98),
+                        bc_target_actions[:, 1].clamp(-0.98, 0.98),
+                        (bc_target_actions[:, 2] / MAX_TURN_4TIC_DEG).clamp(-0.98, 0.98),
+                    ],
+                    dim=1,
+                )
+                err_mu_bc = tgt_cont - torch.tanh(bc_mu_pred)
+                tgt_disc = bc_target_actions[:, 3:6]
+                # Extra 2x emphasis on interactive door/switch/exit USE frames
+                pos_w_bc = torch.tensor([1.0, 2.0, 2.0], device=self.device, dtype=torch.float32)
+                neg_w_bc = torch.tensor([1.0, 1.0, 1.5], device=self.device, dtype=torch.float32)
+                disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
+                err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
+
+                w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu
+                L_bc = err_mu_bc @ w_mu_fb + err_disc_bc @ w_disc_fb
+                L_bc = L_bc - L_bc.mean(dim=1, keepdim=True)
+
+                g_w_mu.add_(torch.einsum("ba,bj->aj", err_mu_bc, self.z_filt), alpha=bc_anchor_coef * inv_b)
+                g_b_mu.add_(err_mu_bc.mean(dim=0), alpha=bc_anchor_coef)
+                g_w_disc.add_(torch.einsum("ba,bj->aj", err_disc_bc, self.z_filt), alpha=bc_anchor_coef * inv_b)
+                g_b_disc.add_(err_disc_bc.mean(dim=0), alpha=bc_anchor_coef)
+                g_w_in.add_(torch.einsum("bj,bji->ji", L_bc, self.e_bar_in), alpha=bc_anchor_coef * inv_b)
+                g_w_rec.add_(torch.einsum("bj,bji->ji", L_bc, self.e_bar_rec), alpha=bc_anchor_coef * inv_b)
+                g_b_rec.add_((L_bc * self.e_bar_bias).mean(dim=0), alpha=bc_anchor_coef)
+
         g_w_rec.fill_diagonal_(0.0)
 
-        # 5. Contractive NLMS/PopArt SGD step on linear value head EVERY step (exact affine invariance!):
-        #    Separate b_critic & zero-mean w_critic so b_critic locks onto global baseline (-150..+300)
-        #    in ~15 steps while zero-mean w_critic never pushes uniform firing-rate saturation!
-        inner_ez_w = float((self.E_out_critic * self.z_filt).sum(dim=1).abs().mean().item())
-        inner_ez_b = float(self.E_out_b_critic.abs().mean().item())
-        lr_w_crit = 0.10 / max(1.0 + inner_ez_w, 1.0)
-        lr_b_crit = 0.15 / max(1.0 + inner_ez_b, 1.0)
-        self.w_critic.add_(g_w_crit, alpha=lr_w_crit)
-        self.w_critic.sub_(self.w_critic.mean())
-        self.b_critic.add_(g_b_crit, alpha=lr_b_crit)
-        wc_norm = float(self.w_critic.norm().item())
-        if wc_norm > 4.0:
-            self.w_critic.mul_(4.0 / wc_norm)
-
-        # 6. Forward-in-time synaptic consolidation window (`K_accum` steps -> 4x lower Adam variance!)
+        # 3. Forward-in-time synaptic consolidation window (`K_accum` steps -> 4x lower Adam variance!)
         #    Skipped when `freeze_actor=True` so Critic warmup NEVER perturbs warm-started hidden weights!
         total_norm = 0.0
         if not freeze_actor:
@@ -857,17 +989,26 @@ class EpropActorCritic:
             self.opt_step += 1
             lr_out = self.cfg.lr * lr_scale
             lr_hid = lr_out * self.cfg.lr_hidden_mult
-            self.opt_w_in.step(self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6)
+            self.opt_w_in.step(
+                self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
+            )
             self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
             self.w_rec.fill_diagonal_(0.0)
             self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
-            if not freeze_actor:
-                self.opt_w_mu.step(self.w_actor_mu, self._acc_w_mu, lr_out, self.opt_step, eps=1e-6)
-                self.opt_b_mu.step(self.b_actor_mu, self._acc_b_mu, lr_out, self.opt_step, eps=1e-6)
-                self.opt_log_std.step(self.log_std, self._acc_log_std, lr_out * 0.5, self.opt_step, eps=1e-6)
-                self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
-                self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
-                self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
+
+            # Gentle `[1.5, 24.0] Hz` intrinsic excitability homeostasis scaled by `lr_hid` (never `0.12`
+            # and never inside `g_b_rec`, strictly inside `not freeze_actor` so warmup never mutates `b_rec`!)
+            f_lo = 1.5 * self.cfg.dt_sub
+            f_hi = 24.0 * self.cfg.dt_sub
+            rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
+            self.b_rec.sub_(rate_excess, alpha=5.0 * lr_hid).clamp_(-2.5, 2.5)
+
+            self.opt_w_mu.step(self.w_actor_mu, self._acc_w_mu, lr_out, self.opt_step, eps=1e-6)
+            self.opt_b_mu.step(self.b_actor_mu, self._acc_b_mu, lr_out, self.opt_step, eps=1e-6)
+            self.opt_log_std.step(self.log_std, self._acc_log_std, lr_out * 0.5, self.opt_step, eps=1e-6)
+            self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
+            self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
+            self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
 
             self._acc_w_in.zero_()
             self._acc_w_rec.zero_()
@@ -885,6 +1026,8 @@ class EpropActorCritic:
             "pop_sigma": self.pop_sigma,
             "td_rms": td_rms,
             "grad_norm": total_norm,
+            "g_pi_hid": g_pi_hid_norm,
+            "g_v_hid": g_v_hid_norm,
             "mean_hz": self.last_mean_hz,
             "std_mean": float(torch.exp(self.log_std).mean().item()),
         }
@@ -903,11 +1046,11 @@ class EpropActorCritic:
         v_next: torch.Tensor,
         dones: torch.Tensor,
         truncs: torch.Tensor,
+        fast_popart: bool = False,
     ) -> dict[str, float]:
-        """Phase 4.3 (`R3-3`): Pure PopArt + Critic readout TD(lambda_V) update for simultaneous
-        online Critic calibration during supervised warm-start. Touches ONLY `(pop_mu, pop_nu,
-        pop_sigma, td_rms_sq, w_critic, b_critic)` — ZERO mutations to Actor, `w_in`, `w_rec`, `b_rec`,
-        `log_std`, or Adam accumulators!"""
+        """Phase 4.3 (`R3-3`) & v3.2 (`R4-2a`, `R4-3`): Pure unbiased PopArt + Zero-Mean Critic AdamW
+        TD(lambda_V) update for simultaneous online Critic calibration during supervised warm-start.
+        Touches ONLY `(pop_mu, pop_nu, pop_sigma, td_rms_sq, w_critic, b_critic, opt_*_critic)`."""
         done_f = dones.float()
         trunc_f = truncs.float()
         v_boot = torch.where(
@@ -918,37 +1061,9 @@ class EpropActorCritic:
         g_target = rewards + self.cfg.gamma * v_boot
         td_raw = g_target - self.last_value
 
-        old_mu = self.pop_mu
-        old_sigma = self.pop_sigma
-        b_pop = self.cfg.popart_beta
-        g_mean = float(g_target.mean().item())
-        g_sq_mean = float((g_target * g_target).mean().item())
-        self.pop_mu = (1.0 - b_pop) * self.pop_mu + b_pop * g_mean
-        self.pop_nu = (1.0 - b_pop) * self.pop_nu + b_pop * g_sq_mean
-        self.pop_sigma = math.sqrt(max(self.pop_nu - self.pop_mu * self.pop_mu, 1e-2))
-
-        ratio = old_sigma / self.pop_sigma
-        self.w_critic.mul_(ratio)
-        self.b_critic.mul_(ratio).add_((old_mu - self.pop_mu) / self.pop_sigma)
-
-        delta_v = 3.0 * torch.tanh(td_raw / (3.0 * max(self.pop_sigma, 0.1)))
+        self._step_popart_and_critic(g_target, td_raw, fast_popart=fast_popart)
         td_sq = float((td_raw * td_raw).mean().item())
         self.td_rms_sq = (1.0 - self.cfg.td_rms_beta) * self.td_rms_sq + self.cfg.td_rms_beta * td_sq
-
-        inv_b = 1.0 / float(self.B)
-        g_w_crit = (delta_v.unsqueeze(1) * self.E_out_critic).sum(dim=0) * inv_b
-        g_b_crit = (delta_v * self.E_out_b_critic).sum(dim=0, keepdim=True) * inv_b
-
-        inner_ez_w = float((self.E_out_critic * self.z_filt).sum(dim=1).abs().mean().item())
-        inner_ez_b = float(self.E_out_b_critic.abs().mean().item())
-        lr_w_crit = 0.10 / max(1.0 + inner_ez_w, 1.0)
-        lr_b_crit = 0.15 / max(1.0 + inner_ez_b, 1.0)
-        self.w_critic.add_(g_w_crit, alpha=lr_w_crit)
-        self.w_critic.sub_(self.w_critic.mean())
-        self.b_critic.add_(g_b_crit, alpha=lr_b_crit)
-        wc_norm = float(self.w_critic.norm().item())
-        if wc_norm > 4.0:
-            self.w_critic.mul_(4.0 / wc_norm)
 
         return {
             "td_abs": float(td_raw.abs().mean().item()),
@@ -976,13 +1091,12 @@ class EpropActorCritic:
             dim=1,
         )
         pred_cont = torch.tanh(mu_pred)
-        # Local continuous readout error (d/dmu of -0.5*(tanh(mu)-y*)^2 = (y* - tanh(mu))*(1 - tanh^2(mu)))
-        err_mu = (tgt_cont - pred_cont) * (1.0 - pred_cont * pred_cont)
-        # Class-balanced rare-button BCE weighting for `USE` (4x pos) and `weapon_switch` (6x pos / 4x neg):
-        # keeps door/exit USE crisp while driving idle weapon_switch down to near-zero (< 2% W1)!
+        # Canonical-link natural continuous readout error (`R4-5`): drops `(1 - pred_cont^2)` Jacobian killer!
+        err_mu = tgt_cont - pred_cont
+        # Moderated class-balanced rare-button BCE weighting (safe once `R4-1a` removes phantom latches!)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([1.0, 4.0, 6.0], device=self.device, dtype=torch.float32)
-        neg_w = torch.tensor([1.0, 1.0, 4.0], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([1.0, 2.5, 4.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 2.5], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
 
@@ -1001,37 +1115,76 @@ class EpropActorCritic:
         g_b_rec = (L_sup * self.e_bar_bias).mean(dim=0)
         g_w_rec.fill_diagonal_(0.0)
 
-        # Deadband intrinsic excitability homeostasis on `b_rec` ONLY (zero contamination of `w_in`!)
-        f_lo = 6.0 * self.cfg.dt_sub
-        f_hi = 16.0 * self.cfg.dt_sub
-        rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
-        self.b_rec.sub_(rate_excess, alpha=max(self.cfg.reg_rate_coef, 0.12)).clamp_(-1.5, 2.0)
+        # Forward-in-time synaptic consolidation (`accum_steps = 4`, matching `apply_td_update`)
+        self._acc_w_in.add_(g_w_in)
+        self._acc_w_rec.add_(g_w_rec)
+        self._acc_b_rec.add_(g_b_rec)
+        self._acc_w_mu.add_(g_w_mu)
+        self._acc_b_mu.add_(g_b_mu)
+        self._acc_w_disc.add_(g_w_disc)
+        self._acc_b_disc.add_(g_b_disc)
+        self._acc_count += 1
 
-        hid_grads = [g_w_in, g_w_rec, g_b_rec]
-        out_grads = [g_w_mu, g_b_mu, g_w_disc, g_b_disc]
-        hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
-        out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
-        if hid_norm > self.cfg.max_grad_norm:
-            sc_h = self.cfg.max_grad_norm / hid_norm
-            for g in hid_grads:
-                g.mul_(sc_h)
-        if out_norm > self.cfg.max_grad_norm:
-            sc_o = self.cfg.max_grad_norm / out_norm
-            for g in out_grads:
-                g.mul_(sc_o)
+        k_acc = max(1, int(self.cfg.accum_steps))
+        if self._acc_count >= k_acc:
+            inv_acc = 1.0 / float(self._acc_count)
+            self._acc_w_in.mul_(inv_acc)
+            self._acc_w_rec.mul_(inv_acc)
+            self._acc_b_rec.mul_(inv_acc)
+            self._acc_w_mu.mul_(inv_acc)
+            self._acc_b_mu.mul_(inv_acc)
+            self._acc_w_disc.mul_(inv_acc)
+            self._acc_b_disc.mul_(inv_acc)
 
-        self.opt_step += 1
-        lr_out = self.cfg.lr * lr_scale
-        lr_hid = lr_out * self.cfg.lr_hidden_mult
-        self.opt_w_in.step(self.w_in, g_w_in, lr_hid, self.opt_step, eps=1e-6)
-        self.opt_w_rec.step(self.w_rec, g_w_rec, lr_hid, self.opt_step, eps=1e-6)
-        self.w_rec.fill_diagonal_(0.0)
-        self.opt_b_rec.step(self.b_rec, g_b_rec, lr_hid, self.opt_step, eps=1e-6)
-        self.opt_w_mu.step(self.w_actor_mu, g_w_mu, lr_out, self.opt_step, eps=1e-6)
-        self.opt_b_mu.step(self.b_actor_mu, g_b_mu, lr_out, self.opt_step, eps=1e-6)
-        self.opt_w_disc.step(self.w_actor_disc, g_w_disc, lr_out, self.opt_step, eps=1e-6)
-        self.opt_b_disc.step(self.b_actor_disc, g_b_disc, lr_out, self.opt_step, eps=1e-6)
-        return float(((tgt_cont - pred_cont) ** 2).mean().item() + ((target_actions[:, 3:6] - disc_probs) ** 2).mean().item())
+            hid_grads = [self._acc_w_in, self._acc_w_rec, self._acc_b_rec]
+            out_grads = [self._acc_w_mu, self._acc_b_mu, self._acc_w_disc, self._acc_b_disc]
+            hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
+            out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
+            if hid_norm > self.cfg.max_grad_norm:
+                sc_h = self.cfg.max_grad_norm / hid_norm
+                for g in hid_grads:
+                    g.mul_(sc_h)
+            if out_norm > self.cfg.max_grad_norm:
+                sc_o = self.cfg.max_grad_norm / out_norm
+                for g in out_grads:
+                    g.mul_(sc_o)
+
+            self.opt_step += 1
+            lr_out = self.cfg.lr * lr_scale
+            lr_hid = lr_out * self.cfg.lr_hidden_mult
+            self.opt_w_in.step(
+                self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
+            )
+            self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
+            self.w_rec.fill_diagonal_(0.0)
+            self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
+
+            # Gentle `[1.5, 24.0] Hz` homeostasis scaled by `lr_hid` (never rail-pins ALIF!)
+            f_lo = 1.5 * self.cfg.dt_sub
+            f_hi = 24.0 * self.cfg.dt_sub
+            rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
+            self.b_rec.sub_(rate_excess, alpha=5.0 * lr_hid).clamp_(-2.5, 2.5)
+
+            self.opt_w_mu.step(self.w_actor_mu, self._acc_w_mu, lr_out, self.opt_step, eps=1e-6)
+            self.opt_b_mu.step(self.b_actor_mu, self._acc_b_mu, lr_out, self.opt_step, eps=1e-6)
+            self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
+            self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
+
+            self._acc_w_in.zero_()
+            self._acc_w_rec.zero_()
+            self._acc_b_rec.zero_()
+            self._acc_w_mu.zero_()
+            self._acc_b_mu.zero_()
+            self._acc_w_disc.zero_()
+            self._acc_b_disc.zero_()
+            self._acc_count = 0
+
+        cont_mse = float(((tgt_cont - pred_cont) ** 2).mean().item())
+        p_c = disc_probs.clamp(1e-5, 1.0 - 1e-5)
+        disc_bce = float((-(tgt_disc * torch.log(p_c) + (1.0 - tgt_disc) * torch.log(1.0 - p_c))).mean().item())
+        self.last_sup_cont_mse = cont_mse
+        self.last_sup_disc_bce = disc_bce
+        return cont_mse + disc_bce
 
     # -----------------------------------------------------------------------
     # Binary Export / Load (`DSEPR001` — Exact Parity with Phase 3 Rust!)
