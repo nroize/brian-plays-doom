@@ -349,31 +349,40 @@ class EpropActorCritic:
         d_vis = d_wide + d_fov
         d_lmu = LMU_DIM
         d_hipp = 14
-        d_ego_eff = 30 + N_TOTAL_ACTIONS + 1  # 37
+        d_ego = 30
+        d_eff = N_TOTAL_ACTIONS + 1  # prev_act(6) + prev_rew(1) = 7
         if d_fov > 0:
+            # 76.8% Vision (wide+fovea), 7% LMU, 8% Hipp (17x uniform), 8% Ego (8x uniform),
+            # 0.2% prev_act+prev_rew (split out at 0.50x LR to block BC causal-confusion dead-stop!)
             slices = [
-                (0, d_wide, 0.35),
-                (d_wide, d_vis, 0.25),
-                (d_vis, d_vis + d_lmu, 0.12),
-                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.14),
-                (d_vis + d_lmu + d_hipp, self.d_in, 0.14),
+                (0, d_wide, 0.468, None),
+                (d_wide, d_vis, 0.300, None),
+                (d_vis, d_vis + d_lmu, 0.070, None),
+                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.080, None),
+                (d_vis + d_lmu + d_hipp, d_vis + d_lmu + d_hipp + d_ego, 0.080, None),
+                (d_vis + d_lmu + d_hipp + d_ego, self.d_in, 0.002, 0.50),
             ]
         else:
             slices = [
-                (0, d_wide, 0.60),
-                (d_vis, d_vis + d_lmu, 0.12),
-                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.14),
-                (d_vis + d_lmu + d_hipp, self.d_in, 0.14),
+                (0, d_wide, 0.768, None),
+                (d_vis, d_vis + d_lmu, 0.070, None),
+                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.080, None),
+                (d_vis + d_lmu + d_hipp, d_vis + d_lmu + d_hipp + d_ego, 0.080, None),
+                (d_vis + d_lmu + d_hipp + d_ego, self.d_in, 0.002, 0.50),
             ]
 
-        col_scale = torch.ones((1, self.d_in), device=self.device, dtype=torch.float32)
-        for lo, hi, share in slices:
+        col_init = torch.ones((1, self.d_in), device=self.device, dtype=torch.float32)
+        col_lr = torch.ones((1, self.d_in), device=self.device, dtype=torch.float32)
+        for lo, hi, share, lr_override in slices:
             width = max(hi - lo, 1)
             # Ratio `sigma_P / sigma_uniform = sqrt(share / (width / d_in))`
-            col_scale[0, lo:hi] = math.sqrt(share / (float(width) / float(self.d_in)))
-        self.w_in_col_lr = col_scale
+            init_r = math.sqrt(share / (float(width) / float(self.d_in)))
+            col_init[0, lo:hi] = 0.75 if lr_override is not None else init_r
+            # Sqrt-damped Adam column LR (`<= 1.80`) prevents non-visual pathways from overheating Vision!
+            col_lr[0, lo:hi] = lr_override if lr_override is not None else min(max(math.sqrt(init_r), 0.75), 1.80)
+        self.w_in_col_lr = col_lr
         if rescale_init:
-            self.w_in.mul_(col_scale)
+            self.w_in.mul_(col_init)
 
     @torch.no_grad()
     def set_config(self, cfg: EpropConfig) -> None:
@@ -1106,10 +1115,10 @@ class EpropActorCritic:
         pred_cont = torch.tanh(mu_pred)
         # Canonical-link natural continuous readout error (`R4-5`): drops `(1 - pred_cont^2)` Jacobian killer!
         err_mu = tgt_cont - pred_cont
-        # Moderated class-balanced rare-button BCE weighting (safe once `R4-1a` removes phantom latches!)
+        # Class-balanced rare-button BCE weighting (`pos_w_use=4.0` preserves crisp door USE recall!)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([1.0, 2.5, 4.0], device=self.device, dtype=torch.float32)
-        neg_w = torch.tensor([1.0, 1.0, 2.5], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([1.0, 4.0, 5.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 3.0], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
 

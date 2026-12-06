@@ -726,9 +726,15 @@ def test_v32_training_fixes_math_and_teacher_gates(tmp_path: Path):
         pol_snr.opt_w_in.step(pol_snr.w_in, g_syn, 5e-4, s_i, eps=1e-6, col_lr_scale=pol_snr.w_in_col_lr)
     w2 = pol_snr.w_in.pow(2)
     tot_var = float(w2.sum().item())
-    hipp_ego_var = float(w2[:, d_wide_t + d_fov_t + 48 :].sum().item())
+    vis_var = float(w2[:, : d_wide_t + d_fov_t].sum().item())
+    hipp_ego_var = float(w2[:, d_wide_t + d_fov_t + 48 : d_wide_t + d_fov_t + 92].sum().item())
+    eff_var = float(w2[:, d_wide_t + d_fov_t + 92 :].sum().item())
+    share_vis = vis_var / max(tot_var, 1e-12)
     share_he = hipp_ego_var / max(tot_var, 1e-12)
-    assert share_he >= 0.12, f"Hipp+Ego variance share washed out after 2000 AdamW steps: {share_he*100:.2f}%"
+    share_eff = eff_var / max(tot_var, 1e-12)
+    assert share_vis >= 0.55, f"Vision variance dropped too low after 2000 AdamW steps: {share_vis*100:.2f}%"
+    assert share_he >= 0.10, f"Hipp+Ego variance share washed out after 2000 AdamW steps: {share_he*100:.2f}%"
+    assert share_eff <= 0.03, f"prev_act+rew variance too high (causal confusion risk): {share_eff*100:.2f}%"
 
     # --- 5. DSEPR001 beta_a=0.10 Rust <1e-5 Parity ---
     ckpt_v32 = tmp_path / "v32_parity.dsepr001"
