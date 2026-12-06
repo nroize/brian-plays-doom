@@ -179,7 +179,7 @@ class EpropConfig:
     lambda_v: float = 0.92
     lr: float = 3.0e-4
     lr_w_crit: float = 3.0e-4
-    lr_b_crit: float = 0.015
+    lr_b_crit: float = 3.0e-3
     critic_coef: float = 0.08
     entropy_coef: float = 0.015
     reg_rate_coef: float = 0.08
@@ -433,6 +433,7 @@ class EpropActorCritic:
         self.pending_g_disc = torch.zeros((B, N_DISC_ACTIONS), device=dev, dtype=torch.float32)
         self.pending_ent_disc = torch.zeros((B, N_DISC_ACTIONS), device=dev, dtype=torch.float32)
         self.pending_value = torch.zeros((B,), device=dev, dtype=torch.float32)
+        self.prev_z_filt = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
         self.last_value = torch.zeros((B,), device=dev, dtype=torch.float32)
         self.last_mean_hz: float = 0.0
 
@@ -487,6 +488,7 @@ class EpropActorCritic:
             self.E_out_mu, self.E_out_b_mu, self.E_out_log_std,
             self.E_out_disc, self.E_out_b_disc,
             self.E_out_critic, self.E_out_b_critic,
+            self.prev_z_filt,
         )
         if mask is None:
             for t in slow_tensors:
@@ -737,7 +739,9 @@ class EpropActorCritic:
         z_centered = self.z_filt - self.z_filt.mean(dim=1, keepdim=True)
         self.E_out_critic.mul_(gl_v).add_(z_centered)
         self.E_out_b_critic.mul_(gl_v).add_(1.0)
-        self.last_value.copy_(self.pending_value)
+        # Cache step-t z_filt & refresh last_value with CURRENT Critic weights (eliminates +gamma*Delta_V echo!)
+        self.prev_z_filt.copy_(self.z_filt)
+        self.last_value.copy_(self.pop_sigma * (self.z_filt @ self.w_critic + self.b_critic) + self.pop_mu)
 
     @torch.no_grad()
     def predict_value_peek(self, x_raw: torch.Tensor) -> torch.Tensor:
@@ -789,15 +793,19 @@ class EpropActorCritic:
         g_b_crit.clamp_(-15.0, 15.0)
 
         self.crit_opt_step += 1
-        lr_w = self.cfg.lr_w_crit * (1.5 if fast_popart else 1.0)
-        lr_b = self.cfg.lr_b_crit * (2.0 if fast_popart else 1.0)
-        self.opt_w_critic.step(self.w_critic, g_w_crit, lr_w, self.crit_opt_step, eps=1e-6)
-        self.opt_b_critic.step(self.b_critic, g_b_crit, lr_b, self.crit_opt_step, eps=1e-6)
+        # Critically damped Critic AdamW (`beta1=0.5` since `E_out_critic` already integrates ~12 steps;
+        # `eps=1e-2` on scalar `b_critic` eliminates bang-bang limit-cycle ringing when g_b_crit -> 0!)
+        self.opt_w_critic.step(
+            self.w_critic, g_w_crit, self.cfg.lr_w_crit, self.crit_opt_step, beta1=0.5, eps=1e-5
+        )
+        self.opt_b_critic.step(
+            self.b_critic, g_b_crit, self.cfg.lr_b_crit, self.crit_opt_step, beta1=0.5, eps=1e-2
+        )
 
         # Compensate any residual elementwise Adam mean drift in `w_critic` so `V_hat` stays invariant
         c_drift = self.w_critic.mean()
         self.w_critic.sub_(c_drift)
-        self.b_critic.add_(c_drift * self.z_filt.sum(dim=1).mean())
+        self.b_critic.add_(c_drift * self.prev_z_filt.sum(dim=1).mean())
 
         wc_norm = float(self.w_critic.norm().item())
         if wc_norm > 4.0:
@@ -821,19 +829,22 @@ class EpropActorCritic:
         """Broadcast dopamine TD(lambda) update + unbiased PopArt Critic AdamW + direct entropy +
         optional zero-BPTT DAPG teacher anchor (`t+1`) + gentle `[1.5, 24] Hz` homeostasis.
 
-        MUST be called using step `t`'s cached traces & `self.last_value` alongside `(r_t, V_{t+1}, d_t, tr_t)`
+        MUST be called using step `t`'s cached traces & `self.prev_z_filt` alongside `(r_t, V_{t+1}, d_t, tr_t)`
         BEFORE overwriting traces with step `t+1`!
         """
         done_f = dones.float()
         trunc_f = truncs.float()
-        # Bootstrap: done -> 0; timeout trunc (and !done) -> V_t; continuing -> V_{t+1}
+        # Recompute V_t(s_t) with the EXACT SAME current (w_critic, b_critic) that produced v_next!
+        v_cur = self.pop_sigma * (self.prev_z_filt @ self.w_critic + self.b_critic) + self.pop_mu
+        self.last_value.copy_(v_cur)
+        # Bootstrap: done -> 0; timeout trunc (and !done) -> v_cur; continuing -> v_next
         v_boot = torch.where(
             done_f > 0.5,
             torch.zeros_like(v_next),
-            torch.where(trunc_f > 0.5, self.last_value, v_next),
+            torch.where(trunc_f > 0.5, v_cur, v_next),
         )
         g_target = rewards + self.cfg.gamma * v_boot
-        td_raw = g_target - self.last_value  # Exact unnormalized TD error!
+        td_raw = g_target - v_cur  # Exact same-weight unnormalized TD error (zero +gamma*Delta_V echo!)
 
         # 1. Unbiased PopArt + Zero-Mean Critic AdamW (`R4-2a`, `R4-3`)
         delta_v = self._step_popart_and_critic(g_target, td_raw, fast_popart=freeze_actor)
@@ -1053,13 +1064,15 @@ class EpropActorCritic:
         Touches ONLY `(pop_mu, pop_nu, pop_sigma, td_rms_sq, w_critic, b_critic, opt_*_critic)`."""
         done_f = dones.float()
         trunc_f = truncs.float()
+        v_cur = self.pop_sigma * (self.prev_z_filt @ self.w_critic + self.b_critic) + self.pop_mu
+        self.last_value.copy_(v_cur)
         v_boot = torch.where(
             done_f > 0.5,
             torch.zeros_like(v_next),
-            torch.where(trunc_f > 0.5, self.last_value, v_next),
+            torch.where(trunc_f > 0.5, v_cur, v_next),
         )
         g_target = rewards + self.cfg.gamma * v_boot
-        td_raw = g_target - self.last_value
+        td_raw = g_target - v_cur
 
         self._step_popart_and_critic(g_target, td_raw, fast_popart=fast_popart)
         td_sq = float((td_raw * td_raw).mean().item())

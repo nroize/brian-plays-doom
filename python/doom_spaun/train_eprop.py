@@ -832,7 +832,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-v", type=float, default=0.92)
     p.add_argument("--lr", type=float, default=3.0e-4)
     p.add_argument("--lr-w-crit", type=float, default=3.0e-4)
-    p.add_argument("--lr-b-crit", type=float, default=0.015)
+    p.add_argument("--lr-b-crit", type=float, default=3.0e-3)
     p.add_argument("--critic-coef", type=float, default=0.08)
     p.add_argument("--entropy-coef", type=float, default=0.015)
     p.add_argument("--reg-rate-coef", type=float, default=0.08)

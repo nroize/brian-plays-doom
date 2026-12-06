@@ -360,7 +360,7 @@ def test_phase4_v31_warmstart_traces_critic_pfloor_and_heading_corr(tmp_path: Pa
     torch = pytest.importorskip("torch")
     from doom_spaun.eprop_policy import EpropActorCritic, EpropConfig
 
-    cfg = EpropConfig(d_in=32, n_lif=16, n_alif=16, k_substeps=12, seed=123, popart_beta=0.1)
+    cfg = EpropConfig(d_in=32, n_lif=16, n_alif=16, k_substeps=12, seed=123, popart_beta=0.1, lr_b_crit=0.03)
     pol = EpropActorCritic(cfg, batch_size=4, device="cpu")
     pol.reset_mask()
     for p in pol._all_params():
@@ -644,6 +644,38 @@ def test_v32_training_fixes_math_and_teacher_gates(tmp_path: Path):
     assert v_hi > 15.0 and v_lo < 2.0, f"Zero-mean w_critic failed to separate states: hi={v_hi:.2f}, lo={v_lo:.2f}"
     assert stats["g_v_hid"] / max(stats["g_pi_hid"], 1e-6) < 4.0, (
         f"Trunk E_V overwhelmed E_pi: gV={stats['g_v_hid']:.4f} vs gPi={stats['g_pi_hid']:.4f}"
+    )
+
+    # --- 2b. Continuing-Env gamma=0.995 Anti-Echo Stability Probe (defend_the_center regime!) ---
+    cfg_st = EpropConfig(
+        d_in=32, n_lif=32, n_alif=32, k_substeps=12, beta_a=0.10,
+        gamma=0.995, lambda_pi=0.82, lambda_v=0.92,
+        lr=3e-4, lr_w_crit=3e-4, lr_b_crit=3e-3, critic_coef=0.08,
+        popart_beta=0.002, seed=99,
+    )
+    pol_st = EpropActorCritic(cfg_st, batch_size=32, device="cpu")
+    pol_st.reset_mask()
+    x_st = torch.randn((32, 32), generator=rng_t)
+    pol_st.forward_step(x_st, deterministic=False, update_traces=True, commit_slow=True, rng=rng_t)
+    max_abs_v = 0.0
+    max_pop_s = 0.0
+    for step_k in range(600):
+        u_ev = torch.rand((32,), generator=rng_t)
+        d_ev = (u_ev < 0.01).to(torch.uint8)
+        r_ev = torch.where(d_ev > 0, torch.full((32,), -1.0), torch.where(u_ev > 0.98, torch.ones(32), torch.zeros(32)))
+        rst = d_ev > 0
+        pol_st.reset_fast_state_mask(rst)
+        x_st = torch.randn((32, 32), generator=rng_t)
+        _, v_nx, _ = pol_st.forward_step(x_st, deterministic=False, update_traces=True, commit_slow=False, rng=rng_t)
+        st_d = pol_st.apply_td_update(
+            rewards=r_ev, v_next=v_nx, dones=d_ev, truncs=zeros_trunc, freeze_actor=(step_k < 150),
+        )
+        max_abs_v = max(max_abs_v, abs(st_d["v_mean"]))
+        max_pop_s = max(max_pop_s, st_d["pop_sigma"])
+        pol_st.reset_slow_traces_mask(rst)
+        pol_st.commit_slow_traces()
+    assert max_abs_v < 12.0 and max_pop_s < 4.0, (
+        f"Continuing-env Critic runaway regression: max|V|={max_abs_v:.2f}, max_popS={max_pop_s:.2f}"
     )
 
     # --- 3. R4-5 ALIF/LIF Rail-Pinning (<10%) & Non-Vanishing err_mu Recovery ---
