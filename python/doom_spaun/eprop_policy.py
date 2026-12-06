@@ -978,7 +978,13 @@ class EpropActorCritic:
         pred_cont = torch.tanh(mu_pred)
         # Local continuous readout error (d/dmu of -0.5*(tanh(mu)-y*)^2 = (y* - tanh(mu))*(1 - tanh^2(mu)))
         err_mu = (tgt_cont - pred_cont) * (1.0 - pred_cont * pred_cont)
-        err_disc = target_actions[:, 3:6] - disc_probs
+        # Class-balanced rare-button BCE weighting for `USE` (4x pos) and `weapon_switch` (6x pos / 4x neg):
+        # keeps door/exit USE crisp while driving idle weapon_switch down to near-zero (< 2% W1)!
+        tgt_disc = target_actions[:, 3:6]
+        pos_w = torch.tensor([1.0, 4.0, 6.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 4.0], device=self.device, dtype=torch.float32)
+        disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
+        err_disc = (tgt_disc - disc_probs) * disc_w
 
         inv_b = 1.0 / float(self.B)
         w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu

@@ -808,9 +808,24 @@ class _SingleManagedEnv:
                 1.0 if (want_use and s == 0) else 0.0,       # Rising-edge pulse ONLY on sub_tic 0!
                 1.0 if (want_wpn_sw and s == 0) else 0.0,    # Rising-edge pulse ONLY on sub_tic 0!
             ]
-            native_reward_sum += float(self.game.make_action(tic_action, 1))
-            finished = bool(self.game.is_episode_finished())
-            st = self.game.get_state()
+            try:
+                native_reward_sum += float(self.game.make_action(tic_action, 1))
+                finished = bool(self.game.is_episode_finished())
+                st = self.game.get_state()
+            except Exception:
+                # Rare Windows ViZDoom subprocess exit under 128-env load: cleanly restart slot & truncate!
+                self.close()
+                self._loaded_signature = None
+                reward_parts_slot.fill(0.0)
+                info_slot[:] = np.array(
+                    [0.0, 0.0, float(self.prev_kills), float(self.prev_items), float(self.prev_hp),
+                     float(self.cur_map_idx), 2.0, float(self.acquired_key_mask)],
+                    dtype=np.float32,
+                )
+                term_info = info_slot.copy()
+                self.reset(rgb_slot, subtic_slot, ego_slot, info_slot, teacher_slot=teacher_slot)
+                info_slot[:] = term_info
+                return 0.0, False, True
 
             if st is not None:
                 last_st = st
