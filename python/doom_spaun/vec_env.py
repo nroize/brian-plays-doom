@@ -345,6 +345,12 @@ def _enable_linux_pdeathsig() -> None:
 # Single ViZDoom Instance Managed Inside a Worker Process
 # ---------------------------------------------------------------------------
 
+def _entry_sig(entry: MapEntry) -> tuple[str, Optional[str], Optional[str]]:
+    """Process-reuse signature: entries sharing a signature swap maps via `set_doom_map()`
+    with ZERO `game.close()` / `g.init()` subprocess respawns."""
+    return (entry.kind, entry.wad_path, entry.doom_map if entry.kind == "micro" else None)
+
+
 class _SingleManagedEnv:
     """One ViZDoom instance inside a `torch`-free worker process."""
 
@@ -359,6 +365,7 @@ class _SingleManagedEnv:
         teachers: Optional[dict[tuple[str, str], WadGeometryTeacher]] = None,
         compute_teacher_actions: bool = False,
         curriculum_stage: Optional[int] = None,
+        pin_wad: bool = False,
     ) -> None:
         import vizdoom as vzd
 
@@ -382,6 +389,10 @@ class _SingleManagedEnv:
         self.cur_map_idx: int = env_idx % len(maps)
         self.cur_entry: MapEntry = maps[self.cur_map_idx]
         self._loaded_signature: Optional[tuple[str, Optional[str], Optional[str]]] = None
+        self._pin_wad: bool = bool(pin_wad)
+        self._pinned_sig: Optional[tuple[str, Optional[str], Optional[str]]] = (
+            _entry_sig(self.cur_entry) if self._pin_wad else None
+        )
 
         # Neuromuscular filter state (exact match to Rust MotorCerebellum)
         self.smooth_fwd: float = 0.0
@@ -415,7 +426,7 @@ class _SingleManagedEnv:
 
     def _init_game_for_entry(self, entry: MapEntry) -> None:
         vzd = self.vzd
-        sig = (entry.kind, entry.wad_path, entry.doom_map if entry.kind == "micro" else None)
+        sig = _entry_sig(entry)
         if self.game is not None and self._loaded_signature == sig:
             if entry.kind in ("wad", "door_switch_micro") and entry.doom_map is not None:
                 self.game.set_doom_map(entry.doom_map)
@@ -601,8 +612,17 @@ class _SingleManagedEnv:
     ) -> None:
         if force_map_idx is not None:
             self.cur_map_idx = int(force_map_idx) % len(self.maps)
+            if self._pin_wad:
+                self._pinned_sig = _entry_sig(self.maps[self.cur_map_idx])
         elif len(self.maps) > 1:
-            self.cur_map_idx = int(self.rng.integers(0, len(self.maps)))
+            if self._pinned_sig is not None:
+                same_sig = [i for i, m in enumerate(self.maps) if _entry_sig(m) == self._pinned_sig]
+                if same_sig:
+                    self.cur_map_idx = same_sig[int(self.rng.integers(0, len(same_sig)))]
+                else:
+                    self.cur_map_idx = int(self.rng.integers(0, len(self.maps)))
+            else:
+                self.cur_map_idx = int(self.rng.integers(0, len(self.maps)))
         self.cur_entry = self.maps[self.cur_map_idx]
         self._init_game_for_entry(self.cur_entry)
 
@@ -1088,6 +1108,10 @@ def _worker_main(
                 if k not in teachers:
                     teachers[k] = WadGeometryTeacher(m.wad_path, m.doom_map)
 
+        init_sigs = {_entry_sig(maps[i % len(maps)]) for i in range(total_envs)}
+        all_sigs = {_entry_sig(m) for m in maps}
+        pin_wad = bool(init_sigs == all_sigs)
+
         for idx in range(env_start, env_end):
             rng = np.random.default_rng(seed + 1009 * idx + 31 * worker_id)
             envs.append(
@@ -1101,6 +1125,7 @@ def _worker_main(
                     teachers=teachers,
                     compute_teacher_actions=compute_teacher_actions,
                     curriculum_stage=curriculum_stage,
+                    pin_wad=pin_wad,
                 )
             )
 
@@ -1344,6 +1369,8 @@ class SharedMemoryVecDoomEnv:
         for conn in self._conns:
             conn.send(("reset",))
         for w, conn in enumerate(self._conns):
+            if not conn.poll(180.0):
+                raise TimeoutError(f"Worker {w} timed out (>180s) during reset")
             reply = conn.recv()
             if reply[0] == "error":
                 raise RuntimeError(f"Worker {w} failed during reset:\n{reply[1]}")
@@ -1354,6 +1381,8 @@ class SharedMemoryVecDoomEnv:
         for conn in self._conns:
             conn.send(("set_curriculum_stage", stage))
         for w, conn in enumerate(self._conns):
+            if not conn.poll(180.0):
+                raise TimeoutError(f"Worker {w} timed out (>180s) during set_curriculum_stage")
             reply = conn.recv()
             if reply[0] == "error":
                 raise RuntimeError(f"Worker {w} failed during set_curriculum_stage:\n{reply[1]}")
@@ -1365,6 +1394,8 @@ class SharedMemoryVecDoomEnv:
         for conn in self._conns:
             conn.send(("step",))
         for w, conn in enumerate(self._conns):
+            if not conn.poll(120.0):
+                raise TimeoutError(f"Worker {w} timed out (>120s) during step")
             reply = conn.recv()
             if reply[0] == "error":
                 raise RuntimeError(f"Worker {w} failed during step:\n{reply[1]}")
