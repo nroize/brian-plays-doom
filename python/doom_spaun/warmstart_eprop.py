@@ -102,8 +102,18 @@ def run_warmstart(args: argparse.Namespace) -> None:
         log_std_min=-2.5,
         seed=args.seed,
     )
-    policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)
-    policy.reset_mask()
+    if args.init_weights:
+        policy, cg_loaded = EpropActorCritic.load_dsepr001(
+            args.init_weights, batch_size=args.envs, device=device, expected_d_in=d_in
+        )
+        assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
+        policy.cfg = cfg_pol
+        policy.reset_mask()
+        obs_calib_steps = 0
+    else:
+        policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)
+        policy.reset_mask()
+        obs_calib_steps = min(60, max(30, max(1, (args.total_frames + args.envs - 1) // args.envs) // 20))
 
     hipp = BatchedHexSSPHippocampus(batch_size=args.envs, device=device, vsp_dim=vc.vsp_dim, seed=args.seed + 3)
     hipp.reset_mask()
@@ -113,7 +123,6 @@ def run_warmstart(args: argparse.Namespace) -> None:
     rng = torch.Generator(device=device).manual_seed(args.seed + 19)
 
     total_steps = max(1, (args.total_frames + args.envs - 1) // args.envs)
-    obs_calib_steps = min(60, max(30, total_steps // 20))
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -165,19 +174,24 @@ def run_warmstart(args: argparse.Namespace) -> None:
         u_lmu = _build_lmu_input(g_fx, g_div, prev_act, hipp.last_cues, ego_t, torch.zeros(args.envs, device=device))
         lmu_feat = lmu.step(u_lmu)
         x_obs = _assemble_policy_obs(grid, lmu_feat, hipp.last_cues, ego_t, prev_act, prev_rew)
-        policy.update_obs_stats(x_obs)
+        if obs_calib_steps > 0:
+            policy.update_obs_stats(x_obs)
         # Low-noise student execution (`deterministic=True`: tanh(mu) + un-noised if_accum — R3-3!)
         act_pol, _, _aux = policy.forward_step(
             x_obs, deterministic=True, update_traces=True, commit_slow=True, rng=rng
         )
+        env_use_teach = torch.rand((args.envs, 1), generator=rng, device=device) < args.p_teacher_start
 
         for step_i in range(1, total_steps + 1):
             frac = float(step_i) / float(total_steps)
             p_teach = args.p_teacher_start + (args.p_teacher_end - args.p_teacher_start) * frac
             lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.90 + 0.10
 
-            # DAgger mixture: choose teacher vs low-noise student (`tanh(mu)` + `if_accum`) per env
-            use_teach = (torch.rand((args.envs, 1), generator=rng, device=device) < p_teach)
+            # DAgger mixture: episode-level (true Ross et al. DAgger rollouts!) or per-step mixing
+            if args.episode_dagger:
+                use_teach = env_use_teach
+            else:
+                use_teach = (torch.rand((args.envs, 1), generator=rng, device=device) < p_teach)
             exec_act = torch.where(use_teach, t_act_t, act_pol)
             obs_rgb, obs_subtic, obs_ego, rew_ext_np, done_np, trunc_np, info_np, _rparts = pool.step(
                 exec_act.cpu().numpy()
@@ -186,6 +200,9 @@ def run_warmstart(args: argparse.Namespace) -> None:
 
             reset_np = (done_np > 0) | (trunc_np > 0)
             reset_t = torch.from_numpy(reset_np).to(device)
+            if args.episode_dagger and bool(reset_np.any()):
+                new_draw = torch.rand((args.envs, 1), generator=rng, device=device) < p_teach
+                env_use_teach = torch.where(reset_t.unsqueeze(1), new_draw, env_use_teach)
             done_t = torch.from_numpy(done_np).to(device)
             trunc_t = torch.from_numpy(trunc_np).to(device)
             cont_f = (~reset_t).float()
@@ -318,6 +335,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Zero-Backprop Forward-in-Time Supervised e-prop Warm-Start (v3.1)")
     p.add_argument("--wad", type=str, default="wads/DOOM1.WAD")
     p.add_argument("--vision-weights", type=str, default="outputs/dswgt008_multimap.dsweights")
+    p.add_argument("--init-weights", type=str, default=None, help="Optional DSEPR001 checkpoint for DAgger continuation")
+    p.add_argument("--episode-dagger", action="store_true", help="Roll out whole episodes as student or teacher (Ross et al. DAgger)")
     p.add_argument("--output", type=str, default="outputs/eprop_warmstart_v31.dsepr001")
     p.add_argument("--metrics-out", type=str, default="outputs/warmstart_v31.json")
     p.add_argument("--device", type=str, default="cuda")
