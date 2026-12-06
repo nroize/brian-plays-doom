@@ -289,8 +289,9 @@ class EpropActorCritic:
         self.pop_mu: float = 0.0
         self.pop_nu: float = 1.0
         self.pop_sigma: float = 1.0
-        # Uncentered EMA-RMS TD scaling (`P1-1`)
+        # Uncentered EMA-RMS TD scaling (`P1-1`) + signed TD bias EMA for Critic warmup gating
         self.td_rms_sq: float = 1.0
+        self.td_bias_ema: float = 0.0
 
         # Synapse-local AdamW moments (`< 15 MB` total, NO weight decay on biases / log_std / PopArt!)
         wd = cfg.weight_decay
@@ -389,6 +390,25 @@ class EpropActorCritic:
         """Replace training hyperparameters cleanly after `load_dsepr001` & rebuild `w_in_col_lr`."""
         self.cfg = cfg
         self.rebuild_w_in_col_lr(rescale_init=False)
+
+    @torch.no_grad()
+    def reset_critic_for_rl(self) -> None:
+        """Reset Critic offset & PopArt stats on warm-start -> RL handoff (`#20/#21`):
+        prevents high teacher-trajectory `V_ws` (`+5..+8`) from broadcasting persistent negative
+        `delta_pi < 0` during student rollouts! Keeps `0.25 * w_critic` spatial direction."""
+        self.w_critic.mul_(0.25)
+        self.w_critic.sub_(self.w_critic.mean())
+        self.b_critic.zero_()
+        self.pop_mu = 0.0
+        self.pop_sigma = 1.0
+        self.pop_nu = 1.0
+        self.td_rms_sq = 1.0
+        self.td_bias_ema = 0.0
+        self.crit_opt_step = 0
+        self.opt_w_critic.m.zero_()
+        self.opt_w_critic.v.zero_()
+        self.opt_b_critic.m.zero_()
+        self.opt_b_critic.v.zero_()
 
     def _alloc_batch_state(self, B: int) -> None:
         dev = self.device
@@ -691,7 +711,11 @@ class EpropActorCritic:
             # `probs >= p_floor` (never pushes empty-room fire/use/switch upward!), preserving O(c_h)
             # restoring gradient whenever `probs < p_floor` even at `p_floor = 0.0002`!
             pf = self.p_floor.unsqueeze(0)
-            ent_disc = ((pf - probs) / pf.clamp(min=1e-6)).clamp(min=0.0) * (1.0 - probs) * 0.25
+            ent_disc = torch.where(
+                pf > 0.0,
+                ((pf - probs) / pf.clamp(min=1e-6)).clamp(min=0.0) * (1.0 - probs) * 0.25,
+                torch.zeros_like(probs),
+            )
 
             self.pending_g_mu.copy_(g_mu)
             self.pending_g_log_std.copy_(g_log_std)
@@ -803,12 +827,14 @@ class EpropActorCritic:
 
         self.crit_opt_step += 1
         # Critically damped Critic AdamW (`beta1=0.5` since `E_out_critic` already integrates ~12 steps;
-        # `eps=1e-2` on scalar `b_critic` eliminates bang-bang limit-cycle ringing when g_b_crit -> 0!)
+        # `eps=1e-2` on scalar `b_critic` eliminates bang-bang limit-cycle ringing when g_b_crit -> 0!
+        # Faster `0.008` slew rate strictly during `fast_popart` freeze_actor warmup, safe with Fix A!)
+        lr_b_eff = max(self.cfg.lr_b_crit, 0.008) if fast_popart else self.cfg.lr_b_crit
         self.opt_w_critic.step(
             self.w_critic, g_w_crit, self.cfg.lr_w_crit, self.crit_opt_step, beta1=0.5, eps=1e-5
         )
         self.opt_b_critic.step(
-            self.b_critic, g_b_crit, self.cfg.lr_b_crit, self.crit_opt_step, beta1=0.5, eps=1e-2
+            self.b_critic, g_b_crit, lr_b_eff, self.crit_opt_step, beta1=0.5, eps=1e-2
         )
 
         # Compensate any residual elementwise Adam mean drift in `w_critic` so `V_hat` stays invariant
@@ -861,6 +887,7 @@ class EpropActorCritic:
         # 2. Hierarchy-preserving uncentered EMA-RMS Actor dopamine scaling (`R4-2b`: scale=15, floor=0.50!)
         td_sq = float((td_raw * td_raw).mean().item())
         self.td_rms_sq = (1.0 - self.cfg.td_rms_beta) * self.td_rms_sq + self.cfg.td_rms_beta * td_sq
+        self.td_bias_ema = 0.96 * self.td_bias_ema + 0.04 * float(td_raw.mean().item())
         td_rms = math.sqrt(max(self.td_rms_sq, 0.25))
         delta_pi = 15.0 * torch.tanh(td_raw / (15.0 * td_rms))
 
@@ -946,9 +973,9 @@ class EpropActorCritic:
                 )
                 err_mu_bc = tgt_cont - torch.tanh(bc_mu_pred)
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Extra 2x emphasis on interactive door/switch/exit USE frames
-                pos_w_bc = torch.tensor([1.0, 2.0, 2.0], device=self.device, dtype=torch.float32)
-                neg_w_bc = torch.tensor([1.0, 1.0, 1.5], device=self.device, dtype=torch.float32)
+                # Match warm-start rare-button weighting (`pos_w_use=4.0`, `wpn=5/3`) so BC anchor preserves exact door/weapon priors!
+                pos_w_bc = torch.tensor([1.0, 4.0, 5.0], device=self.device, dtype=torch.float32)
+                neg_w_bc = torch.tensor([1.0, 1.0, 3.0], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
 
@@ -1042,6 +1069,7 @@ class EpropActorCritic:
 
         return {
             "td_abs": float(td_raw.abs().mean().item()),
+            "td_bias": self.td_bias_ema,
             "v_mean": float(self.last_value.mean().item()),
             "pop_sigma": self.pop_sigma,
             "td_rms": td_rms,
@@ -1089,6 +1117,7 @@ class EpropActorCritic:
 
         return {
             "td_abs": float(td_raw.abs().mean().item()),
+            "td_bias": self.td_bias_ema,
             "v_mean": float(self.last_value.mean().item()),
             "pop_mu": self.pop_mu,
             "pop_sigma": self.pop_sigma,

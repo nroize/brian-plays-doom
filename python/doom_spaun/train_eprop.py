@@ -406,10 +406,14 @@ def train_eprop(args: argparse.Namespace) -> None:
             args.init_weights, batch_size=args.envs, device=device, expected_d_in=d_in
         )
         assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
-        # Warm-started policies already know discrete actions: never push idle weapon_switch UP to 0.025!
-        cfg_pol.p_floor_init = (0.015, 0.015, 0.0015)
+        # Warm-started policies already know discrete actions: zero weapon_switch floor (never toggle W2->W1!)
+        # and gentle 0.003 floor on attack/use (<1 stray pulse / 330 steps, never closes rising doors!)
+        cfg_pol.p_floor_init = (0.003, 0.003, 0.0)
+        cfg_pol.p_floor_final = (0.0005, 0.0005, 0.0)
         # Override training hyperparameters cleanly & rebuild pathway column LR multipliers!
         policy.set_config(cfg_pol)
+        # Reset teacher-calibrated Critic offset & PopArt stats so RL starts unbiased (`V ~ 0 -> V_student`)!
+        policy.reset_critic_for_rl()
         policy.log_std.fill_(float(args.init_log_std))
         policy.set_p_floor(cfg_pol.p_floor_init)
     else:
@@ -450,7 +454,11 @@ def train_eprop(args: argparse.Namespace) -> None:
     obs_calib_steps = 0 if args.init_weights else min(150, max(30, total_steps // 20))
     # Jointly warm up Critic & PopArt during initial obs calibration so Actor never sees uncalibrated V=0!
     warmup_steps = max(warmup_steps, obs_calib_steps)
-    stage_warmup_until_step = 0
+    warmup_max_step = warmup_steps * 2 if args.init_weights else warmup_steps
+    initial_warmup_done = (warmup_steps == 0)
+    actor_unfreeze_step = 0
+    stage_warmup_min_step = 0
+    stage_warmup_max_step = 0
     saved_75pct = False
 
     vec_cfg = VecEnvConfig(
@@ -597,18 +605,45 @@ def train_eprop(args: argparse.Namespace) -> None:
                 x_nxt, deterministic=False, update_traces=True, commit_slow=False, rng=rng
             )
 
-            # 7. Phase 2 of online TD(lambda): broadcast step `t` dopamine TD update using step `t` traces!
+            # 7. Phase 2 of online TD(lambda): convergence-gated Critic warmup (`|td_bias|/(1-gamma) < 0.50`)!
+            v_bias_est = abs(policy.td_bias_ema) / max(1.0 - policy.cfg.gamma, 1e-4)
+            if not initial_warmup_done:
+                if step_i > warmup_steps and (v_bias_est < 0.50 or step_i > warmup_max_step):
+                    initial_warmup_done = True
+                    actor_unfreeze_step = step_i
+                    print(
+                        f"  >>> [Critic Warmup Done] step={step_i} ({step_i * args.envs:,}f) | "
+                        f"V={float(policy.last_value.mean().item()):+.2f} td_bias={policy.td_bias_ema:+.4f} "
+                        f"(est_dV={v_bias_est:.2f})",
+                        flush=True,
+                    )
+            if stage_warmup_max_step > 0 and step_i > stage_warmup_min_step:
+                if v_bias_est < 0.50 or step_i > stage_warmup_max_step:
+                    stage_warmup_min_step = 0
+                    stage_warmup_max_step = 0
+            freeze_actor = (not initial_warmup_done) or (step_i <= stage_warmup_max_step)
             lr_scale = cos_w * 0.92 + 0.08 if args.cosine_lr else 1.0
-            freeze_actor = (step_i <= warmup_steps) or (step_i <= stage_warmup_until_step)
-            # Annealed DAPG teacher anchor (`R4-4`): linearly decays `coef -> 0.0` at 75% of frames (final 25% = 100% pure RL!)
-            if use_bc_anchor and frac < 0.75:
-                cur_bc = float(args.bc_anchor_coef) * (1.0 - frac / 0.75)
+            # Post-warmup annealed DAPG teacher anchor (`R4-4`): starts full strength at `actor_unfreeze_step`,
+            # decays linearly to strictly `0.0` at 75% of post-warmup steps (final 25% = 100% pure RL!)
+            if use_bc_anchor:
+                if not initial_warmup_done:
+                    cur_bc = float(args.bc_anchor_coef)
+                else:
+                    post_tot = max(1, total_steps - actor_unfreeze_step)
+                    post_frac = float(step_i - actor_unfreeze_step) / float(post_tot)
+                    if post_frac < 0.75:
+                        cur_bc = float(args.bc_anchor_coef) * (1.0 - post_frac / 0.75)
+                    else:
+                        cur_bc = 0.0
+                        if not saved_75pct:
+                            policy.save_dsepr001(snap75_path, c_grid=vc.c_grid)
+                            saved_75pct = True
+                            print(
+                                f"  >>> [BC Anchor -> 0.0] Saved 75% snapshot -> {snap75_path} (final 25% = pure RL!)",
+                                flush=True,
+                            )
             else:
                 cur_bc = 0.0
-                if use_bc_anchor and not saved_75pct and frac >= 0.75:
-                    policy.save_dsepr001(snap75_path, c_grid=vc.c_grid)
-                    saved_75pct = True
-                    print(f"  >>> [BC Anchor -> 0.0] Saved 75% snapshot -> {snap75_path} (final 25% = pure RL!)", flush=True)
 
             # Compute unnormalized TD error for next step's positive-only M_salient beacon
             v_boot_hipp = torch.where(
@@ -702,7 +737,8 @@ def train_eprop(args: argparse.Namespace) -> None:
                         best_score = -1e18
                         if args.stage_warmup_frames > 0:
                             sw_steps = max(args.stage_warmup_frames // max(args.envs, 1), 500)
-                            stage_warmup_until_step = step_i + sw_steps
+                            stage_warmup_min_step = step_i + sw_steps
+                            stage_warmup_max_step = step_i + 2 * sw_steps
                         print(
                             f"  >>> [Curriculum Advance] Stage {old_s} -> Stage {cur_stage} at {frames_done:,} frames "
                             f"(rolling clear={st_clr*100:.1f}%, Critic re-warmup={args.stage_warmup_frames:,}f)",
