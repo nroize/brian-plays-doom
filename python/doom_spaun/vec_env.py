@@ -889,8 +889,8 @@ class _SingleManagedEnv:
             d_ammo = np.zeros(4, dtype=np.float32)
 
         turn_norm = float(np.clip(act[2] / MAX_TURN_4TIC_DEG, -1.0, 1.0))
-        r_miss_attack = -0.02 if (want_attack and d_hits == 0) else 0.0
-        r_wpn_cost = -0.02 if want_wpn_sw else 0.0
+        r_miss_attack = -0.01 if (want_attack and d_hits == 0) else 0.0
+        r_wpn_cost = -0.08 if want_wpn_sw else 0.0
         r_use_cost = -0.003 if want_use else 0.0
         r_turn_effort = -0.003 * (turn_norm * turn_norm)
 
@@ -936,7 +936,7 @@ class _SingleManagedEnv:
                 if d_hits == 0
                 else 0.0
             )
-            r_liv_waste = -0.002 + r_miss_attack + r_ammo_waste + r_wpn_cost + r_use_cost + r_turn_effort
+            r_liv_waste = -0.005 + r_miss_attack + r_ammo_waste + r_wpn_cost + r_use_cost + r_turn_effort
 
             reward_parts_slot[0] = r_combat
             reward_parts_slot[1] = r_surv

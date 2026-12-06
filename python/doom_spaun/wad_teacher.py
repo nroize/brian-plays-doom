@@ -632,11 +632,12 @@ class WadSpawnSampler:
     def sample_curriculum_spawn(
         self, stage: int, rng: np.random.Generator
     ) -> Optional[tuple[float, float, float, float, float]]:
-        """Sample a legally clearable (`key_mask = 0`) geodesic reverse-curriculum spawn for `stage`:
-          - Stage 0: `d_goal <= min_d + 350u` (near-exit room / final corridor)
-          - Stage 1: `d_goal <= min_d + 800u` (final 2-3 rooms)
-          - Stage 2: `d_goal <= min_d + 1500u` (mid-map / key+door chaining)
-          - Stage 3: returns `None` (`85%` natural map spawn) or replays Stages 0–2 (`15%`)!
+        """Sample a legally clearable (`key_mask = 0`) geodesic reverse-curriculum spawn for `stage`,
+        mixing natural-spawn replays into every stage to prevent catastrophic forgetting of start rooms:
+          - Stage 0: `70%` near-exit (`d_goal <= min_d + 350u`), `30%` natural map spawn
+          - Stage 1: `60%` final 2-3 rooms (`d_goal <= min_d + 800u`), `40%` natural map spawn
+          - Stage 2: `50%` mid-map (`d_goal <= min_d + 1500u`), `50%` natural map spawn
+          - Stage 3: `15%` Stages 0-2 replay, `85%` natural map spawn
         Returns `(x, y, face_deg, d_goal, dist_from_start)` or `None` for natural spawn.
         """
         if not self.geodesic_spawns:
@@ -645,6 +646,10 @@ class WadSpawnSampler:
             if float(rng.random()) >= 0.15:
                 return None
             stage = int(rng.integers(0, 3))
+        else:
+            nat_prob = 0.30 if stage == 0 else (0.40 if stage == 1 else 0.50)
+            if float(rng.random()) < nat_prob:
+                return None
         band_cap = self.min_d_goal + (350.0 if stage == 0 else (800.0 if stage == 1 else 1500.0))
         cands = [s for s in self.geodesic_spawns if s[3] <= band_cap]
         if not cands:

@@ -326,7 +326,7 @@ def main() -> None:
     p.add_argument("--total-frames", type=int, default=1_000_000)
     p.add_argument("--lr", type=float, default=1.2e-3)
     p.add_argument("--lr-hidden-mult", type=float, default=0.5)
-    p.add_argument("--beta-nov", type=float, default=0.045)
+    p.add_argument("--beta-nov", type=float, default=0.003)
     p.add_argument("--p-teacher-start", type=float, default=0.85)
     p.add_argument("--p-teacher-end", type=float, default=0.35)
     p.add_argument("--mid-spawn-prob", type=float, default=0.0)

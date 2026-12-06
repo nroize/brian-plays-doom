@@ -96,7 +96,8 @@ def _assemble_policy_obs(
 
 def _default_beta_nov(mode: str, scenario: str) -> float:
     if mode == "multimap":
-        return 0.045
+        # Strictly bounded below |r_living| = 0.005 so novelty farming can NEVER exceed level-clear value!
+        return 0.003
     sc = scenario.lower()
     if sc == "my_way_home":
         return 0.03
@@ -400,6 +401,8 @@ def train_eprop(args: argparse.Namespace) -> None:
             args.init_weights, batch_size=args.envs, device=device, expected_d_in=d_in
         )
         assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
+        # Warm-started policies already know discrete actions: never push idle weapon_switch UP to 0.025!
+        cfg_pol.p_floor_init = (0.015, 0.015, 0.0015)
         # Override training hyperparameters cleanly while preserving loaded weights!
         policy.cfg = cfg_pol
         policy.set_p_floor(cfg_pol.p_floor_init)
