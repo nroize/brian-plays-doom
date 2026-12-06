@@ -291,8 +291,8 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 frames_since_log = 0
                 t_log = now
 
-    # Ensure log_std stays cleanly at init_log_std = -1.25 upon handoff to RL
-    policy.log_std.fill_(cfg_pol.init_log_std)
+    # Ensure log_std hands off cleanly at crisp low exploration noise (-2.05 -> std=0.129) for RL!
+    policy.log_std.fill_(-2.05)
     policy.save_dsepr001(out_path, c_grid=vc.c_grid)
     elapsed = time.perf_counter() - t_start
     print(
@@ -326,7 +326,7 @@ def main() -> None:
     p.add_argument("--total-frames", type=int, default=1_000_000)
     p.add_argument("--lr", type=float, default=1.2e-3)
     p.add_argument("--lr-hidden-mult", type=float, default=0.5)
-    p.add_argument("--beta-nov", type=float, default=0.003)
+    p.add_argument("--beta-nov", type=float, default=0.001)
     p.add_argument("--p-teacher-start", type=float, default=0.85)
     p.add_argument("--p-teacher-end", type=float, default=0.35)
     p.add_argument("--mid-spawn-prob", type=float, default=0.0)

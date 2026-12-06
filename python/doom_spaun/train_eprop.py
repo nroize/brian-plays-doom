@@ -96,8 +96,8 @@ def _assemble_policy_obs(
 
 def _default_beta_nov(mode: str, scenario: str) -> float:
     if mode == "multimap":
-        # Strictly bounded below |r_living| = 0.005 so novelty farming can NEVER exceed level-clear value!
-        return 0.003
+        # Strictly bounded below |r_living| = 0.002 so novelty farming can NEVER exceed level-clear value!
+        return 0.001
     sc = scenario.lower()
     if sc == "my_way_home":
         return 0.03
@@ -405,6 +405,7 @@ def train_eprop(args: argparse.Namespace) -> None:
         cfg_pol.p_floor_init = (0.015, 0.015, 0.0015)
         # Override training hyperparameters cleanly while preserving loaded weights!
         policy.cfg = cfg_pol
+        policy.log_std.fill_(float(args.init_log_std))
         policy.set_p_floor(cfg_pol.p_floor_init)
     else:
         policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)

@@ -936,7 +936,7 @@ class _SingleManagedEnv:
                 if d_hits == 0
                 else 0.0
             )
-            r_liv_waste = -0.005 + r_miss_attack + r_ammo_waste + r_wpn_cost + r_use_cost + r_turn_effort
+            r_liv_waste = -0.002 + r_miss_attack + r_ammo_waste + r_wpn_cost + r_use_cost + r_turn_effort
 
             reward_parts_slot[0] = r_combat
             reward_parts_slot[1] = r_surv
