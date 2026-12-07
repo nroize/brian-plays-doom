@@ -187,7 +187,7 @@ class EpropConfig:
     weight_decay: float = 1.0e-4
     max_grad_norm: float = 2.0
     w_rec_row_norm_max: float = 1.5
-    w_rec_spec_max: float = 1.40
+    w_rec_spec_max: float = 1.60
     w_in_row_norm_max: float = 3.5
     popart_beta: float = 0.002
     td_rms_beta: float = 0.01
@@ -256,9 +256,11 @@ class EpropActorCritic:
         self.w_in_active_mask: Optional[torch.Tensor] = None
         self.rebuild_w_in_col_lr(rescale_init=True)
         self.w_rec = torch.randn((self.n_rec, self.n_rec), generator=gen, device=self.device) * rec_scale
-        u0 = torch.randn((self.n_rec,), generator=gen, device=self.device)
-        self._w_rec_u = u0 / u0.norm().clamp(min=1e-6)
-        self._enforce_weight_constraints()
+        u1 = torch.randn((self.n_rec,), generator=gen, device=self.device)
+        self._w_rec_u1 = u1 / u1.norm().clamp(min=1e-6)
+        u2 = torch.randn((self.n_rec,), generator=gen, device=self.device)
+        u2 = u2 - torch.dot(u2, self._w_rec_u1) * self._w_rec_u1
+        self._w_rec_u2 = u2 / u2.norm().clamp(min=1e-6)
         # Positive tonic bias so neurons start firing smoothly around ~8-14 Hz (never dead!)
         self.b_rec = torch.full((self.n_rec,), 0.65, device=self.device, dtype=torch.float32)
 
@@ -267,8 +269,9 @@ class EpropActorCritic:
         self.log_std = torch.full((N_CONT_ACTIONS,), cfg.init_log_std, device=self.device, dtype=torch.float32)
 
         self.w_actor_disc = torch.randn((N_DISC_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
-        # Clean low idle priors (`sigmoid([-3.0, -3.2, -6.0]) = [0.047, 0.039, 0.0025]` -> zero idle W2->W1 wrap!)
-        self.b_actor_disc = torch.tensor([-3.0, -3.2, -6.0], device=self.device, dtype=torch.float32)
+        # Clean low idle priors (`sigmoid([-3.0, -3.2, -5.5]) = [0.047, 0.039, 0.004]` -> zero idle W2->W1 wrap!)
+        self.b_actor_disc = torch.tensor([-3.0, -3.2, -5.5], device=self.device, dtype=torch.float32)
+        self._enforce_weight_constraints()
         self.p_floor = torch.tensor(cfg.p_floor_init, device=self.device, dtype=torch.float32)
 
         # Small zero-mean balanced Critic weights so L_V has zero uniform saturation pressure!
@@ -361,9 +364,9 @@ class EpropActorCritic:
 
     @torch.no_grad()
     def _enforce_weight_constraints(self) -> None:
-        """Pillar C.1 + A: Neuron-local E/I zero-DC-row-mean `w_rec`, row-L2 & 2-step power-iteration
-        spectral-norm cap (`sv_max <= 1.40` -> guarantees `spec_rad <= 1.40`!), `w_in` row-L2 `<= 3.5`,
-        and hard zeroing of masked shortcut columns."""
+        """Pillar C.1 + A + F1b: Zero-DC-row-mean `w_rec`, row-L2 cap `<= 1.5`, 2-mode orthogonal
+        rank-1 spectral deflation (`sv <= 1.60` preserving 100% of orthogonal bulk modes!),
+        readout row-L2 cap `<= 4.0`, `w_in` row-L2 `<= 3.5`, and hard zeroing of masked columns."""
         self.w_rec.fill_diagonal_(0.0)
         if self.n_rec > 1:
             row_mean = self.w_rec.sum(dim=1, keepdim=True) / float(self.n_rec - 1)
@@ -374,25 +377,54 @@ class EpropActorCritic:
             rn = self.w_rec.norm(dim=1, keepdim=True).clamp(min=1e-6)
             self.w_rec.mul_((rec_cap / rn).clamp(max=1.0))
         spec_cap = float(self.cfg.w_rec_spec_max)
-        if spec_cap > 0.0 and self.n_rec > 1:
-            u = self._w_rec_u
-            sig = 0.0
+        if spec_cap > 0.0 and self.n_rec > 2:
+            # Mode 1 power iteration + rank-1 spectral deflation (never shrinks orthogonal bulk!)
+            u1 = self._w_rec_u1
+            v1 = u1
+            sig1 = 0.0
             for _ in range(2):
-                v = self.w_rec.T @ u
-                v = v / v.norm().clamp(min=1e-6)
-                u = self.w_rec @ v
-                sig_t = u.norm()
-                sig = float(sig_t.item())
-                u = u / sig_t.clamp(min=1e-6)
-            self._w_rec_u.copy_(u)
-            if sig > spec_cap:
-                self.w_rec.mul_(spec_cap / sig)
+                v1 = self.w_rec.T @ u1
+                v1 = v1 / v1.norm().clamp(min=1e-6)
+                u1 = self.w_rec @ v1
+                s1_t = u1.norm()
+                sig1 = float(s1_t.item())
+                u1 = u1 / s1_t.clamp(min=1e-6)
+            self._w_rec_u1.copy_(u1)
+            if sig1 > spec_cap:
+                self.w_rec.sub_(torch.outer(u1, v1), alpha=(sig1 - spec_cap))
+            # Mode 2 biorthogonalized against (u1, v1) so deflating mode 2 leaves w_rec @ v1 untouched!
+            u2 = self._w_rec_u2 - torch.dot(self._w_rec_u2, u1) * u1
+            u2 = u2 / u2.norm().clamp(min=1e-6)
+            v2 = u2
+            sig2 = 0.0
+            for _ in range(2):
+                v2 = self.w_rec.T @ u2
+                v2 = v2 - torch.dot(v2, v1) * v1
+                v2 = v2 / v2.norm().clamp(min=1e-6)
+                u2 = self.w_rec @ v2
+                u2 = u2 - torch.dot(u2, u1) * u1
+                s2_t = u2.norm()
+                sig2 = float(s2_t.item())
+                u2 = u2 / s2_t.clamp(min=1e-6)
+            self._w_rec_u2.copy_(u2)
+            if sig2 > spec_cap:
+                self.w_rec.sub_(torch.outer(u2, v2), alpha=(sig2 - spec_cap))
+            if sig1 > spec_cap or sig2 > spec_cap:
+                self.w_rec.fill_diagonal_(0.0)
+                row_mean = self.w_rec.sum(dim=1, keepdim=True) / float(self.n_rec - 1)
+                self.w_rec.sub_(row_mean)
+                self.w_rec.fill_diagonal_(0.0)
         if self.w_in_active_mask is not None:
             self.w_in.mul_(self.w_in_active_mask)
         in_cap = float(self.cfg.w_in_row_norm_max)
         if in_cap > 0.0:
             in_n = self.w_in.norm(dim=1, keepdim=True).clamp(min=1e-6)
             self.w_in.mul_((in_cap / in_n).clamp(max=1.0))
+        # Per-head readout L2 norm cap (`<= 4.0`) prevents any single rare button from hijacking L_sup/L_pi!
+        mu_n = self.w_actor_mu.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        self.w_actor_mu.mul_((4.0 / mu_n).clamp(max=1.0))
+        disc_n = self.w_actor_disc.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        self.w_actor_disc.mul_((4.0 / disc_n).clamp(max=1.0))
 
     @torch.no_grad()
     def rebuild_w_in_col_lr(self, rescale_init: bool = False) -> None:
@@ -414,23 +446,25 @@ class EpropActorCritic:
         ego_start = d_vis + d_lmu + d_hipp
         eff_start = ego_start + 30
 
-        # Active slices: wide, (fov), lmu(48), hipp(14), active_ego(25 = ego[3:8] + ego[10:30])
+        # Active slices: wide, (fov), lmu(48), hipp(14), ego_vit_ammo_wpn(16), dedicated keys(9) = 6% share!
         if d_fov > 0:
             active_slices = [
-                (0, d_wide, 0.468, d_wide),
+                (0, d_wide, 0.448, d_wide),
                 (d_wide, d_vis, 0.300, d_fov),
                 (d_vis, d_vis + d_lmu, 0.072, d_lmu),
                 (d_vis + d_lmu, ego_start, 0.080, d_hipp),
-                (ego_start + 3, ego_start + 8, 0.080, 25),
-                (ego_start + 10, eff_start, 0.080, 25),
+                (ego_start + 3, ego_start + 8, 0.040, 16),
+                (ego_start + 10, ego_start + 21, 0.040, 16),
+                (ego_start + 21, eff_start, 0.060, 9),
             ]
         else:
             active_slices = [
-                (0, d_wide, 0.768, d_wide),
+                (0, d_wide, 0.748, d_wide),
                 (d_vis, d_vis + d_lmu, 0.072, d_lmu),
                 (d_vis + d_lmu, ego_start, 0.080, d_hipp),
-                (ego_start + 3, ego_start + 8, 0.080, 25),
-                (ego_start + 10, eff_start, 0.080, 25),
+                (ego_start + 3, ego_start + 8, 0.040, 16),
+                (ego_start + 10, ego_start + 21, 0.040, 16),
+                (ego_start + 21, eff_start, 0.060, 9),
             ]
 
         col_init = torch.zeros((1, self.d_in), device=self.device, dtype=torch.float32)
@@ -802,8 +836,12 @@ class EpropActorCritic:
     @torch.no_grad()
     def commit_slow_traces(self) -> None:
         """Accumulate the pending step's `(L_pi, e_bar, z_filt)` into slow TD(lambda) traces."""
-        w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu
-        w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
+        w_mu_raw = self.B_mu if self.B_mu is not None else self.w_actor_mu
+        w_disc_raw = self.B_disc if self.B_disc is not None else self.w_actor_disc
+        w_mu_c = w_mu_raw - w_mu_raw.mean(dim=1, keepdim=True)
+        w_disc_c = w_disc_raw - w_disc_raw.mean(dim=1, keepdim=True)
+        w_mu_fb = w_mu_c / w_mu_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
+        w_disc_fb = w_disc_c / w_disc_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
         w_crit_fb = self.B_critic if self.B_critic is not None else self.w_critic
 
         L_pi = self.pending_g_mu @ w_mu_fb + self.pending_g_disc @ w_disc_fb  # [B, N_rec]
@@ -1038,13 +1076,20 @@ class EpropActorCritic:
                 )
                 err_mu_bc = tgt_cont - torch.tanh(bc_mu_pred)
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Match warm-start rare-button weighting (`pos_w_use=4.0`, `wpn=6/5` -> zero idle W2->W1 wrap!)
-                pos_w_bc = torch.tensor([1.0, 4.0, 6.0], device=self.device, dtype=torch.float32)
-                neg_w_bc = torch.tensor([1.0, 1.0, 5.0], device=self.device, dtype=torch.float32)
+                # Balanced rare-button weighting + idle-negative deadband on wpn_sw (`p < 5e-4` -> zero runaway!)
+                pos_w_bc = torch.tensor([1.0, 4.0, 4.0], device=self.device, dtype=torch.float32)
+                neg_w_bc = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
+                idle_wpn_bc = (tgt_disc[:, 2] < 0.5) & (bc_disc_probs[:, 2] < 5e-4)
+                err_disc_bc[:, 2] = torch.where(idle_wpn_bc, torch.zeros_like(err_disc_bc[:, 2]), err_disc_bc[:, 2])
 
-                w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu
+                w_mu_raw = self.B_mu if self.B_mu is not None else self.w_actor_mu
+                w_disc_raw = self.B_disc if self.B_disc is not None else self.w_actor_disc
+                w_mu_c = w_mu_raw - w_mu_raw.mean(dim=1, keepdim=True)
+                w_disc_c = w_disc_raw - w_disc_raw.mean(dim=1, keepdim=True)
+                w_mu_fb = w_mu_c / w_mu_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
+                w_disc_fb = w_disc_c / w_disc_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
                 L_bc = err_mu_bc @ w_mu_fb + err_disc_bc @ w_disc_fb
                 L_bc = L_bc - L_bc.mean(dim=1, keepdim=True)
 
@@ -1085,18 +1130,24 @@ class EpropActorCritic:
             self._acc_b_disc.mul_(inv_acc)
 
             hid_grads = [self._acc_w_in, self._acc_w_rec, self._acc_b_rec]
-            out_grads = [self._acc_w_mu, self._acc_b_mu, self._acc_log_std, self._acc_w_disc, self._acc_b_disc]
+            mu_grads = [self._acc_w_mu, self._acc_b_mu, self._acc_log_std]
+            disc_grads = [self._acc_w_disc, self._acc_b_disc]
             hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
-            out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
+            mu_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in mu_grads), 1e-12))
+            disc_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in disc_grads), 1e-12))
             if hid_norm > self.cfg.max_grad_norm:
                 sc_h = self.cfg.max_grad_norm / hid_norm
                 for g in hid_grads:
                     g.mul_(sc_h)
-            if out_norm > self.cfg.max_grad_norm:
-                sc_o = self.cfg.max_grad_norm / out_norm
-                for g in out_grads:
-                    g.mul_(sc_o)
-            total_norm = math.hypot(hid_norm, out_norm)
+            if mu_norm > self.cfg.max_grad_norm:
+                sc_m = self.cfg.max_grad_norm / mu_norm
+                for g in mu_grads:
+                    g.mul_(sc_m)
+            if disc_norm > self.cfg.max_grad_norm:
+                sc_d = self.cfg.max_grad_norm / disc_norm
+                for g in disc_grads:
+                    g.mul_(sc_d)
+            total_norm = math.hypot(hid_norm, math.hypot(mu_norm, disc_norm))
 
             self.opt_step += 1
             lr_out = self.cfg.lr * lr_scale
@@ -1105,7 +1156,6 @@ class EpropActorCritic:
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
             self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
-            self._enforce_weight_constraints()
             self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
 
             # Gentle per-population excitability homeostasis: `[1.5, 24.0] Hz` on LIF, `[0.35, 24.0] Hz` on ALIF
@@ -1124,6 +1174,7 @@ class EpropActorCritic:
             self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
             self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
             self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
+            self._enforce_weight_constraints()
 
             self._acc_w_in.zero_()
             self._acc_w_rec.zero_()
@@ -1212,16 +1263,22 @@ class EpropActorCritic:
         pred_cont = torch.tanh(mu_pred)
         # Canonical-link natural continuous readout error (`R4-5`): drops `(1 - pred_cont^2)` Jacobian killer!
         err_mu = tgt_cont - pred_cont
-        # Class-balanced rare-button BCE weighting (`pos_w_use=4.0`, `wpn=6/5` -> zero idle W2->W1 wrap!)
+        # Class-balanced rare-button BCE weighting + idle-negative deadband on wpn_sw (`p < 5e-4` -> zero runaway!)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([1.0, 4.0, 6.0], device=self.device, dtype=torch.float32)
-        neg_w = torch.tensor([1.0, 1.0, 5.0], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([1.0, 4.0, 4.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
+        idle_wpn = (tgt_disc[:, 2] < 0.5) & (disc_probs[:, 2] < 5e-4)
+        err_disc[:, 2] = torch.where(idle_wpn, torch.zeros_like(err_disc[:, 2]), err_disc[:, 2])
 
         inv_b = 1.0 / float(self.B)
-        w_mu_fb = self.B_mu if self.B_mu is not None else self.w_actor_mu
-        w_disc_fb = self.B_disc if self.B_disc is not None else self.w_actor_disc
+        w_mu_raw = self.B_mu if self.B_mu is not None else self.w_actor_mu
+        w_disc_raw = self.B_disc if self.B_disc is not None else self.w_actor_disc
+        w_mu_c = w_mu_raw - w_mu_raw.mean(dim=1, keepdim=True)
+        w_disc_c = w_disc_raw - w_disc_raw.mean(dim=1, keepdim=True)
+        w_mu_fb = w_mu_c / w_mu_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
+        w_disc_fb = w_disc_c / w_disc_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
         L_sup = err_mu @ w_mu_fb + err_disc @ w_disc_fb
         L_sup = L_sup - L_sup.mean(dim=1, keepdim=True)
 
@@ -1256,17 +1313,23 @@ class EpropActorCritic:
             self._acc_b_disc.mul_(inv_acc)
 
             hid_grads = [self._acc_w_in, self._acc_w_rec, self._acc_b_rec]
-            out_grads = [self._acc_w_mu, self._acc_b_mu, self._acc_w_disc, self._acc_b_disc]
+            mu_grads = [self._acc_w_mu, self._acc_b_mu]
+            disc_grads = [self._acc_w_disc, self._acc_b_disc]
             hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
-            out_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in out_grads), 1e-12))
+            mu_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in mu_grads), 1e-12))
+            disc_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in disc_grads), 1e-12))
             if hid_norm > self.cfg.max_grad_norm:
                 sc_h = self.cfg.max_grad_norm / hid_norm
                 for g in hid_grads:
                     g.mul_(sc_h)
-            if out_norm > self.cfg.max_grad_norm:
-                sc_o = self.cfg.max_grad_norm / out_norm
-                for g in out_grads:
-                    g.mul_(sc_o)
+            if mu_norm > self.cfg.max_grad_norm:
+                sc_m = self.cfg.max_grad_norm / mu_norm
+                for g in mu_grads:
+                    g.mul_(sc_m)
+            if disc_norm > self.cfg.max_grad_norm:
+                sc_d = self.cfg.max_grad_norm / disc_norm
+                for g in disc_grads:
+                    g.mul_(sc_d)
 
             self.opt_step += 1
             lr_out = self.cfg.lr * lr_scale
@@ -1275,7 +1338,6 @@ class EpropActorCritic:
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
             self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
-            self._enforce_weight_constraints()
             self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
 
             # Gentle per-population excitability homeostasis: `[1.5, 24.0] Hz` on LIF, `[0.35, 24.0] Hz` on ALIF
@@ -1291,6 +1353,7 @@ class EpropActorCritic:
             self.opt_b_mu.step(self.b_actor_mu, self._acc_b_mu, lr_out, self.opt_step, eps=1e-6)
             self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
             self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
+            self._enforce_weight_constraints()
 
             self._acc_w_in.zero_()
             self._acc_w_rec.zero_()
