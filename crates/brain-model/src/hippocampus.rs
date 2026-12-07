@@ -199,6 +199,8 @@ pub struct HexSspCore {
     vis_f_im: Vec<f32>,
     vis_c_re: Vec<f32>,
     vis_c_im: Vec<f32>,
+    rec_f_re: Vec<f32>,
+    rec_f_im: Vec<f32>,
     wall_f_re: Vec<f32>,
     wall_f_im: Vec<f32>,
     sal_f_re: Vec<f32>,
@@ -289,6 +291,8 @@ impl HexSspCore {
             vis_f_im: vec![0.0; m_bins],
             vis_c_re: vec![0.0; m_bins],
             vis_c_im: vec![0.0; m_bins],
+            rec_f_re: vec![0.0; m_bins],
+            rec_f_im: vec![0.0; m_bins],
             wall_f_re: vec![0.0; m_bins],
             wall_f_im: vec![0.0; m_bins],
             sal_f_re: vec![0.0; m_bins],
@@ -323,6 +327,8 @@ impl HexSspCore {
         self.vis_f_im.fill(0.0);
         self.vis_c_re.fill(0.0);
         self.vis_c_im.fill(0.0);
+        self.rec_f_re.fill(0.0);
+        self.rec_f_im.fill(0.0);
         self.wall_f_re.fill(0.0);
         self.wall_f_im.fill(0.0);
         self.sal_f_re.fill(0.0);
@@ -570,19 +576,50 @@ impl HexSspCore {
             self.loop_closures += 1;
         }
 
-        // 3. Multi-scale HexSSP Visited Map & Novelty
+        // 3. Multi-scale HexSSP Visited Map, Path-Length Recency Trace (`rec_f`), & Novelty
+        let w_dx = 80.0 * hd_cos;
+        let w_dy = 80.0 * hd_sin;
+        let mut wp_re = vec![0.0_f32; self.m_bins];
+        let mut wp_im = vec![0.0_f32; self.m_bins];
+        let rec_decay = (-speed_sum / 160.0).exp();
         let mut fam_f_sum = 0.0_f32;
         let mut fam_c_sum = 0.0_f32;
+        let mut rec_f_sum = 0.0_f32;
+        let mut ff_a_sum = 0.0_f32;
+        let mut rc_a_sum = 0.0_f32;
         for m in 0..self.m_bins {
+            let ph = w_dx * self.wx_fine[m] + w_dy * self.wy_fine[m];
+            let (si, sr) = ph.sin_cos();
+            let wr = self.pos_f_re[m] * sr - self.pos_f_im[m] * si;
+            let wi = self.pos_f_re[m] * si + self.pos_f_im[m] * sr;
+            wp_re[m] = wr;
+            wp_im[m] = wi;
+
             self.vis_f_re[m] *= 0.9992;
             self.vis_f_im[m] *= 0.9992;
             self.vis_c_re[m] *= 0.9996;
             self.vis_c_im[m] *= 0.9996;
+            self.rec_f_re[m] *= rec_decay;
+            self.rec_f_im[m] *= rec_decay;
+
             fam_f_sum += self.vis_f_re[m] * self.pos_f_re[m] + self.vis_f_im[m] * self.pos_f_im[m];
             fam_c_sum += self.vis_c_re[m] * self.pos_c_re[m] + self.vis_c_im[m] * self.pos_c_im[m];
+            rec_f_sum += self.rec_f_re[m] * self.pos_f_re[m] + self.rec_f_im[m] * self.pos_f_im[m];
+            ff_a_sum += self.vis_f_re[m] * wr + self.vis_f_im[m] * wi;
+            rc_a_sum += self.rec_f_re[m] * wr + self.rec_f_im[m] * wi;
         }
         let fam_fine = (fam_f_sum * self.inv_m).clamp(0.0, 1.0);
         let fam_coarse = (fam_c_sum * self.inv_m).clamp(0.0, 1.0);
+        let rec_fam = (rec_f_sum * self.inv_m).clamp(0.0, 1.0);
+        let ff_a = (ff_a_sum * self.inv_m).clamp(0.0, 1.0);
+        let rc_a = (rc_a_sum * self.inv_m).clamp(0.0, 1.0);
+        let ahead_rev = if speed_sum > 4.0 {
+            (ff_a - rc_a).max(0.0)
+        } else {
+            0.0
+        };
+        let revisit = (fam_fine - rec_fam).max(0.0).max(ahead_rev);
+
         let nov_fine = (1.0 - fam_fine).clamp(0.0, 1.0);
         let nov_coarse = (1.0 - fam_coarse).clamp(0.0, 1.0);
         let novelty = (0.65 * nov_fine + 0.35 * nov_coarse).clamp(0.0, 1.0);
@@ -590,11 +627,14 @@ impl HexSspCore {
 
         let wf = 0.48 * nov_fine;
         let wc = 0.32 * nov_coarse;
+        let wr_g = 0.48 * (1.0 - rec_fam);
         for m in 0..self.m_bins {
             self.vis_f_re[m] += wf * self.pos_f_re[m];
             self.vis_f_im[m] += wf * self.pos_f_im[m];
             self.vis_c_re[m] += wc * self.pos_c_re[m];
             self.vis_c_im[m] += wc * self.pos_c_im[m];
+            self.rec_f_re[m] += wr_g * self.pos_f_re[m];
+            self.rec_f_im[m] += wr_g * self.pos_f_im[m];
         }
 
         if novelty > 0.65 && vsp_std > 0.025 && dist_last_write > 120.0 {
@@ -610,21 +650,11 @@ impl HexSspCore {
         let mean_speed = speed_sum / (subtic_motion.len().max(1) as f32);
 
         // 4. Lift-gated, USE-suppressed proprioceptive wall stamping at `80.0u` (`== WF_STEP`)
-        let w_dx = 80.0 * hd_cos;
-        let w_dy = 80.0 * hd_sin;
         let mut cur_w_sum = 0.0_f32;
-        let mut wp_re = vec![0.0_f32; self.m_bins];
-        let mut wp_im = vec![0.0_f32; self.m_bins];
         for m in 0..self.m_bins {
             self.wall_f_re[m] *= 0.9994;
             self.wall_f_im[m] *= 0.9994;
-            let ph = w_dx * self.wx_fine[m] + w_dy * self.wy_fine[m];
-            let (si, sr) = ph.sin_cos();
-            let wr = self.pos_f_re[m] * sr - self.pos_f_im[m] * si;
-            let wi = self.pos_f_re[m] * si + self.pos_f_im[m] * sr;
-            wp_re[m] = wr;
-            wp_im[m] = wi;
-            cur_w_sum += self.wall_f_re[m] * wr + self.wall_f_im[m] * wi;
+            cur_w_sum += self.wall_f_re[m] * wp_re[m] + self.wall_f_im[m] * wp_im[m];
         }
         let cur_w = (cur_w_sum * self.inv_m).clamp(0.0, 1.0);
         if tactile_stall_any && self.use_recent == 0 {
@@ -635,7 +665,7 @@ impl HexSspCore {
             }
         }
 
-        // 5. Consumable `M_unresolved_door` episodic affordance memory (stored in `sal_f`, zero GPS!)
+        // 5. Consumable `M_unresolved_door` episodic affordance memory (guarded against known solid walls `cur_w < 0.35`!)
         let mut cur_sal_sum = 0.0_f32;
         for m in 0..self.m_bins {
             self.sal_f_re[m] *= 0.9995;
@@ -643,7 +673,7 @@ impl HexSspCore {
             cur_sal_sum += self.sal_f_re[m] * self.pos_f_re[m] + self.sal_f_im[m] * self.pos_f_im[m];
         }
         let cur_goal = (cur_sal_sum * self.inv_m).clamp(0.0, 1.5);
-        let stamp_door = tactile_stall_any && self.use_recent > 0;
+        let stamp_door = tactile_stall_any && self.use_recent > 0 && cur_w < 0.35;
         let consume_door = !tactile_stall_any && mean_speed > 1.8 && cur_goal > 0.15;
         let sal_delta = if stamp_door {
             0.60 * (1.0 - cur_goal.clamp(0.0, 1.0))
@@ -724,9 +754,32 @@ impl HexSspCore {
         g_front[center_idx] = 0.95;
         g_goal[center_idx] = 0.95;
 
+        let mut wb_near = 0.0_f32;
+        for iy in (WF_HALF - 2)..=(WF_HALF + 2) {
+            let row = iy * WF_RES;
+            for ix in (WF_HALF - 2)..=(WF_HALF + 2) {
+                let idx = row + ix;
+                if idx != center_idx {
+                    let wb_v = ((wall_grid[idx] - 0.18) / 0.35).clamp(0.0, 1.0);
+                    if wb_v > wb_near {
+                        wb_near = wb_v;
+                    }
+                }
+            }
+        }
+        let fr_gate = ((revisit - 0.12) / 0.20)
+            .clamp(0.0, 1.0)
+            .max((wb_near * 2.0).clamp(0.0, 1.0));
+
         let wf_frontier = Self::propagate_wavefront(&g_front, &src_frontier);
         let wf_salient = Self::propagate_wavefront(&g_goal, &src_goal);
-        let (fr_cos, fr_sin, fr_mag) = Self::extract_egocentric_dir(&wf_frontier, hd_cos, hd_sin);
+        let (fr_cos_raw, fr_sin_raw, fr_mag_raw) =
+            Self::extract_egocentric_dir(&wf_frontier, hd_cos, hd_sin);
+        let (fr_cos, fr_sin, fr_mag) = (
+            fr_cos_raw * fr_gate,
+            fr_sin_raw * fr_gate,
+            fr_mag_raw * fr_gate,
+        );
         let (sal_cos, sal_sin, sal_mag) = Self::extract_egocentric_dir(&wf_salient, hd_cos, hd_sin);
 
         // 7. Online Voja + PES Place Cells (`place_safety`)
@@ -1109,6 +1162,8 @@ impl<B: ComputeBackend> Hippocampus<B> {
         m.insert("hipp.core.vis_f_im".into(), self.core.vis_f_im.clone());
         m.insert("hipp.core.vis_c_re".into(), self.core.vis_c_re.clone());
         m.insert("hipp.core.vis_c_im".into(), self.core.vis_c_im.clone());
+        m.insert("hipp.core.rec_f_re".into(), self.core.rec_f_re.clone());
+        m.insert("hipp.core.rec_f_im".into(), self.core.rec_f_im.clone());
         m.insert("hipp.core.wall_f_re".into(), self.core.wall_f_re.clone());
         m.insert("hipp.core.wall_f_im".into(), self.core.wall_f_im.clone());
         m.insert("hipp.core.sal_f_re".into(), self.core.sal_f_re.clone());
@@ -1176,6 +1231,8 @@ impl<B: ComputeBackend> Hippocampus<B> {
         cp("hipp.core.vis_f_im", &mut self.core.vis_f_im);
         cp("hipp.core.vis_c_re", &mut self.core.vis_c_re);
         cp("hipp.core.vis_c_im", &mut self.core.vis_c_im);
+        cp("hipp.core.rec_f_re", &mut self.core.rec_f_re);
+        cp("hipp.core.rec_f_im", &mut self.core.rec_f_im);
         cp("hipp.core.wall_f_re", &mut self.core.wall_f_re);
         cp("hipp.core.wall_f_im", &mut self.core.wall_f_im);
         cp("hipp.core.sal_f_re", &mut self.core.sal_f_re);
@@ -1258,17 +1315,17 @@ mod tests {
         let sal_after = h.sal_f_re.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(sal_after < sal_before * 0.5, "sal_before={sal_before}, sal_after={sal_after}");
 
-        // 2. T1: Straight 800u corridor -> frontier_cos > +0.85 continuously!
+        // 2. T1: Fresh straight 800u corridor -> revisit+wall gate stays 0.0 (zero smooth-turn velocity lag!)
         h.reset();
         let fwd_motion = [[8.0, 0.0, 0.0, 0.0]; 4];
-        let mut min_cos = 1.0_f32;
+        let mut max_mag = 0.0_f32;
         for step in 0..25 {
             let (c, _) = h.step(&fwd_motion, &vsp, 0.8, 0.0, 0.0);
             if step >= 2 {
-                min_cos = min_cos.min(c.frontier_cos);
+                max_mag = max_mag.max(c.frontier_mag);
             }
         }
-        assert!(min_cos > 0.85, "T1 straight corridor frontier inverted: min_cos={min_cos}");
+        assert!(max_mag < 1e-4, "T1 fresh corridor leaked ungated frontier: max_mag={max_mag}");
 
         // 3. T2a: 1-wall front bump (USE=0) -> turns away from wall (`fr_cos < 0.05`)!
         for _ in 0..5 {

@@ -232,6 +232,8 @@ class BatchedHexSSPHippocampus:
         self.vis_f_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.vis_c_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.vis_c_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
+        self.rec_f_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
+        self.rec_f_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.wall_f_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.wall_f_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.sal_f_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
@@ -273,6 +275,8 @@ class BatchedHexSSPHippocampus:
             self.vis_f_im.zero_()
             self.vis_c_re.zero_()
             self.vis_c_im.zero_()
+            self.rec_f_re.zero_()
+            self.rec_f_im.zero_()
             self.wall_f_re.zero_()
             self.wall_f_im.zero_()
             self.sal_f_re.zero_()
@@ -307,6 +311,8 @@ class BatchedHexSSPHippocampus:
         self.vis_f_im[m] = 0.0
         self.vis_c_re[m] = 0.0
         self.vis_c_im[m] = 0.0
+        self.rec_f_re[m] = 0.0
+        self.rec_f_im[m] = 0.0
         self.wall_f_re[m] = 0.0
         self.wall_f_im[m] = 0.0
         self.sal_f_re[m] = 0.0
@@ -529,26 +535,44 @@ class BatchedHexSSPHippocampus:
         self.pos_c_re, self.pos_c_im = self._cmul(self.pos_c_re, self.pos_c_im, cc_re, cc_im)
         self.last_loop_closures += lc_trigger.long()
 
-        # 3. Multi-Scale HexSSP Visited Map & Novelty
+        # 3. Multi-Scale HexSSP Visited Map, Path-Length Recency Trace (`rec_f`), & Novelty
+        w_dx = 80.0 * hd_cos
+        w_dy = 80.0 * hd_sin
+        ws_re, ws_im = self._encode_shift(w_dx, w_dy, self.wx_fine, self.wy_fine)
+        wp_re, wp_im = self._cmul(self.pos_f_re, self.pos_f_im, ws_re, ws_im)
+
         self.vis_f_re.mul_(0.9992)
         self.vis_f_im.mul_(0.9992)
         self.vis_c_re.mul_(0.9996)
         self.vis_c_im.mul_(0.9996)
+        # Path-length recency decay (`1.0` when stationary -> zero false revisit triggers during duels/waits!)
+        rec_decay = torch.exp(-speed_sum / 160.0).unsqueeze(1)
+        self.rec_f_re.mul_(rec_decay)
+        self.rec_f_im.mul_(rec_decay)
 
         fam_fine = ((self.vis_f_re * self.pos_f_re + self.vis_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
         fam_coarse = ((self.vis_c_re * self.pos_c_re + self.vis_c_im * self.pos_c_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
+        rec_fam = ((self.rec_f_re * self.pos_f_re + self.rec_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
+        ff_a = ((self.vis_f_re * wp_re + self.vis_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
+        rc_a = ((self.rec_f_re * wp_re + self.rec_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
+        ahead_rev = (ff_a - rc_a).clamp(min=0.0) * (speed_sum > 4.0).float()
+        revisit = torch.maximum((fam_fine - rec_fam).clamp(min=0.0), ahead_rev)
+
         nov_fine = (1.0 - fam_fine).clamp(0.0, 1.0)
         nov_coarse = (1.0 - fam_coarse).clamp(0.0, 1.0)
         novelty = (0.65 * nov_fine + 0.35 * nov_coarse).clamp(0.0, 1.0)
         local_fam = 1.0 - novelty
 
-        # Novelty-gated write into visited maps
+        # Novelty-gated write into visited & recency maps
         wf = (0.48 * nov_fine).unsqueeze(1)
         wc = (0.32 * nov_coarse).unsqueeze(1)
+        wr = (0.48 * (1.0 - rec_fam)).unsqueeze(1)
         self.vis_f_re.add_(wf * self.pos_f_re)
         self.vis_f_im.add_(wf * self.pos_f_im)
         self.vis_c_re.add_(wc * self.pos_c_re)
         self.vis_c_im.add_(wc * self.pos_c_im)
+        self.rec_f_re.add_(wr * self.pos_f_re)
+        self.rec_f_im.add_(wr * self.pos_f_im)
 
         # Write to Voja visual loop-closure memory branchlessly ONLY when novel + distinctive + >120u apart!
         lc_write = (novelty > 0.65) & (vsp_std > 0.025) & (dist_last_write > 120.0)
@@ -565,21 +589,17 @@ class BatchedHexSSPHippocampus:
         # 4. Lift-Gated, USE-Suppressed Proprioceptive Wall Stamping at `80.0u` (`== WF_STEP`, branchless!)
         self.wall_f_re.mul_(0.9994)
         self.wall_f_im.mul_(0.9994)
-        w_dx = 80.0 * hd_cos
-        w_dy = 80.0 * hd_sin
-        ws_re, ws_im = self._encode_shift(w_dx, w_dy, self.wx_fine, self.wy_fine)
-        wp_re, wp_im = self._cmul(self.pos_f_re, self.pos_f_im, ws_re, ws_im)
         cur_w = ((self.wall_f_re * wp_re + self.wall_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
         stamp_wall = tactile_stall_any & (self.use_recent == 0)
         w_gain = (stamp_wall.float() * 0.65 * (1.0 - cur_w)).unsqueeze(1)
         self.wall_f_re.add_(w_gain * wp_re)
         self.wall_f_im.add_(w_gain * wp_im)
 
-        # 5. Consumable `M_unresolved_door` Episodic Affordance Memory (stored in `sal_f`, zero GPS!)
+        # 5. Consumable `M_unresolved_door` Episodic Affordance Memory (guarded against known solid walls `cur_w < 0.35`!)
         self.sal_f_re.mul_(0.9995)
         self.sal_f_im.mul_(0.9995)
         cur_goal = ((self.sal_f_re * self.pos_f_re + self.sal_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
-        stamp_door = tactile_stall_any & (self.use_recent > 0)
+        stamp_door = tactile_stall_any & (self.use_recent > 0) & (cur_w < 0.35)
         consume_door = (~tactile_stall_any) & (mean_speed > 1.8) & (cur_goal > 0.15)
         sal_delta = (
             stamp_door.float() * 0.60 * (1.0 - cur_goal.clamp(0.0, 1.0))
@@ -622,6 +642,16 @@ class BatchedHexSSPHippocampus:
 
         wf_frontier, wf_salient = self._propagate_wavefront_pair(g_front, g_goal, src_frontier, src_goal)
         fr_cos, fr_sin, fr_mag = self._extract_egocentric_dir(wf_frontier, hd_cos, hd_sin)
+        # Gate frontier cues by delayed revisit OR local 5x5 wall proximity -> zero smooth-turn velocity lag!
+        c_wf = self.wf_half
+        wb_near = wb[:, 0, c_wf - 2 : c_wf + 3, c_wf - 2 : c_wf + 3].amax(dim=(1, 2))
+        fr_gate = torch.maximum(
+            ((revisit - 0.12) / 0.20).clamp(0.0, 1.0),
+            (wb_near * 2.0).clamp(0.0, 1.0),
+        )
+        fr_cos = fr_cos * fr_gate
+        fr_sin = fr_sin * fr_gate
+        fr_mag = fr_mag * fr_gate
         sal_cos, sal_sin, sal_mag = self._extract_egocentric_dir(wf_salient, hd_cos, hd_sin)
 
         # 7. Online Voja + PES Place Cells (`place_safety`, branchless!)

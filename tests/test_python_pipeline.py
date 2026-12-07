@@ -278,14 +278,14 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     turn90_s = torch.zeros((1, 4, 4))
     turn90_s[:, :, 2] = 22.5  # 4 * 22.5 = 90 deg left
 
-    # T1: Straight 800u corridor -> fr_cos > +0.85 continuously
+    # T1: Fresh straight 800u corridor -> revisit+wall gate stays 0.0 (zero smooth-turn velocity lag!)
     h_topo.reset_mask()
-    t1_cos = []
+    t1_mag = []
     for st in range(25):
         c, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
         if st >= 2:
-            t1_cos.append(float(c[0, 2].item()))
-    assert min(t1_cos) > 0.85, f"F0b T1 straight failed: min fr_cos={min(t1_cos):.3f}"
+            t1_mag.append(float(c[0, 4].item()))
+    assert max(t1_mag) < 1e-4, f"F0b T1 fresh corridor leaked ungated frontier: max fr_mag={max(t1_mag):.4f}"
 
     # T2a: 1-wall front bump (USE=0) -> turns away from wall (`fr_cos < 0.05`)
     for _ in range(5):

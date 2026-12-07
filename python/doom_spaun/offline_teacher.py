@@ -753,6 +753,17 @@ class OfflineMultiMapTeacher:
                     fwd_nav = 0.32
                 else:
                     fwd_nav = 0.0
+                # Gate F2c: Student-stall wall-escape supervision (breaks nose-into-wall attractor & aligns with gated fr_sin!)
+                if (
+                    (not (tgt.kind in ("door", "lift", "trigger", "exit") and dist_t < 96.0))
+                    and d_c < 8.5
+                    and moved < 3.5
+                ):
+                    fwd_nav = -0.35
+                    esc_sign = 1.0 if rel_ccw >= 0.0 else -1.0
+                    if abs(rel_ccw) < 0.25:
+                        esc_sign = 1.0 if (d_l + d_fl) >= (d_r + d_fr) else -1.0
+                    turn_deg = esc_sign * 28.0
                 str_nav = 0.0
                 if not in_slime and not near_drop:
                     if d_l < 9.0 and d_r > 14.0:
