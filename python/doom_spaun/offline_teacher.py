@@ -412,8 +412,8 @@ class OfflineMultiMapTeacher:
                 fwd = -0.80
             elif took_dmg or h_px > 50.0:
                 fwd = -0.45
-            elif h_px < 20.0 and d_c > 14.0:
-                fwd = 0.45
+            elif h_px < 38.0 and d_c > 14.0:
+                fwd = 0.45 if h_px < 20.0 else 0.35
             else:
                 fwd = 0.0
             if self.nav is not None and not in_slime and abs(fwd) > 0.1:
@@ -474,8 +474,8 @@ class OfflineMultiMapTeacher:
                     for dd in (36.0, 68.0)
                 )
             )
-            # Stand completely still for slow bridge/stair waits (>10 steps) or pit ahead; creep gently through rising doors!
-            act[0] = 0.0 if (pit_ahead or self.use_wait_steps > 10) else (0.55 if d_c > 8.0 else 0.20)
+            # Stand completely still for slow bridge/stair waits (>10 steps) or pit ahead; push cleanly (>0.22 deadzone!) through rising doors!
+            act[0] = 0.0 if (pit_ahead or self.use_wait_steps > 10) else (0.55 if d_c > 8.0 else 0.38)
             act[1] = 0.0
             act[2] = 0.0
             return act
@@ -679,12 +679,11 @@ class OfflineMultiMapTeacher:
                     is_use_ready = (self.node_cooldown.get(tgt.idx, 0) <= self.step_i) and (not already_trig)
                     use_reach = 48.0 if is_wall_switch else 54.0
                     cur_reach_dist = dist_wall if is_wall_switch else dist_t
-                    # If approaching a door and depth buffer clearly sees far open hallway beyond it, walk straight through!
+                    # If approaching/inside a door and depth buffer clearly sees far open hallway beyond it, walk straight through!
                     door_already_open = (
                         tgt.kind == "door"
-                        and dist_t < 54.0
-                        and abs(rel_ccw) < 0.35
                         and d_c > 17.0
+                        and ((dist_t < 54.0 and abs(rel_ccw) < 0.55) or dist_t < 28.0)
                     )
                     if door_already_open:
                         cd_until = self.step_i + 20
@@ -692,10 +691,10 @@ class OfflineMultiMapTeacher:
                             if nd_c.kind == "door" and math.hypot(nd_c.x - tgt.x, nd_c.y - tgt.y) < 72.0:
                                 self.node_cooldown[nd_c.idx] = cd_until
                     elif tgt.interact == "use" and cur_reach_dist < use_reach and is_use_ready:
-                        # Narrow 32u wall switches require dead-center alignment (`8 deg`) for DOOM's `P_UseLines` ray!
-                        aim_tol = 0.14 if is_wall_switch else 0.42
+                        # Narrow 32u wall switches require dead-center alignment (`8 deg`); doors tolerate `31 deg`!
+                        aim_tol = 0.14 if is_wall_switch else 0.55
                         if abs(rel_ccw) < aim_tol:
-                            act[0] = 0.40 if cur_reach_dist > 34.0 else 0.0
+                            act[0] = 0.45 if cur_reach_dist > 20.0 else 0.28
                             act[2] = turn_deg * 0.35
                             act[4] = 1.0
                             if supervisor_mode:
@@ -725,7 +724,7 @@ class OfflineMultiMapTeacher:
                                     self.use_wait_steps = 8
                             return act
                         else:
-                            act[0] = 0.0
+                            act[0] = 0.28 if (tgt.kind == "door" and d_c > 12.0) else 0.0
                             act[2] = float(np.clip(math.degrees(rel_ccw) * 0.55, -MAX_TURN_4TIC_DEG, MAX_TURN_4TIC_DEG))
                             return act
                     elif tgt.interact == "shoot" and dist_t < 240.0 and is_use_ready:
@@ -745,11 +744,13 @@ class OfflineMultiMapTeacher:
                         self.activated_tags.add(tgt.trigger_tag)
                         self.last_plan_step = -100
 
-                # Smooth corridor navigation toward active waypoint `tgt` (always > 0.22 deadzone when advancing!)
+                # Smooth corridor navigation toward active waypoint `tgt` (always > 0.22 deadzone when open ahead!)
                 if abs(rel_ccw) < 0.45:
                     fwd_nav = 0.92 if d_c > 10.0 else 0.65
                 elif abs(rel_ccw) < 0.95:
                     fwd_nav = 0.55 if d_c > 10.0 else 0.40
+                elif abs(rel_ccw) < 1.50 and d_c > 12.0:
+                    fwd_nav = 0.32
                 else:
                     fwd_nav = 0.0
                 str_nav = 0.0

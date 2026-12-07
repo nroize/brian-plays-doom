@@ -500,7 +500,7 @@ impl HexSspCore {
             dy_tot += fv * s_h - sv * c_h;
             speed_sum += fv.hypot(sv);
 
-            if cmd_fwd > 0.35 && fv < 1.5 && dz.abs() < 0.5 {
+            if cmd_fwd > 0.22 && fv < 1.5 && dz.abs() < 0.5 {
                 tactile_stall_any = true;
             }
         }

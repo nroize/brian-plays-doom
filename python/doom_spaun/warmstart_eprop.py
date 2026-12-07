@@ -95,7 +95,7 @@ def run_warmstart(args: argparse.Namespace) -> None:
         k_substeps=args.k_substeps,
         tau_a_min=0.30,
         tau_a_max=15.00,
-        beta_a=-1.8,
+        beta_a=-1.0,
         gamma=args.gamma,
         lambda_pi=0.82,
         lambda_v=0.92,

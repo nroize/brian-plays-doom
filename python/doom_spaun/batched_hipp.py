@@ -464,8 +464,8 @@ class BatchedHexSSPHippocampus:
             dy_tot += dy_s
             speed_sum += torch.hypot(fv, sv)
 
-            # Lift-gated proprioceptive tactile stall (`|dz| < 0.5 u/tic` prevents rising-lift wall bricking!)
-            stall_s = (cmd_fwd > 0.35) & (fv < 1.5) & (dz.abs() < 0.5)
+            # Lift-gated proprioceptive tactile stall (`cmd_fwd > 0.22` matches DOOM MOVE_FORWARD deadzone; `|dz| < 0.5 u/tic` lift gate!)
+            stall_s = (cmd_fwd > 0.22) & (fv < 1.5) & (dz.abs() < 0.5)
             tactile_stall_any |= stall_s
 
         self.pose_xy[:, 0] += dx_tot

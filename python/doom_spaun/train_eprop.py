@@ -136,14 +136,19 @@ def evaluate_policy(
         beta_a=policy_src.beta_alif,
         v_th=policy_src.v_th,
         tau_out=policy_src.cfg.tau_out,
+        use_apical=(policy_src.d_ctx > 0),
+        d_vis_apical=policy_src.d_vis,
+        apical_gain=policy_src.apical_gain,
     )
     pol = EpropActorCritic(cfg_eval, batch_size=b_eval, device=device)
-    # Copy frozen weights + normalization + PopArt stats cleanly
+    # Copy frozen weights + normalization + PopArt + DSEPR002 apical weights cleanly
     pol.rho_alif.copy_(policy_src.rho_alif)
     pol._rebuild_beta_vec()
     pol.obs_mean.copy_(policy_src.obs_mean)
     pol.obs_inv_std.copy_(policy_src.obs_inv_std)
     pol.w_in.copy_(policy_src.w_in)
+    if policy_src.d_ctx > 0:
+        pol.w_apical.copy_(policy_src.w_apical)
     pol.w_rec.copy_(policy_src.w_rec)
     pol.b_rec.copy_(policy_src.b_rec)
     pol.w_actor_mu.copy_(policy_src.w_actor_mu)
@@ -387,7 +392,7 @@ def train_eprop(args: argparse.Namespace) -> None:
         k_substeps=args.k_substeps,
         tau_a_min=0.30,
         tau_a_max=15.00,
-        beta_a=-1.8,
+        beta_a=-1.0,
         gamma=args.gamma,
         lambda_pi=args.lambda_pi,
         lambda_v=args.lambda_v,

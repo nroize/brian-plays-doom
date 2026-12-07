@@ -35,6 +35,7 @@ import numpy as np
 import torch
 
 EPROP_WEIGHTS_MAGIC: bytes = b"DSEPR001"
+EPROP_WEIGHTS_MAGIC_V2: bytes = b"DSEPR002"
 
 LMU_CHANNELS: int = 8
 LMU_ORDER: int = 6
@@ -170,7 +171,7 @@ class EpropConfig:
     tau_m: float = 0.020
     tau_a_min: float = 0.30
     tau_a_max: float = 15.00
-    beta_a: float = -1.8
+    beta_a: float = -1.0
     v_th: float = 1.0
     tau_out: float = 0.040
     gamma_pd: float = 0.30
@@ -189,6 +190,10 @@ class EpropConfig:
     w_rec_row_norm_max: float = 1.5
     w_rec_spec_max: float = 1.60
     w_in_row_norm_max: float = 3.5
+    w_apical_row_norm_max: float = 2.0
+    use_apical: bool = True
+    apical_gain: float = 1.10
+    d_vis_apical: int = 0
     popart_beta: float = 0.002
     td_rms_beta: float = 0.01
     log_std_min: float = -3.1
@@ -254,7 +259,27 @@ class EpropActorCritic:
         self.w_in = torch.randn((self.n_rec, self.d_in), generator=gen, device=self.device) * in_scale
         self.w_in_col_lr: Optional[torch.Tensor] = None
         self.w_in_active_mask: Optional[torch.Tensor] = None
+        self.w_apical_active_mask: Optional[torch.Tensor] = None
+        self.w_apical_col_lr: Optional[torch.Tensor] = None
+        self.d_vis: int = 0
+        self.d_ctx: int = 0
+        self.apical_gain: float = 0.0
+        self.w_apical = torch.zeros((self.n_rec, 0), device=self.device, dtype=torch.float32)
+        self.opt_w_apical = _LocalAdamWSlot((self.n_rec, 0), self.device, weight_decay=cfg.weight_decay)
+        self._acc_w_apical = torch.zeros((self.n_rec, 0), device=self.device, dtype=torch.float32)
         self.rebuild_w_in_col_lr(rescale_init=True)
+
+        # Pillar C.3 Apical-Dendritic Multiplicative Context Gating (`DSEPR002`, strictly zero-BPTT!)
+        auto_d_vis = 0
+        non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1
+        if cfg.use_apical:
+            if int(cfg.d_vis_apical) > 0 and int(cfg.d_vis_apical) < self.d_in:
+                auto_d_vis = int(cfg.d_vis_apical)
+            elif int(cfg.d_wide) > 0 and (int(cfg.d_wide) + int(cfg.d_fov) + non_vis) == self.d_in:
+                auto_d_vis = int(cfg.d_wide) + int(cfg.d_fov)
+        if auto_d_vis > 0:
+            self._init_apical(auto_d_vis, float(cfg.apical_gain), gen=gen, alloc_batch=False)
+
         self.w_rec = torch.randn((self.n_rec, self.n_rec), generator=gen, device=self.device) * rec_scale
         u1 = torch.randn((self.n_rec,), generator=gen, device=self.device)
         self._w_rec_u1 = u1 / u1.norm().clamp(min=1e-6)
@@ -265,12 +290,13 @@ class EpropActorCritic:
         self.b_rec = torch.full((self.n_rec,), 0.65, device=self.device, dtype=torch.float32)
 
         self.w_actor_mu = torch.randn((N_CONT_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
-        self.b_actor_mu = torch.zeros((N_CONT_ACTIONS,), device=self.device, dtype=torch.float32)
+        # Positive forward init prior (`+0.35 > 0.22` DOOM deadzone) prevents bimodal fwd regression stall!
+        self.b_actor_mu = torch.tensor([0.35, 0.0, 0.0], device=self.device, dtype=torch.float32)
         self.log_std = torch.full((N_CONT_ACTIONS,), cfg.init_log_std, device=self.device, dtype=torch.float32)
 
         self.w_actor_disc = torch.randn((N_DISC_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
-        # Clean low idle priors (`sigmoid([-3.0, -3.2, -5.5]) = [0.047, 0.039, 0.004]` -> zero idle W2->W1 wrap!)
-        self.b_actor_disc = torch.tensor([-3.0, -3.2, -5.5], device=self.device, dtype=torch.float32)
+        # Clean low idle priors (`sigmoid([-3.0, -3.2, -6.5]) = [0.047, 0.039, 0.0015]` -> zero idle W2->W1 wrap!)
+        self.b_actor_disc = torch.tensor([-3.0, -3.2, -6.5], device=self.device, dtype=torch.float32)
         self._enforce_weight_constraints()
         self.p_floor = torch.tensor(cfg.p_floor_init, device=self.device, dtype=torch.float32)
 
@@ -339,12 +365,71 @@ class EpropActorCritic:
         self._alloc_batch_state(self.B)
 
     def _all_params(self) -> list[torch.Tensor]:
-        return [
+        params = [
             self.w_in, self.w_rec, self.b_rec,
             self.w_actor_mu, self.b_actor_mu, self.log_std,
             self.w_actor_disc, self.b_actor_disc,
             self.w_critic, self.b_critic,
         ]
+        if self.d_ctx > 0:
+            params.append(self.w_apical)
+        return params
+
+    @torch.no_grad()
+    def _init_apical(
+        self,
+        d_vis: int,
+        apical_gain: float,
+        gen: Optional[torch.Generator] = None,
+        alloc_batch: bool = True,
+    ) -> None:
+        """Initialize or resize Pillar C.3 Apical-Dendritic Multiplicative Context Gating (`DSEPR002`)."""
+        self.d_vis = int(d_vis)
+        self.d_ctx = int(self.d_in - self.d_vis)
+        self.apical_gain = float(apical_gain)
+        if gen is None:
+            gen = torch.Generator(device=self.device).manual_seed(self.cfg.seed + 31337)
+        active_n = max(self.d_ctx - 12, 1) if self.w_in_active_mask is not None else max(self.d_ctx, 1)
+        ap_scale = 0.08 / math.sqrt(float(active_n))
+        self.w_apical = torch.randn((self.n_rec, self.d_ctx), generator=gen, device=self.device) * ap_scale
+        if self.w_in_active_mask is not None:
+            self.w_apical_active_mask = self.w_in_active_mask[:, self.d_vis :].clone()
+            self.w_apical.mul_(self.w_apical_active_mask)
+            # Equal 1.0x LR on active context cols, 1.5x on keys(9), 0.0x on masked shortcut cols
+            col_lr = self.w_apical_active_mask.clone()
+            if self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
+                k_lo = LMU_DIM + 14 + 21
+                col_lr[0, k_lo : k_lo + 9] = 1.5
+            self.w_apical_col_lr = col_lr
+        elif self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
+            # Standard 99-dim DOOM context layout: hard-mask ego[0:3], ego[8:10], eff(7) even before set_config()!
+            ap_mask = torch.ones((1, self.d_ctx), device=self.device, dtype=torch.float32)
+            ego_c = LMU_DIM + 14
+            ap_mask[0, ego_c : ego_c + 3] = 0.0
+            ap_mask[0, ego_c + 8 : ego_c + 10] = 0.0
+            ap_mask[0, ego_c + 30 :] = 0.0
+            self.w_apical_active_mask = ap_mask
+            self.w_apical.mul_(ap_mask)
+            col_lr = ap_mask.clone()
+            col_lr[0, ego_c + 21 : ego_c + 30] = 1.5
+            self.w_apical_col_lr = col_lr
+        else:
+            self.w_apical_active_mask = None
+            self.w_apical_col_lr = None
+        self.opt_w_apical = _LocalAdamWSlot(self.w_apical.shape, self.device, weight_decay=self.cfg.weight_decay)
+        self._acc_w_apical = torch.zeros_like(self.w_apical)
+        if alloc_batch:
+            self._alloc_apical_batch_state(self.B)
+
+    def _alloc_apical_batch_state(self, B: int) -> None:
+        dev = self.device
+        dc = self.d_ctx
+        self.e_bar_ap = torch.zeros((B, self.n_rec, dc), device=dev, dtype=torch.float32)
+        self.eps_a_ap = torch.zeros((B, self.n_alif, dc), device=dev, dtype=torch.float32)
+        self.E_pi_ap = torch.zeros((B, self.n_rec, dc), device=dev, dtype=torch.float32)
+        self.E_V_ap = torch.zeros((B, self.n_rec, dc), device=dev, dtype=torch.float32)
+        self.g_ap_prev = torch.ones((B, self.n_rec), device=dev, dtype=torch.float32)
+        self.m_ap_prev = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
 
     @torch.no_grad()
     def _rebuild_beta_vec(self) -> None:
@@ -420,6 +505,13 @@ class EpropActorCritic:
         if in_cap > 0.0:
             in_n = self.w_in.norm(dim=1, keepdim=True).clamp(min=1e-6)
             self.w_in.mul_((in_cap / in_n).clamp(max=1.0))
+        if self.d_ctx > 0:
+            if self.w_apical_active_mask is not None:
+                self.w_apical.mul_(self.w_apical_active_mask)
+            ap_cap = float(self.cfg.w_apical_row_norm_max)
+            if ap_cap > 0.0:
+                ap_n = self.w_apical.norm(dim=1, keepdim=True).clamp(min=1e-6)
+                self.w_apical.mul_((ap_cap / ap_n).clamp(max=1.0))
         # Per-head readout L2 norm cap (`<= 4.0`) prevents any single rare button from hijacking L_sup/L_pi!
         mu_n = self.w_actor_mu.norm(dim=1, keepdim=True).clamp(min=1e-6)
         self.w_actor_mu.mul_((4.0 / mu_n).clamp(max=1.0))
@@ -481,6 +573,13 @@ class EpropActorCritic:
             self.w_in.mul_(col_init)
         else:
             self.w_in.mul_(active_mask)
+        if self.d_ctx > 0 and self.d_vis == d_vis:
+            self.w_apical_active_mask = active_mask[:, d_vis:].clone()
+            self.w_apical.mul_(self.w_apical_active_mask)
+            ap_lr = self.w_apical_active_mask.clone()
+            k_lo = LMU_DIM + 14 + 21
+            ap_lr[0, k_lo : k_lo + 9] = 1.5
+            self.w_apical_col_lr = ap_lr
 
     @torch.no_grad()
     def set_config(self, cfg: EpropConfig) -> None:
@@ -562,11 +661,12 @@ class EpropActorCritic:
         self.prev_z_filt = torch.zeros((B, self.n_rec), device=dev, dtype=torch.float32)
         self.last_value = torch.zeros((B,), device=dev, dtype=torch.float32)
         self.last_mean_hz: float = 0.0
+        self._alloc_apical_batch_state(B)
 
     @torch.no_grad()
     def update_obs_stats(self, x_raw: torch.Tensor, std_floor: float = 0.15) -> None:
         """Online batch Welford standardization (called only during initial calibration steps,
-        then frozen permanently into `DSEPR001` for exact Phase 3 Rust parity!)."""
+        then frozen permanently into `DSEPR001/DSEPR002` for exact Phase 3 Rust parity!)."""
         b = int(x_raw.shape[0])
         if b == 0:
             return
@@ -584,6 +684,12 @@ class EpropActorCritic:
             self._obs_count = tot
         var = self._obs_m2 / float(max(self._obs_count, 1))
         std = torch.sqrt(var.clamp(min=0.0)).clamp(min=std_floor)
+        # Prevent rare/unseen weapon one-hots (`ego[14:21]`, e.g. W1 Fist) from blasting `+5 sigma` shocks!
+        non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1
+        d_vis_cfg = int(self.cfg.d_wide) + int(self.cfg.d_fov)
+        if int(self.cfg.d_wide) > 0 and (d_vis_cfg + non_vis) == self.d_in:
+            w_lo = d_vis_cfg + LMU_DIM + 14 + 14
+            std[w_lo : w_lo + 7].clamp_(min=0.35)
         self.obs_inv_std.copy_(1.0 / std)
 
     @torch.no_grad()
@@ -594,23 +700,26 @@ class EpropActorCritic:
             self.eps_v_in, self.eps_v_rec, self.eps_v_bias,
             self.eps_a_in, self.eps_a_rec, self.eps_a_bias,
             self.e_bar_in, self.e_bar_rec, self.e_bar_bias,
+            self.e_bar_ap, self.eps_a_ap, self.m_ap_prev,
         )
         if mask is None:
             for t in fast_tensors:
                 t.zero_()
+            self.g_ap_prev.fill_(1.0)
             return
         if not bool(mask.any().item()):
             return
         m = mask.to(device=self.device, dtype=torch.bool)
         for t in fast_tensors:
             t[m] = 0.0
+        self.g_ap_prev[m] = 1.0
 
     @torch.no_grad()
     def reset_slow_traces_mask(self, mask: Optional[torch.Tensor] = None) -> None:
         """Zero slow TD(lambda) traces AFTER applying step `t`'s terminal update (`P1-1`)."""
         slow_tensors = (
-            self.E_pi_in, self.E_pi_rec, self.E_pi_bias,
-            self.E_V_in, self.E_V_rec, self.E_V_bias,
+            self.E_pi_in, self.E_pi_rec, self.E_pi_bias, self.E_pi_ap,
+            self.E_V_in, self.E_V_rec, self.E_V_bias, self.E_V_ap,
             self.E_out_mu, self.E_out_b_mu, self.E_out_log_std,
             self.E_out_disc, self.E_out_b_disc,
             self.E_out_critic, self.E_out_b_critic,
@@ -648,7 +757,20 @@ class EpropActorCritic:
         untouched until `apply_td_update(...)` + `commit_slow_traces()` are called!
         """
         x = ((x_raw - self.obs_mean) * self.obs_inv_std).clamp(-5.0, 5.0)
-        i_in = x @ self.w_in.T + self.b_rec  # [B, N_rec] — computed ONCE across all K_sub!
+        has_ap = self.d_ctx > 0
+        if has_ap:
+            i_basal = x @ self.w_in.T  # [B, N_rec]
+            x_ctx = x[:, self.d_vis :]  # [B, d_ctx]
+            u_ap = x_ctx @ self.w_apical.T  # [B, N_rec]
+            th_ap = torch.tanh(u_ap)
+            g_ap = 1.0 + self.apical_gain * th_ap
+            m_ap = self.apical_gain * (1.0 - th_ap * th_ap) * i_basal.clamp(-4.0, 4.0)
+            i_in = i_basal * g_ap + self.b_rec  # [B, N_rec] — computed ONCE across all K_sub!
+        else:
+            x_ctx = None
+            g_ap = None
+            m_ap = None
+            i_in = x @ self.w_in.T + self.b_rec  # [B, N_rec] — computed ONCE across all K_sub!
 
         n_lif = self.n_lif
         n_alif = self.n_alif
@@ -659,6 +781,8 @@ class EpropActorCritic:
         v_th = self.v_th
         g_pd = self.gamma_pd
         beta_v = self.beta_vec.unsqueeze(0) if n_alif > 0 else None  # [1, n_alif]
+        g_ap_a = g_ap[:, n_lif:] if (has_ap and n_alif > 0) else None
+        m_ap_a = m_ap[:, n_lif:] if (has_ap and n_alif > 0) else None
 
         # Save pre-step input voltage trace for exact rank-2 LIF factorization
         eps_v_in_start = self.eps_v_in.clone() if update_traces else None
@@ -667,10 +791,12 @@ class EpropActorCritic:
         c2_lif = torch.zeros((self.B, n_lif), device=self.device) if update_traces else None
 
         if update_traces:
-            # Decay carried readout-filtered eligibilities by kappa^K_sub for LIF input/bias
+            # Decay carried readout-filtered eligibilities by kappa^K_sub for LIF input/bias/apical
             # and decay recurrent / ALIF eligibilities inside the loop!
             self.e_bar_in[:, :n_lif, :].mul_(self.kappa_pow_k)
             self.e_bar_bias[:, :n_lif].mul_(self.kappa_pow_k)
+            if has_ap:
+                self.e_bar_ap[:, :n_lif, :].mul_(self.kappa_pow_k)
 
         spike_sum = torch.zeros((self.n_rec,), device=self.device)
 
@@ -733,31 +859,54 @@ class EpropActorCritic:
                     psi_beta_u = psi_beta.unsqueeze(2)  # [B, n_alif, 1]
                     rho_eff_u = (self.rho_alif.unsqueeze(0) - psi_beta).unsqueeze(2)
 
-                    # Input ALIF: e_bar = k*e_bar + (1-k)*psi*eps_v - (1-k)*psi*beta_j*eps_a
+                    # Input ALIF: g_ap applies ONLY to W_in trace (never rho_eff, w_rec, or b_rec!)
+                    psi_a_in_u = (psi_a * g_ap_a).unsqueeze(2) if has_ap else psi_a_u
                     e_bar_a_in = self.e_bar_in[:, n_lif:, :]
                     e_bar_a_in.mul_(kappa)
-                    e_bar_a_in.addcmul_(psi_a_u, self.eps_v_in.unsqueeze(1), value=one_m_k)
+                    e_bar_a_in.addcmul_(psi_a_in_u, self.eps_v_in.unsqueeze(1), value=one_m_k)
                     e_bar_a_in.addcmul_(psi_beta_u, self.eps_a_in, value=-one_m_k)
-                    self.eps_a_in.mul_(rho_eff_u).addcmul_(psi_a_u, self.eps_v_in.unsqueeze(1))
+                    self.eps_a_in.mul_(rho_eff_u).addcmul_(psi_a_in_u, self.eps_v_in.unsqueeze(1))
 
-                    # Recurrent ALIF
+                    # Apical-Dendritic Context ALIF (`DSEPR002`): local m_ap * x_ctx eligibility!
+                    if has_ap:
+                        psi_a_m_u = (psi_a * m_ap_a).unsqueeze(2)
+                        eps_v_ctx_u = self.eps_v_in[:, self.d_vis :].unsqueeze(1)
+                        e_bar_a_ap = self.e_bar_ap[:, n_lif:, :]
+                        e_bar_a_ap.mul_(kappa)
+                        e_bar_a_ap.addcmul_(psi_a_m_u, eps_v_ctx_u, value=one_m_k)
+                        e_bar_a_ap.addcmul_(psi_beta_u, self.eps_a_ap, value=-one_m_k)
+                        self.eps_a_ap.mul_(rho_eff_u).addcmul_(psi_a_m_u, eps_v_ctx_u)
+
+                    # Recurrent ALIF (strictly outside g_ap!)
                     e_bar_a_rec = self.e_bar_rec[:, n_lif:, :]
                     e_bar_a_rec.addcmul_(psi_a_u, self.eps_v_rec.unsqueeze(1), value=one_m_k)
                     e_bar_a_rec.addcmul_(psi_beta_u, self.eps_a_rec, value=-one_m_k)
                     self.eps_a_rec.mul_(rho_eff_u).addcmul_(psi_a_u, self.eps_v_rec.unsqueeze(1))
 
-                    # Bias ALIF
+                    # Bias ALIF (strictly outside g_ap!)
                     e_bar_a_b = self.e_bar_bias[:, n_lif:]
                     e_bar_a_b.mul_(kappa)
                     e_bar_a_b.addcmul_(psi_a, self.eps_v_bias.unsqueeze(1), value=one_m_k)
                     e_bar_a_b.addcmul_(psi_beta, self.eps_a_bias, value=-one_m_k)
                     self.eps_a_bias.mul_(rho_eff_u.squeeze(2)).addcmul_(psi_a, self.eps_v_bias.unsqueeze(1))
 
-        # Finalize exact rank-2 LIF input & bias `e_bar` ONCE after all 12 sub-steps (in-place)!
+        # Finalize exact rank-2 LIF input, apical, & bias `e_bar` ONCE after all 12 sub-steps (in-place)!
         if update_traces:
             e_bar_l_in = self.e_bar_in[:, :n_lif, :]
-            e_bar_l_in.addcmul_(c1_lif.unsqueeze(2), eps_v_in_start.unsqueeze(1))
-            e_bar_l_in.addcmul_(c2_lif.unsqueeze(2), x.unsqueeze(1))
+            if has_ap:
+                e_bar_l_in.addcmul_((c1_lif * self.g_ap_prev[:, :n_lif]).unsqueeze(2), eps_v_in_start.unsqueeze(1))
+                e_bar_l_in.addcmul_((c2_lif * g_ap[:, :n_lif]).unsqueeze(2), x.unsqueeze(1))
+                e_bar_l_ap = self.e_bar_ap[:, :n_lif, :]
+                e_bar_l_ap.addcmul_(
+                    (c1_lif * self.m_ap_prev[:, :n_lif]).unsqueeze(2),
+                    eps_v_in_start[:, self.d_vis :].unsqueeze(1),
+                )
+                e_bar_l_ap.addcmul_((c2_lif * m_ap[:, :n_lif]).unsqueeze(2), x_ctx.unsqueeze(1))
+                self.g_ap_prev.copy_(g_ap)
+                self.m_ap_prev.copy_(m_ap)
+            else:
+                e_bar_l_in.addcmul_(c1_lif.unsqueeze(2), eps_v_in_start.unsqueeze(1))
+                e_bar_l_in.addcmul_(c2_lif.unsqueeze(2), x.unsqueeze(1))
             e_bar_l_b = self.e_bar_bias[:, :n_lif]
             e_bar_l_b.addcmul_(c1_lif, eps_v_bias_start.unsqueeze(1)).add_(c2_lif)
             # Enforce zero diagonal on recurrent eligibility (no self-connections)
@@ -862,6 +1011,9 @@ class EpropActorCritic:
         self.E_V_in.mul_(gl_v).addcmul_(L_V.unsqueeze(2), self.e_bar_in)
         self.E_V_rec.mul_(gl_v).addcmul_(L_V.unsqueeze(2), self.e_bar_rec)
         self.E_V_bias.mul_(gl_v).addcmul_(L_V, self.e_bar_bias)
+        if self.d_ctx > 0:
+            self.E_pi_ap.mul_(gl_pi).addcmul_(L_pi.unsqueeze(2), self.e_bar_ap)
+            self.E_V_ap.mul_(gl_v).addcmul_(L_V.unsqueeze(2), self.e_bar_ap)
 
         self.E_out_mu.mul_(gl_pi).addcmul_(self.pending_g_mu.unsqueeze(2), self.z_filt.unsqueeze(1))
         self.E_out_b_mu.mul_(gl_pi).add_(self.pending_g_mu)
@@ -1008,6 +1160,7 @@ class EpropActorCritic:
             g_w_disc = torch.zeros_like(self.w_actor_disc)
             g_b_disc = torch.zeros_like(self.b_actor_disc)
             g_w_in = torch.zeros_like(self.w_in)
+            g_w_ap = torch.zeros_like(self.w_apical)
             g_w_rec = torch.zeros_like(self.w_rec)
             g_b_rec = torch.zeros_like(self.b_rec)
         else:
@@ -1050,9 +1203,17 @@ class EpropActorCritic:
 
             g_w_in = g_pi_in + g_v_in
             g_w_rec = g_pi_rec + g_v_rec
+            if self.d_ctx > 0:
+                g_pi_ap = (dpi_row @ self.E_pi_ap.view(self.B, -1)).view(self.n_rec, self.d_ctx)
+                g_v_ap = (dv_row @ self.E_V_ap.view(self.B, -1)).view(self.n_rec, self.d_ctx)
+                g_w_ap = g_pi_ap + g_v_ap
+            else:
+                g_w_ap = torch.zeros_like(self.w_apical)
             if c_h > 0.0:
                 g_w_in.add_(torch.einsum("bj,bji->ji", L_ent, self.e_bar_in), alpha=c_h * inv_b)
                 g_w_rec.add_(torch.einsum("bj,bji->ji", L_ent, self.e_bar_rec), alpha=c_h * inv_b)
+                if self.d_ctx > 0:
+                    g_w_ap.add_(torch.einsum("bj,bji->ji", L_ent, self.e_bar_ap), alpha=c_h * inv_b)
             g_b_rec = (
                 (delta_pi.unsqueeze(1) * self.E_pi_bias).sum(dim=0)
                 + (c_v * delta_v_hid.unsqueeze(1) * self.E_V_bias).sum(dim=0)
@@ -1075,13 +1236,15 @@ class EpropActorCritic:
                     dim=1,
                 )
                 err_mu_bc = tgt_cont - torch.tanh(bc_mu_pred)
+                fwd_w_bc = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
+                err_mu_bc[:, 0] = err_mu_bc[:, 0] * fwd_w_bc
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Balanced rare-button weighting + idle-negative deadband on wpn_sw (`p < 5e-4` -> zero runaway!)
+                # Balanced rare-button weighting + idle-negative deadband on wpn_sw (`p < 8e-5` -> >12,500 steps!)
                 pos_w_bc = torch.tensor([1.0, 4.0, 4.0], device=self.device, dtype=torch.float32)
                 neg_w_bc = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
-                idle_wpn_bc = (tgt_disc[:, 2] < 0.5) & (bc_disc_probs[:, 2] < 5e-4)
+                idle_wpn_bc = (tgt_disc[:, 2] < 0.5) & (bc_disc_probs[:, 2] < 8e-5)
                 err_disc_bc[:, 2] = torch.where(idle_wpn_bc, torch.zeros_like(err_disc_bc[:, 2]), err_disc_bc[:, 2])
 
                 w_mu_raw = self.B_mu if self.B_mu is not None else self.w_actor_mu
@@ -1098,6 +1261,8 @@ class EpropActorCritic:
                 g_w_disc.add_(torch.einsum("ba,bj->aj", err_disc_bc, self.z_filt), alpha=bc_anchor_coef * inv_b)
                 g_b_disc.add_(err_disc_bc.mean(dim=0), alpha=bc_anchor_coef)
                 g_w_in.add_(torch.einsum("bj,bji->ji", L_bc, self.e_bar_in), alpha=bc_anchor_coef * inv_b)
+                if self.d_ctx > 0:
+                    g_w_ap.add_(torch.einsum("bj,bji->ji", L_bc, self.e_bar_ap), alpha=bc_anchor_coef * inv_b)
                 g_w_rec.add_(torch.einsum("bj,bji->ji", L_bc, self.e_bar_rec), alpha=bc_anchor_coef * inv_b)
                 g_b_rec.add_((L_bc * self.e_bar_bias).mean(dim=0), alpha=bc_anchor_coef)
 
@@ -1108,6 +1273,8 @@ class EpropActorCritic:
         total_norm = 0.0
         if not freeze_actor:
             self._acc_w_in.add_(g_w_in)
+            if self.d_ctx > 0:
+                self._acc_w_apical.add_(g_w_ap)
             self._acc_w_rec.add_(g_w_rec)
             self._acc_b_rec.add_(g_b_rec)
             self._acc_w_mu.add_(g_w_mu)
@@ -1121,6 +1288,8 @@ class EpropActorCritic:
         if (not freeze_actor) and self._acc_count >= k_acc:
             inv_acc = 1.0 / float(self._acc_count)
             self._acc_w_in.mul_(inv_acc)
+            if self.d_ctx > 0:
+                self._acc_w_apical.mul_(inv_acc)
             self._acc_w_rec.mul_(inv_acc)
             self._acc_b_rec.mul_(inv_acc)
             self._acc_w_mu.mul_(inv_acc)
@@ -1130,6 +1299,8 @@ class EpropActorCritic:
             self._acc_b_disc.mul_(inv_acc)
 
             hid_grads = [self._acc_w_in, self._acc_w_rec, self._acc_b_rec]
+            if self.d_ctx > 0:
+                hid_grads.append(self._acc_w_apical)
             mu_grads = [self._acc_w_mu, self._acc_b_mu, self._acc_log_std]
             disc_grads = [self._acc_w_disc, self._acc_b_disc]
             hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
@@ -1155,6 +1326,10 @@ class EpropActorCritic:
             self.opt_w_in.step(
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
+            if self.d_ctx > 0:
+                self.opt_w_apical.step(
+                    self.w_apical, self._acc_w_apical, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_apical_col_lr
+                )
             self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
             self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
 
@@ -1177,6 +1352,8 @@ class EpropActorCritic:
             self._enforce_weight_constraints()
 
             self._acc_w_in.zero_()
+            if self.d_ctx > 0:
+                self._acc_w_apical.zero_()
             self._acc_w_rec.zero_()
             self._acc_b_rec.zero_()
             self._acc_w_mu.zero_()
@@ -1261,15 +1438,18 @@ class EpropActorCritic:
             dim=1,
         )
         pred_cont = torch.tanh(mu_pred)
-        # Canonical-link natural continuous readout error (`R4-5`): drops `(1 - pred_cont^2)` Jacobian killer!
+        # Canonical-link natural continuous readout error (`R4-5`) + 2.0x forward-motion weight (`tgt_fwd > 0.25`)
+        # breaks bimodal MSE regression into DOOM's `< 0.22` MOVE_FORWARD deadzone (training-only, zero Rust change!)
         err_mu = tgt_cont - pred_cont
-        # Class-balanced rare-button BCE weighting + idle-negative deadband on wpn_sw (`p < 5e-4` -> zero runaway!)
+        fwd_w = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
+        err_mu[:, 0] = err_mu[:, 0] * fwd_w
+        # Class-balanced rare-button BCE weighting + idle-negative deadband on wpn_sw (`p < 8e-5` -> >12,500 steps!)
         tgt_disc = target_actions[:, 3:6]
         pos_w = torch.tensor([1.0, 4.0, 4.0], device=self.device, dtype=torch.float32)
         neg_w = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
-        idle_wpn = (tgt_disc[:, 2] < 0.5) & (disc_probs[:, 2] < 5e-4)
+        idle_wpn = (tgt_disc[:, 2] < 0.5) & (disc_probs[:, 2] < 8e-5)
         err_disc[:, 2] = torch.where(idle_wpn, torch.zeros_like(err_disc[:, 2]), err_disc[:, 2])
 
         inv_b = 1.0 / float(self.B)
@@ -1290,6 +1470,9 @@ class EpropActorCritic:
         g_w_rec = torch.einsum("bj,bji->ji", L_sup, self.e_bar_rec) * inv_b
         g_b_rec = (L_sup * self.e_bar_bias).mean(dim=0)
         g_w_rec.fill_diagonal_(0.0)
+        if self.d_ctx > 0:
+            g_w_ap = torch.einsum("bj,bji->ji", L_sup, self.e_bar_ap) * inv_b
+            self._acc_w_apical.add_(g_w_ap)
 
         # Forward-in-time synaptic consolidation (`accum_steps = 4`, matching `apply_td_update`)
         self._acc_w_in.add_(g_w_in)
@@ -1305,6 +1488,8 @@ class EpropActorCritic:
         if self._acc_count >= k_acc:
             inv_acc = 1.0 / float(self._acc_count)
             self._acc_w_in.mul_(inv_acc)
+            if self.d_ctx > 0:
+                self._acc_w_apical.mul_(inv_acc)
             self._acc_w_rec.mul_(inv_acc)
             self._acc_b_rec.mul_(inv_acc)
             self._acc_w_mu.mul_(inv_acc)
@@ -1313,6 +1498,8 @@ class EpropActorCritic:
             self._acc_b_disc.mul_(inv_acc)
 
             hid_grads = [self._acc_w_in, self._acc_w_rec, self._acc_b_rec]
+            if self.d_ctx > 0:
+                hid_grads.append(self._acc_w_apical)
             mu_grads = [self._acc_w_mu, self._acc_b_mu]
             disc_grads = [self._acc_w_disc, self._acc_b_disc]
             hid_norm = math.sqrt(max(sum(float((g * g).sum().item()) for g in hid_grads), 1e-12))
@@ -1337,6 +1524,10 @@ class EpropActorCritic:
             self.opt_w_in.step(
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
+            if self.d_ctx > 0:
+                self.opt_w_apical.step(
+                    self.w_apical, self._acc_w_apical, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_apical_col_lr
+                )
             self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
             self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
 
@@ -1356,6 +1547,8 @@ class EpropActorCritic:
             self._enforce_weight_constraints()
 
             self._acc_w_in.zero_()
+            if self.d_ctx > 0:
+                self._acc_w_apical.zero_()
             self._acc_w_rec.zero_()
             self._acc_b_rec.zero_()
             self._acc_w_mu.zero_()
@@ -1378,8 +1571,9 @@ class EpropActorCritic:
     def save_dsepr001(self, path: Path | str, c_grid: int = 32) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        magic = EPROP_WEIGHTS_MAGIC_V2 if self.d_ctx > 0 else EPROP_WEIGHTS_MAGIC
         with open(path, "wb") as f:
-            f.write(EPROP_WEIGHTS_MAGIC)
+            f.write(magic)
             f.write(
                 struct.pack(
                     "<6I8f",
@@ -1418,6 +1612,11 @@ class EpropActorCritic:
                 np_arr = arr.detach().cpu().numpy().astype(np.float32).ravel()
                 f.write(struct.pack("<I", np_arr.size))
                 f.write(np_arr.tobytes())
+            if self.d_ctx > 0:
+                f.write(struct.pack("<If", self.d_vis, self.apical_gain))
+                np_ap = self.w_apical.detach().cpu().numpy().astype(np.float32).ravel()
+                f.write(struct.pack("<I", np_ap.size))
+                f.write(np_ap.tobytes())
 
     @classmethod
     def load_dsepr001(
@@ -1428,7 +1627,9 @@ class EpropActorCritic:
         expected_d_in: Optional[int] = None,
     ) -> tuple["EpropActorCritic", int]:
         data = Path(path).read_bytes()
-        assert data[:8] == EPROP_WEIGHTS_MAGIC, f"Invalid DSEPR001 magic: {data[:8]!r}"
+        is_v1 = data[:8] == EPROP_WEIGHTS_MAGIC
+        is_v2 = data[:8] == EPROP_WEIGHTS_MAGIC_V2
+        assert is_v1 or is_v2, f"Invalid DSEPR001/DSEPR002 magic: {data[:8]!r}"
         pos = 8
         (
             d_in, n_lif, n_alif, k_sub, c_grid, _lmu_ch,
@@ -1437,13 +1638,14 @@ class EpropActorCritic:
         pos += 56
         if expected_d_in is not None:
             assert int(d_in) == int(expected_d_in), (
-                f"DSEPR001 d_in mismatch (`R3-5`): policy d_in={d_in} != expected {expected_d_in} "
+                f"DSEPR001/002 d_in mismatch (`R3-5`): policy d_in={d_in} != expected {expected_d_in} "
                 "(check DSWGT007 vs DSWGT008 vision weights!)"
             )
 
         cfg = EpropConfig(
             d_in=d_in, n_lif=n_lif, n_alif=n_alif, k_substeps=k_sub,
             dt_sub=dt_sub, tau_m=tau_m, beta_a=beta_a, v_th=v_th, tau_out=tau_out,
+            use_apical=False,
         )
         model = cls(cfg, batch_size=batch_size, device=device)
         model.pop_mu = float(pop_mu)
@@ -1466,6 +1668,11 @@ class EpropActorCritic:
             model.w_critic, model.b_critic,
         ):
             read_into(dst)
+        if is_v2:
+            d_vis, ap_gain = struct.unpack_from("<If", data, pos)
+            pos += 8
+            model._init_apical(int(d_vis), float(ap_gain), alloc_batch=True)
+            read_into(model.w_apical)
         model._rebuild_beta_vec()
         return model, int(c_grid)
 

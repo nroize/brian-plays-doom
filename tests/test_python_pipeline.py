@@ -174,17 +174,22 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     lmu_err = max(float(np.max(np.abs(a - b))) for a, b in zip(py_outs, rs_outs))
     assert lmu_err < 1e-5, f"CleanLmu8 parity drift: {lmu_err}"
 
-    # 3. DSEPR001 ALIF+LIF spiking policy multi-step deterministic parity (< 1e-5)
-    #    Tests v4 sqrt-scaled 15s ALIF (`beta_a = -1.8`, `tau_a_max = 15.0`)!
+    # 3. DSEPR002 ALIF+LIF + Apical-Dendritic Context Gating multi-step deterministic parity (< 1e-5)
+    #    Tests v4 sqrt-scaled 15s ALIF (`beta_a = -1.0`, `tau_a_max = 15.0`) + Pillar C.3 `w_apical`!
     d_in = 128
-    cfg = EpropConfig(d_in=d_in, n_lif=32, n_alif=32, k_substeps=12, tau_a_max=15.0, beta_a=-1.8, seed=77)
+    cfg = EpropConfig(
+        d_in=d_in, n_lif=32, n_alif=32, k_substeps=12, tau_a_max=15.0, beta_a=-1.0,
+        use_apical=True, d_vis_apical=96, apical_gain=1.10, seed=77,
+    )
     py_pol = EpropActorCritic(cfg, batch_size=1, device="cpu")
     py_pol.obs_mean.copy_(torch.from_numpy(rng.normal(0.0, 0.3, size=(d_in,)).astype(np.float32)))
     py_pol.obs_inv_std.copy_(torch.from_numpy(rng.uniform(0.5, 2.0, size=(d_in,)).astype(np.float32)))
+    py_pol.w_apical.copy_(torch.from_numpy(rng.normal(0.0, 0.25, size=(64, 32)).astype(np.float32)))
     py_pol.pop_mu = 1.25
     py_pol.pop_sigma = 3.5
-    dsepr_file = tmp_path / "parity_test.dsepr001"
+    dsepr_file = tmp_path / "parity_test.dsepr002"
     py_pol.save_dsepr001(dsepr_file, c_grid=48)
+    assert dsepr_file.read_bytes()[:8] == b"DSEPR002"
 
     obs_seq = rng.normal(0.0, 0.8, size=(10, d_in)).astype(np.float32)
     py_pol.reset_mask()

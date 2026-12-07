@@ -15,6 +15,7 @@ use nef_core::{DeterministicRng, NefError, Result};
 use std::path::Path;
 
 pub const EPROP_WEIGHTS_MAGIC: &[u8; 8] = b"DSEPR001";
+pub const EPROP_WEIGHTS_MAGIC_V2: &[u8; 8] = b"DSEPR002";
 
 pub const CLEAN_LMU_CHANNELS: usize = 8;
 pub const CLEAN_LMU_ORDER: usize = 6;
@@ -194,12 +195,17 @@ pub struct EpropPolicy {
     pub pop_mu: f32,
     pub pop_sigma: f32,
     pub max_turn_4tic_deg: f32,
+    /// Pillar C.3 Apical-Dendritic Multiplicative Context Gating (`DSEPR002`; `d_ctx == 0` for legacy `DSEPR001`)
+    pub d_vis: usize,
+    pub d_ctx: usize,
+    pub apical_gain: f32,
 
     // Frozen trained parameters
     pub rho_alif: Vec<f32>,      // [n_alif]
     pub obs_mean: Vec<f32>,      // [d_in]
     pub obs_inv_std: Vec<f32>,   // [d_in]
     pub w_in: Vec<f32>,          // [n_rec * d_in] row-major
+    pub w_apical: Vec<f32>,      // [n_rec * d_ctx] row-major (empty for legacy DSEPR001)
     pub w_rec_t: Vec<f32>,       // [n_rec * n_rec] TRANSPOSED col-major w_rec_t[k * n_rec + j] = w_rec[j, k] for sparse spike gather!
     pub w_rec: Vec<f32>,         // [n_rec * n_rec] original row-major (for parity/inspection)
     pub b_rec: Vec<f32>,         // [n_rec]
@@ -258,11 +264,13 @@ impl EpropPolicy {
         Self::from_dsepr001_bytes(&data)
     }
 
-    /// Deserialize `DSEPR001` directly from raw bytes (also handy for in-memory parity tests).
+    /// Deserialize `DSEPR001` or `DSEPR002` (with Apical-Dendritic Context Gating) directly from raw bytes.
     pub fn from_dsepr001_bytes(data: &[u8]) -> Result<Self> {
-        if data.len() < 8 + 56 || &data[0..8] != EPROP_WEIGHTS_MAGIC {
+        let is_v1 = data.len() >= 8 + 56 && &data[0..8] == EPROP_WEIGHTS_MAGIC;
+        let is_v2 = data.len() >= 8 + 56 && &data[0..8] == EPROP_WEIGHTS_MAGIC_V2;
+        if !is_v1 && !is_v2 {
             return Err(NefError::Serialization(
-                "Invalid DSEPR001 header magic or truncated file".into(),
+                "Invalid DSEPR001/DSEPR002 header magic or truncated file".into(),
             ));
         }
         let mut pos = 8usize;
@@ -330,6 +338,22 @@ impl EpropPolicy {
         let w_critic = read_vec(data, &mut pos, n_rec)?;
         let b_crit_v = read_vec(data, &mut pos, 1)?;
 
+        let (d_vis, d_ctx, apical_gain, w_apical) = if is_v2 {
+            let dv = read_u32(data, &mut pos)? as usize;
+            let ag = read_f32(data, &mut pos)?;
+            if dv >= d_in {
+                return Err(NefError::DimensionMismatch {
+                    expected: d_in.saturating_sub(1),
+                    got: dv,
+                });
+            }
+            let dc = d_in - dv;
+            let wap = read_vec(data, &mut pos, n_rec * dc)?;
+            (dv, dc, ag, wap)
+        } else {
+            (0usize, 0usize, 0.0_f32, Vec::new())
+        };
+
         // Pre-transpose w_rec for ultra-fast spike-driven column accumulation:
         // w_rec_t[k * n_rec + j] = w_rec[j * n_rec + k]
         let mut w_rec_t = vec![0.0_f32; n_rec * n_rec];
@@ -361,10 +385,14 @@ impl EpropPolicy {
             pop_mu,
             pop_sigma,
             max_turn_4tic_deg,
+            d_vis,
+            d_ctx,
+            apical_gain,
             rho_alif,
             obs_mean,
             obs_inv_std,
             w_in,
+            w_apical,
             w_rec_t,
             w_rec,
             b_rec,
@@ -452,10 +480,14 @@ impl EpropPolicy {
             pop_mu: 0.0,
             pop_sigma: 1.0,
             max_turn_4tic_deg: MAX_TURN_4TIC_DEG,
+            d_vis: 0,
+            d_ctx: 0,
+            apical_gain: 0.0,
             rho_alif,
             obs_mean: vec![0.0; d_in],
             obs_inv_std: vec![1.0; d_in],
             w_in,
+            w_apical: Vec::new(),
             w_rec_t,
             w_rec,
             b_rec: vec![0.55; n_rec],
@@ -510,11 +542,24 @@ impl EpropPolicy {
             self.x_norm[i] = ((x_raw[i] - self.obs_mean[i]) * self.obs_inv_std[i]).clamp(-5.0, 5.0);
         }
 
-        // 2. Feedforward synaptic drive `i_in = x_norm @ w_in.T + b_rec` (computed ONCE across all K_sub!)
+        // 2. Feedforward synaptic drive (with optional DSEPR002 Apical-Dendritic Multiplicative Context Gating!)
         let d_in = self.d_in;
-        for j in 0..self.n_rec {
-            let row = &self.w_in[j * d_in..(j + 1) * d_in];
-            self.i_in[j] = self.b_rec[j] + dot_f32(row, &self.x_norm);
+        if self.d_ctx > 0 {
+            let x_ctx = &self.x_norm[self.d_vis..];
+            let d_ctx = self.d_ctx;
+            let ap_gain = self.apical_gain;
+            for j in 0..self.n_rec {
+                let row = &self.w_in[j * d_in..(j + 1) * d_in];
+                let i_basal = dot_f32(row, &self.x_norm);
+                let ap_row = &self.w_apical[j * d_ctx..(j + 1) * d_ctx];
+                let g_ap = 1.0 + ap_gain * dot_f32(ap_row, x_ctx).tanh();
+                self.i_in[j] = self.b_rec[j] + i_basal * g_ap;
+            }
+        } else {
+            for j in 0..self.n_rec {
+                let row = &self.w_in[j * d_in..(j + 1) * d_in];
+                self.i_in[j] = self.b_rec[j] + dot_f32(row, &self.x_norm);
+            }
         }
 
         // 3. Exact K_sub spiking LIF + ALIF sub-steps (sparse zero-spike skip on recurrent drive!)
