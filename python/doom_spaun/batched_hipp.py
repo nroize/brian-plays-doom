@@ -362,41 +362,41 @@ class BatchedHexSSPHippocampus:
         src_frontier: torch.Tensor,
         src_goal: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused vectorized GPU 8-neighbor Bellman wavefront for `[frontier, goal]` (`[2*B, 1, R, R]`).
-        Mathematically bit-identical to explicit neighbor slicing (since `g * gamma < 1` & `gamma_diag < gamma_card`),
-        using `F.max_pool2d` for ~6x fewer ROCm/CUDA kernel launches!"""
+        """Fused vectorized GPU 4-neighbor cardinal Bellman wavefront (`[2*B, 1, R, R]`).
+        Strictly cardinal propagation seals dead-end diagonal leaks without wall dilation!"""
         g2 = torch.cat([g_frontier, g_goal], dim=0)
         sources = torch.cat([src_frontier, src_goal], dim=0)
         cur = sources
         gamma_card = 0.91
-        gamma_diag = 0.875
         for _ in range(self.wf_iters):
             c_h = F.max_pool2d(cur, kernel_size=(1, 3), stride=1, padding=(0, 1))
             c_v = F.max_pool2d(cur, kernel_size=(3, 1), stride=1, padding=(1, 0))
             c_max = torch.maximum(c_h, c_v)
-            d_max = F.max_pool2d(cur, kernel_size=3, stride=1, padding=1)
-            prop = g2 * torch.maximum(gamma_card * c_max, gamma_diag * d_max)
+            prop = g2 * (gamma_card * c_max)
             cur = torch.maximum(sources, prop)
         return cur[: self.B], cur[self.B :]
 
     def _extract_egocentric_dir(
         self, field: torch.Tensor, hd_cos: torch.Tensor, hd_sin: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Extract smooth egocentric `(dir_cos, dir_sin, mag)` at center `(wf_half, wf_half)`."""
+        """Extract smooth egocentric `(dir_cos, dir_sin, mag)` via 4-neighbor relative-temperature softmax."""
         c = self.wf_half
-        # 3x3 smoothed gradient around center cell
-        gx = (
-            (field[:, 0, c, c + 1] - field[:, 0, c, c - 1]) * 0.50
-            + (field[:, 0, c - 1, c + 1] - field[:, 0, c - 1, c - 1]) * 0.25
-            + (field[:, 0, c + 1, c + 1] - field[:, 0, c + 1, c - 1]) * 0.25
-        )
-        gy = (
-            (field[:, 0, c + 1, c] - field[:, 0, c - 1, c]) * 0.50
-            + (field[:, 0, c + 1, c - 1] - field[:, 0, c - 1, c - 1]) * 0.25
-            + (field[:, 0, c + 1, c + 1] - field[:, 0, c - 1, c + 1]) * 0.25
-        )
+        ve = field[:, 0, c, c + 1]
+        vw = field[:, 0, c, c - 1]
+        vn = field[:, 0, c + 1, c]
+        vs = field[:, 0, c - 1, c]
+        vmax = torch.maximum(torch.maximum(ve, vw), torch.maximum(vn, vs))
+        vmin = torch.minimum(torch.minimum(ve, vw), torch.minimum(vn, vs))
+        span = vmax - vmin
+        mag = torch.clamp(span * 6.0, 0.0, 1.0)
+        temp = torch.clamp(0.09 * vmax, min=1e-4)
+        we = torch.exp((ve - vmax) / temp)
+        ww = torch.exp((vw - vmax) / temp)
+        wn = torch.exp((vn - vmax) / temp)
+        ws = torch.exp((vs - vmax) / temp)
+        gx = we - ww
+        gy = wn - ws
         norm = torch.hypot(gx, gy)
-        mag = torch.clamp(norm * 6.0, 0.0, 1.0)
         safe = norm.clamp(min=1e-5)
         ux = gx / safe
         uy = gy / safe
@@ -404,7 +404,7 @@ class BatchedHexSSPHippocampus:
         # forward = `(hd_cos, hd_sin)`, left = `(-hd_sin, hd_cos)`
         ego_fwd = ux * hd_cos + uy * hd_sin
         ego_left = -ux * hd_sin + uy * hd_cos
-        active = (norm > 1e-4).float()
+        active = ((span > 1e-4) & (norm > 1e-4)).float()
         return ego_fwd * active, ego_left * active, mag
 
     @torch.no_grad()
@@ -602,28 +602,22 @@ class BatchedHexSSPHippocampus:
             self.vis_c_re, self.vis_c_im, self.pos_c_re, self.pos_c_im, self.grid_cos_c, self.grid_sin_c
         ).clamp(0.0, 1.0)
 
-        # 3x3 dilated wall halo seals dead-end diagonal leaks; keep un-dilated `wb_raw` for `wf_goal`!
-        wb_raw = ((wall_grid - 0.18) / 0.35).clamp(0.0, 1.0)
-        wb_max3 = F.max_pool2d(wb_raw, kernel_size=3, stride=1, padding=1)
-        wb = torch.maximum(wb_raw, 0.75 * wb_max3)
+        # Un-dilated wall barrier (`wb = wb_raw`; 4-nbr cardinal Bellman seals dead-end diagonal leaks!)
+        wb = ((wall_grid - 0.18) / 0.35).clamp(0.0, 1.0)
         wb[:, :, self.wf_half, self.wf_half] = 0.0
 
-        vis_nbr = F.max_pool2d(vis_f_grid, kernel_size=3, stride=1, padding=1)
-        u_unvis = (
+        # Pure unvisited frontier source (no `vis_nbr` behind-trail spike!)
+        src_frontier = (
             (1.0 - vis_c_grid).clamp(0.0, 1.0)
             * (1.0 - vis_f_grid).clamp(0.0, 1.0)
             * (1.0 - wb)
             * self.center_excl_mask
         )
-        src_frontier = torch.maximum(
-            u_unvis * ((vis_nbr - 0.08) / 0.25).clamp(0.0, 1.0),
-            0.35 * u_unvis,
-        )
         g_front = ((0.08 + 0.87 * (vis_f_grid / 0.30).clamp(0.0, 1.0)) * (1.0 - wb)).clamp(0.0, 0.95)
         g_front[:, :, self.wf_half, self.wf_half] = 0.95
 
-        src_goal = ((sal_grid - 0.12).clamp(0.0, 1.0)) * (1.0 - wb_raw) * self.center_excl_mask
-        g_goal = ((0.05 + 0.90 * (vis_f_grid / 0.30).clamp(0.0, 1.0)) * (1.0 - wb_raw)).clamp(0.0, 0.95)
+        src_goal = ((sal_grid - 0.12).clamp(0.0, 1.0)) * (1.0 - wb) * self.center_excl_mask
+        g_goal = ((0.05 + 0.90 * (vis_f_grid / 0.30).clamp(0.0, 1.0)) * (1.0 - wb)).clamp(0.0, 0.95)
         g_goal[:, :, self.wf_half, self.wf_half] = 0.95
 
         wf_frontier, wf_salient = self._propagate_wavefront_pair(g_front, g_goal, src_frontier, src_goal)

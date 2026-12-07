@@ -387,36 +387,11 @@ impl HexSspCore {
         out
     }
 
-    fn max_pool_3x3(grid: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0_f32; WF_RES * WF_RES];
-        for iy in 0..WF_RES {
-            let ym = iy.saturating_sub(1);
-            let yp = (iy + 1).min(WF_RES - 1);
-            for ix in 0..WF_RES {
-                let xm = ix.saturating_sub(1);
-                let xp = (ix + 1).min(WF_RES - 1);
-                let mut m = f32::NEG_INFINITY;
-                for ny in ym..=yp {
-                    let row = ny * WF_RES;
-                    for nx in xm..=xp {
-                        let v = grid[row + nx];
-                        if v > m {
-                            m = v;
-                        }
-                    }
-                }
-                out[iy * WF_RES + ix] = m;
-            }
-        }
-        out
-    }
-
     fn propagate_wavefront(g: &[f32], sources: &[f32]) -> Vec<f32> {
         let n = WF_RES * WF_RES;
         let mut cur = sources.to_vec();
         let mut next = vec![0.0_f32; n];
         const GAMMA_CARD: f32 = 0.91;
-        const GAMMA_DIAG: f32 = 0.875;
 
         for _ in 0..WF_ITERS {
             for iy in 0..WF_RES {
@@ -431,12 +406,7 @@ impl HexSspCore {
                         .max(cur[iy * WF_RES + xp])
                         .max(cur[ym * WF_RES + ix])
                         .max(cur[yp * WF_RES + ix]);
-                    let d_max = c_max
-                        .max(cur[ym * WF_RES + xm])
-                        .max(cur[ym * WF_RES + xp])
-                        .max(cur[yp * WF_RES + xm])
-                        .max(cur[yp * WF_RES + xp]);
-                    let prop = g[idx] * (GAMMA_CARD * c_max).max(GAMMA_DIAG * d_max);
+                    let prop = g[idx] * (GAMMA_CARD * c_max);
                     next[idx] = sources[idx].max(prop);
                 }
             }
@@ -448,15 +418,23 @@ impl HexSspCore {
     fn extract_egocentric_dir(field: &[f32], hd_cos: f32, hd_sin: f32) -> (f32, f32, f32) {
         let c = WF_HALF;
         let at = |y: usize, x: usize| field[y * WF_RES + x];
-        let gx = (at(c, c + 1) - at(c, c - 1)) * 0.50
-            + (at(c - 1, c + 1) - at(c - 1, c - 1)) * 0.25
-            + (at(c + 1, c + 1) - at(c + 1, c - 1)) * 0.25;
-        let gy = (at(c + 1, c) - at(c - 1, c)) * 0.50
-            + (at(c + 1, c - 1) - at(c - 1, c - 1)) * 0.25
-            + (at(c + 1, c + 1) - at(c - 1, c + 1)) * 0.25;
+        let ve = at(c, c + 1);
+        let vw = at(c, c - 1);
+        let vn = at(c + 1, c);
+        let vs = at(c - 1, c);
+        let vmax = ve.max(vw).max(vn.max(vs));
+        let vmin = ve.min(vw).min(vn.min(vs));
+        let span = vmax - vmin;
+        let mag = (span * 6.0).clamp(0.0, 1.0);
+        let temp = (0.09 * vmax).max(1e-4);
+        let we = ((ve - vmax) / temp).exp();
+        let ww = ((vw - vmax) / temp).exp();
+        let wn = ((vn - vmax) / temp).exp();
+        let ws = ((vs - vmax) / temp).exp();
+        let gx = we - ww;
+        let gy = wn - ws;
         let norm = gx.hypot(gy);
-        let mag = (norm * 6.0).clamp(0.0, 1.0);
-        if norm <= 1e-4 {
+        if span <= 1e-4 || norm <= 1e-4 {
             return (0.0, 0.0, mag);
         }
         let ux = gx / norm;
@@ -721,13 +699,6 @@ impl HexSspCore {
 
         let n_grid = WF_RES * WF_RES;
         let center_idx = WF_HALF * WF_RES + WF_HALF;
-        let mut wb_raw = vec![0.0_f32; n_grid];
-        for i in 0..n_grid {
-            wb_raw[i] = ((wall_grid[i] - 0.18) / 0.35).clamp(0.0, 1.0);
-        }
-        let wb_max3 = Self::max_pool_3x3(&wb_raw);
-        let vis_nbr = Self::max_pool_3x3(&vis_f_grid);
-
         let mut g_front = vec![0.0_f32; n_grid];
         let mut g_goal = vec![0.0_f32; n_grid];
         let mut src_frontier = vec![0.0_f32; n_grid];
@@ -736,20 +707,18 @@ impl HexSspCore {
             let wb = if i == center_idx {
                 0.0
             } else {
-                wb_raw[i].max(0.75 * wb_max3[i])
+                ((wall_grid[i] - 0.18) / 0.35).clamp(0.0, 1.0)
             };
-            let u_unvis = (1.0 - vis_c_grid[i]).clamp(0.0, 1.0)
+            src_frontier[i] = (1.0 - vis_c_grid[i]).clamp(0.0, 1.0)
                 * (1.0 - vis_f_grid[i]).clamp(0.0, 1.0)
                 * (1.0 - wb)
                 * self.center_excl_mask[i];
-            let nbr_w = ((vis_nbr[i] - 0.08) / 0.25).clamp(0.0, 1.0);
-            src_frontier[i] = (u_unvis * nbr_w).max(0.35 * u_unvis);
             g_front[i] = ((0.08 + 0.87 * (vis_f_grid[i] / 0.30).clamp(0.0, 1.0)) * (1.0 - wb))
                 .clamp(0.0, 0.95);
             src_goal[i] = (sal_grid[i] - 0.12).clamp(0.0, 1.0)
-                * (1.0 - wb_raw[i])
+                * (1.0 - wb)
                 * self.center_excl_mask[i];
-            g_goal[i] = ((0.05 + 0.90 * (vis_f_grid[i] / 0.30).clamp(0.0, 1.0)) * (1.0 - wb_raw[i]))
+            g_goal[i] = ((0.05 + 0.90 * (vis_f_grid[i] / 0.30).clamp(0.0, 1.0)) * (1.0 - wb))
                 .clamp(0.0, 0.95);
         }
         g_front[center_idx] = 0.95;
@@ -1301,18 +1270,35 @@ mod tests {
         }
         assert!(min_cos > 0.85, "T1 straight corridor frontier inverted: min_cos={min_cos}");
 
-        // 3. T2: Dead-end wall bump (USE=0) -> crisp 180-deg U-turn (`frontier_cos < -0.70`)!
+        // 3. T2a: 1-wall front bump (USE=0) -> turns away from wall (`fr_cos < 0.05`)!
         for _ in 0..5 {
             let _ = h.step(&flat_stall, &vsp, 0.8, 0.0, 0.0);
         }
         assert!(
-            h.last_cues.frontier_cos < -0.70,
-            "T2 dead-end U-turn failed: fr_cos={}",
+            h.last_cues.frontier_cos < 0.05,
+            "T2a 1-wall bump failed to turn away: fr_cos={}",
+            h.last_cues.frontier_cos
+        );
+        // 3b. T2b: 3-wall dead end (also stamp N and S walls) -> crisp 180-deg U-turn (`fr_cos < -0.90`)!
+        let turn_90 = [[0.0, 0.0, 22.5, 0.0]; 4];
+        let turn_neg90 = [[0.0, 0.0, -22.5, 0.0]; 4];
+        let _ = h.step(&turn_90, &vsp, 0.0, 0.0, 0.0);
+        for _ in 0..5 {
+            let _ = h.step(&flat_stall, &vsp, 0.8, 0.0, 0.0);
+        }
+        let _ = h.step(&turn_neg90, &vsp, 0.0, 0.0, 0.0);
+        let _ = h.step(&turn_neg90, &vsp, 0.0, 0.0, 0.0);
+        for _ in 0..5 {
+            let _ = h.step(&flat_stall, &vsp, 0.8, 0.0, 0.0);
+        }
+        let _ = h.step(&turn_90, &vsp, 0.0, 0.0, 0.0);
+        assert!(
+            h.last_cues.frontier_cos < -0.90,
+            "T2b 3-wall dead-end U-turn failed: fr_cos={}",
             h.last_cues.frontier_cos
         );
 
         // 4. T3: Turn 180 deg and walk out of dead-end -> frontier_cos > +0.80!
-        let turn_90 = [[0.0, 0.0, 22.5, 0.0]; 4];
         let _ = h.step(&turn_90, &vsp, 0.0, 0.0, 0.0);
         let _ = h.step(&turn_90, &vsp, 0.0, 0.0, 0.0);
         let mut exit_min_cos = 1.0_f32;

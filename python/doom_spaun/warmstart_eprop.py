@@ -123,8 +123,8 @@ def run_warmstart(args: argparse.Namespace) -> None:
     else:
         policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)
         policy.reset_mask()
-        # ~300 steps (~34s = ~2x the 18s LMU window) so keys, W3/W4, & steady-state LMU/Hipp are observed!
-        obs_calib_steps = min(300, max(60, total_steps // 10))
+        # ~400 steps (~45s) across multi-map rollouts so keys, weapons, & steady-state LMU/Hipp calibrate cleanly!
+        obs_calib_steps = min(400, max(60, total_steps // 10))
 
     hipp = BatchedHexSSPHippocampus(batch_size=args.envs, device=device, vsp_dim=vc.vsp_dim, seed=args.seed + 3)
     hipp.reset_mask()
@@ -164,6 +164,19 @@ def run_warmstart(args: argparse.Namespace) -> None:
     cont_mse_acc = 0.0
     disc_bce_acc = 0.0
     loss_cnt = 0
+    # Pillar-D falsifier: online Pearson correlation between teacher turn & HexSSP frontier_sin (`cues[:, 3]`)
+    tf_n = 0
+    tf_sx = 0.0
+    tf_sy = 0.0
+    tf_sxx = 0.0
+    tf_syy = 0.0
+    tf_sxy = 0.0
+    # Training-only episode-level fovea lighting/palette DC jitter (`N(0, 0.05^2)` on appearance chs `0..c_fov-1`)
+    fov_jitter = (
+        torch.randn((args.envs, 1, vc.c_fov), generator=rng, device=device) * 0.05
+        if vc.fovea_dim > 0 and vc.c_fov > 0
+        else None
+    )
     last_crit = {"v_mean": 0.0, "pop_sigma": 1.0, "td_abs": 0.0}
 
     prev_act = torch.zeros((args.envs, N_TOTAL_ACTIONS), device=device)
@@ -200,8 +213,10 @@ def run_warmstart(args: argparse.Namespace) -> None:
 
         for step_i in range(1, total_steps + 1):
             frac = float(step_i) / float(total_steps)
-            p_teach = args.p_teacher_start + (args.p_teacher_end - args.p_teacher_start) * frac
-            lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.90 + 0.10
+            # Plateau p_teach at p_teacher_start for first 25% before linear anneal -> prevents premature DAgger collapse!
+            anneal_frac = max(0.0, (frac - 0.25) / 0.75)
+            p_teach = args.p_teacher_start + (args.p_teacher_end - args.p_teacher_start) * anneal_frac
+            lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.80 + 0.20
 
             # DAgger mixture: episode-level, chunked (v4 default K=12 -> breaks 114ms efference leakage!), or per-step
             if args.episode_dagger:
@@ -227,6 +242,9 @@ def run_warmstart(args: argparse.Namespace) -> None:
 
             reset_np = (done_np > 0) | (trunc_np > 0)
             reset_t = torch.from_numpy(reset_np).to(device)
+            if fov_jitter is not None and bool(reset_np.any()):
+                new_jit = torch.randn((args.envs, 1, vc.c_fov), generator=rng, device=device) * 0.05
+                fov_jitter = torch.where(reset_t.view(-1, 1, 1), new_jit, fov_jitter)
             if (args.episode_dagger or chunk_k > 1) and bool(reset_np.any()):
                 new_draw = torch.rand((args.envs, 1), generator=rng, device=device) < p_teach
                 env_use_teach = torch.where(reset_t.unsqueeze(1), new_draw, env_use_teach)
@@ -278,6 +296,10 @@ def run_warmstart(args: argparse.Namespace) -> None:
             x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act, prev_rew)
             if step_i <= obs_calib_steps:
                 policy.update_obs_stats(x_nxt)
+            elif fov_jitter is not None:
+                # Strictly post-calib training-only episode-level fovea palette-DC jitter (never calib or eval!)
+                fov_view = x_nxt[:, vc.wide_grid_dim : vc.grid_flat_dim].view(args.envs, 24, vc.c_fov + 3)
+                fov_view[:, :, : vc.c_fov].add_(fov_jitter).clamp_(0.0, 2.0)
 
             # 3. Phase 1 (`R3-3`): step fast ALIF+LIF states to t+1 & peek V(s_{t+1}) (`commit_slow=False`)
             act_nxt, v_nxt, aux_nxt = policy.forward_step(
@@ -311,6 +333,17 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 cont_mse_acc += policy.last_sup_cont_mse
                 disc_bce_acc += policy.last_sup_disc_bce
                 loss_cnt += 1
+                # Accumulate online Pearson corr(teacher_turn, fr_sin) on moving steps where frontier is active
+                fr_mag_m = cues_nxt[:, 4] > 0.05
+                if bool(fr_mag_m.any().item()):
+                    tt = t_act_nxt[fr_mag_m, 2]
+                    fs = cues_nxt[fr_mag_m, 3]
+                    tf_n += int(tt.numel())
+                    tf_sx += float(tt.sum().item())
+                    tf_sy += float(fs.sum().item())
+                    tf_sxx += float((tt * tt).sum().item())
+                    tf_syy += float((fs * fs).sum().item())
+                    tf_sxy += float((tt * fs).sum().item())
 
             # 5. Clear slow traces for finished episodes, then commit step t+1 slow Critic traces!
             policy.reset_slow_traces_mask(reset_t)
@@ -329,16 +362,26 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 m_kill = float(np.mean(ep_kill_win)) if ep_kill_win else 0.0
                 m_clr = float(np.mean(ep_clear_win)) * 100.0 if ep_clear_win else 0.0
                 m_key = float(np.mean(ep_key_win)) if ep_key_win else 0.0
+                if tf_n > 10:
+                    inv_n = 1.0 / float(tf_n)
+                    cov_tf = tf_sxy * inv_n - (tf_sx * inv_n) * (tf_sy * inv_n)
+                    vx_tf = max(tf_sxx * inv_n - (tf_sx * inv_n) ** 2, 1e-12)
+                    vy_tf = max(tf_syy * inv_n - (tf_sy * inv_n) ** 2, 1e-12)
+                    tf_corr = cov_tf / math.sqrt(vx_tf * vy_tf)
+                else:
+                    tf_corr = 0.0
                 print(
                     f"[WS {step_i * args.envs:>8,}/{args.total_frames:,}] {pfps:5.0f} pFPS ({pfps*FRAME_SKIP:5.0f} tFPS) | "
                     f"mse={mean_mse:.4f} bce={mean_bce:.4f} p_teach={p_teach:.2f} Hz={policy.last_mean_hz:4.1f} | "
                     f"V={last_crit['v_mean']:+5.2f} popS={last_crit['pop_sigma']:4.2f} td={last_crit['td_abs']:4.2f} | "
-                    f"mix_ep: ret={m_ret:+6.2f} kills={m_kill:4.2f} clr={m_clr:4.1f}% keys={m_key:.2f}",
+                    f"tf_r={tf_corr:+.3f} | mix_ep: ret={m_ret:+6.2f} kills={m_kill:4.2f} clr={m_clr:4.1f}% keys={m_key:.2f}",
                     flush=True,
                 )
                 cont_mse_acc = 0.0
                 disc_bce_acc = 0.0
                 loss_cnt = 0
+                tf_n = 0
+                tf_sx = tf_sy = tf_sxx = tf_syy = tf_sxy = 0.0
                 frames_since_log = 0
                 t_log = now
 

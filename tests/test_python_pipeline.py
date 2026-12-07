@@ -260,11 +260,12 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
         rc = np.array(rc_l, dtype=np.float32)
         assert float(np.max(np.abs(pc[scalar_idx] - rc[scalar_idx]))) < 1e-5
         assert abs(pr - float(rr)) < 1e-5
-        # Direction vectors weighted by magnitude (`mag * dir`) match to < 1e-5 even when gradient norm ~ 1e-4!
-        assert abs(float(pc[4] * pc[2] - rc[4] * rc[2])) < 1e-5
-        assert abs(float(pc[4] * pc[3] - rc[4] * rc[3])) < 1e-5
-        assert abs(float(pc[7] * pc[5] - rc[7] * rc[5])) < 1e-5
-        assert abs(float(pc[7] * pc[6] - rc[7] * rc[6])) < 1e-5
+        # Direction vectors weighted by magnitude (`mag * dir`) match to < 2e-5 over 480 f32 VCO sub-tics
+        # (11x softmax inverse-temperature gain on ~1e-6 cumulative BLAS/libm f32 rounding)!
+        assert abs(float(pc[4] * pc[2] - rc[4] * rc[2])) < 2e-5
+        assert abs(float(pc[4] * pc[3] - rc[4] * rc[3])) < 2e-5
+        assert abs(float(pc[7] * pc[5] - rc[7] * rc[5])) < 2e-5
+        assert abs(float(pc[7] * pc[6] - rc[7] * rc[6])) < 2e-5
 
     # 4b. Gate F0b 5-Topology Unit Verification on Python BatchedHexSSPHippocampus
     h_topo = BatchedHexSSPHippocampus(batch_size=1, device="cpu", ssp_dim=512, vsp_dim=128, seed=2026)
@@ -286,10 +287,20 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
             t1_cos.append(float(c[0, 2].item()))
     assert min(t1_cos) > 0.85, f"F0b T1 straight failed: min fr_cos={min(t1_cos):.3f}"
 
-    # T2: Dead-end wall bump (USE=0) -> crisp 180-deg U-turn (`fr_cos < -0.70`)
+    # T2a: 1-wall front bump (USE=0) -> turns away from wall (`fr_cos < 0.05`)
     for _ in range(5):
         c, _ = h_topo.step(stall_s, vsp0, o1, z0, z0)
-    assert float(c[0, 2].item()) < -0.70, f"F0b T2 dead-end U-turn failed: fr_cos={c[0,2].item():.3f}"
+    assert float(c[0, 2].item()) < 0.05, f"F0b T2a 1-wall bump failed: fr_cos={c[0,2].item():.3f}"
+    # T2b: 3-wall dead end (also stamp N and S walls) -> crisp 180-deg U-turn (`fr_cos < -0.90`)
+    h_topo.step(turn90_s, vsp0, z0, z0, z0)
+    for _ in range(5):
+        h_topo.step(stall_s, vsp0, o1, z0, z0)
+    h_topo.step(-turn90_s, vsp0, z0, z0, z0)
+    h_topo.step(-turn90_s, vsp0, z0, z0, z0)
+    for _ in range(5):
+        h_topo.step(stall_s, vsp0, o1, z0, z0)
+    c, _ = h_topo.step(turn90_s, vsp0, z0, z0, z0)
+    assert float(c[0, 2].item()) < -0.90, f"F0b T2b 3-wall dead-end U-turn failed: fr_cos={c[0,2].item():.3f}"
 
     # T3: Turn 180 deg and walk out of dead-end -> `fr_cos > +0.80` back toward hub
     h_topo.step(turn90_s, vsp0, z0, z0, z0)

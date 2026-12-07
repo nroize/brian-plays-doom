@@ -393,20 +393,25 @@ class EpropActorCritic:
         ap_scale = 0.08 / math.sqrt(float(active_n))
         self.w_apical = torch.randn((self.n_rec, self.d_ctx), generator=gen, device=self.device) * ap_scale
         if self.w_in_active_mask is not None:
-            self.w_apical_active_mask = self.w_in_active_mask[:, self.d_vis :].clone()
+            ap_mask = self.w_in_active_mask[:, self.d_vis :].clone()
+            # Gate F2b: hard-mask ammo+weapon one-hots (`ego[10:21]`) out of `w_apical` (keep additive in `w_in`!)
+            if self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
+                ego_c = LMU_DIM + 14
+                ap_mask[0, ego_c + 10 : ego_c + 21] = 0.0
+            self.w_apical_active_mask = ap_mask
             self.w_apical.mul_(self.w_apical_active_mask)
-            # Equal 1.0x LR on active context cols, 1.5x on keys(9), 0.0x on masked shortcut cols
+            # Equal 1.0x LR on active context cols, 1.5x on keys(9), 0.0x on masked shortcut & ammo/wpn cols
             col_lr = self.w_apical_active_mask.clone()
             if self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
                 k_lo = LMU_DIM + 14 + 21
                 col_lr[0, k_lo : k_lo + 9] = 1.5
             self.w_apical_col_lr = col_lr
         elif self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
-            # Standard 99-dim DOOM context layout: hard-mask ego[0:3], ego[8:10], eff(7) even before set_config()!
+            # Standard 99-dim DOOM context layout: hard-mask ego[0:3], ego[8:10], ego[10:21], eff(7)!
             ap_mask = torch.ones((1, self.d_ctx), device=self.device, dtype=torch.float32)
             ego_c = LMU_DIM + 14
             ap_mask[0, ego_c : ego_c + 3] = 0.0
-            ap_mask[0, ego_c + 8 : ego_c + 10] = 0.0
+            ap_mask[0, ego_c + 8 : ego_c + 21] = 0.0
             ap_mask[0, ego_c + 30 :] = 0.0
             self.w_apical_active_mask = ap_mask
             self.w_apical.mul_(ap_mask)
@@ -501,6 +506,14 @@ class EpropActorCritic:
                 self.w_rec.fill_diagonal_(0.0)
         if self.w_in_active_mask is not None:
             self.w_in.mul_(self.w_in_active_mask)
+        # Gate F2b: exact wide-field lighting/palette-DC invariance (45-cell spatial mean subtraction per
+        # appearance channel `0..c_grid-1`, leaving optical flow `:-3` and `vis_fov` untouched; zero Rust/inference cost!)
+        d_wide = int(self.cfg.d_wide)
+        if d_wide > 0 and d_wide <= self.d_in and (d_wide % 45 == 0):
+            c_per_cell = d_wide // 45
+            if c_per_cell > 3:
+                w_wide = self.w_in[:, :d_wide].view(self.n_rec, 45, c_per_cell)
+                w_wide[:, :, :-3].sub_(w_wide[:, :, :-3].mean(dim=1, keepdim=True))
         in_cap = float(self.cfg.w_in_row_norm_max)
         if in_cap > 0.0:
             in_n = self.w_in.norm(dim=1, keepdim=True).clamp(min=1e-6)
@@ -574,7 +587,10 @@ class EpropActorCritic:
         else:
             self.w_in.mul_(active_mask)
         if self.d_ctx > 0 and self.d_vis == d_vis:
-            self.w_apical_active_mask = active_mask[:, d_vis:].clone()
+            ap_mask = active_mask[:, d_vis:].clone()
+            ego_c = LMU_DIM + 14
+            ap_mask[0, ego_c + 10 : ego_c + 21] = 0.0
+            self.w_apical_active_mask = ap_mask
             self.w_apical.mul_(self.w_apical_active_mask)
             ap_lr = self.w_apical_active_mask.clone()
             k_lo = LMU_DIM + 14 + 21
@@ -684,12 +700,12 @@ class EpropActorCritic:
             self._obs_count = tot
         var = self._obs_m2 / float(max(self._obs_count, 1))
         std = torch.sqrt(var.clamp(min=0.0)).clamp(min=std_floor)
-        # Prevent rare/unseen weapon one-hots (`ego[14:21]`, e.g. W1 Fist) from blasting `+5 sigma` shocks!
+        # Prevent rare/unseen ammo pools & weapon one-hots (`ego[10:21]`, e.g. rockets, W1 Fist) from blasting `+5 sigma` shocks!
         non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1
         d_vis_cfg = int(self.cfg.d_wide) + int(self.cfg.d_fov)
         if int(self.cfg.d_wide) > 0 and (d_vis_cfg + non_vis) == self.d_in:
-            w_lo = d_vis_cfg + LMU_DIM + 14 + 14
-            std[w_lo : w_lo + 7].clamp_(min=0.35)
+            a_lo = d_vis_cfg + LMU_DIM + 14 + 10
+            std[a_lo : a_lo + 11].clamp_(min=0.35)
         self.obs_inv_std.copy_(1.0 / std)
 
     @torch.no_grad()
@@ -1239,9 +1255,9 @@ class EpropActorCritic:
                 fwd_w_bc = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
                 err_mu_bc[:, 0] = err_mu_bc[:, 0] * fwd_w_bc
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Balanced rare-button weighting + idle-negative deadband on wpn_sw (`p < 8e-5` -> >12,500 steps!)
-                pos_w_bc = torch.tensor([1.0, 4.0, 4.0], device=self.device, dtype=torch.float32)
-                neg_w_bc = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
+                # Balanced rare-button weighting (`attack` ~5% pos -> 2.5x!) + idle-negative deadband on wpn_sw (`p < 8e-5`)
+                pos_w_bc = torch.tensor([2.5, 4.0, 2.0], device=self.device, dtype=torch.float32)
+                neg_w_bc = torch.tensor([1.0, 1.0, 1.0], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
                 idle_wpn_bc = (tgt_disc[:, 2] < 0.5) & (bc_disc_probs[:, 2] < 8e-5)
@@ -1253,6 +1269,7 @@ class EpropActorCritic:
                 w_disc_c = w_disc_raw - w_disc_raw.mean(dim=1, keepdim=True)
                 w_mu_fb = w_mu_c / w_mu_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
                 w_disc_fb = w_disc_c / w_disc_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
+                w_disc_fb[2].mul_(0.15)  # Prevent wpn_sw from hijacking trunk/apical routing!
                 L_bc = err_mu_bc @ w_mu_fb + err_disc_bc @ w_disc_fb
                 L_bc = L_bc - L_bc.mean(dim=1, keepdim=True)
 
@@ -1443,10 +1460,10 @@ class EpropActorCritic:
         err_mu = tgt_cont - pred_cont
         fwd_w = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
         err_mu[:, 0] = err_mu[:, 0] * fwd_w
-        # Class-balanced rare-button BCE weighting + idle-negative deadband on wpn_sw (`p < 8e-5` -> >12,500 steps!)
+        # Class-balanced rare-button BCE weighting (`attack` ~5% pos -> 2.5x!) + idle-negative deadband on wpn_sw (`p < 8e-5`)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([1.0, 4.0, 4.0], device=self.device, dtype=torch.float32)
-        neg_w = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([2.5, 4.0, 2.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 1.0], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
         idle_wpn = (tgt_disc[:, 2] < 0.5) & (disc_probs[:, 2] < 8e-5)
@@ -1459,6 +1476,7 @@ class EpropActorCritic:
         w_disc_c = w_disc_raw - w_disc_raw.mean(dim=1, keepdim=True)
         w_mu_fb = w_mu_c / w_mu_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
         w_disc_fb = w_disc_c / w_disc_c.norm(dim=1, keepdim=True).clamp(min=0.45) * 0.5
+        w_disc_fb[2].mul_(0.15)  # Prevent wpn_sw from hijacking trunk/apical routing!
         L_sup = err_mu @ w_mu_fb + err_disc @ w_disc_fb
         L_sup = L_sup - L_sup.mean(dim=1, keepdim=True)
 
