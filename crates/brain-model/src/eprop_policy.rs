@@ -20,7 +20,7 @@ pub const CLEAN_LMU_CHANNELS: usize = 8;
 pub const CLEAN_LMU_ORDER: usize = 6;
 pub const CLEAN_LMU_DIM: usize = CLEAN_LMU_CHANNELS * CLEAN_LMU_ORDER; // 48
 pub const CLEAN_LMU_THETAS: [f32; CLEAN_LMU_CHANNELS] =
-    [0.50, 0.50, 0.50, 2.00, 2.00, 2.00, 2.00, 18.00];
+    [0.50, 0.50, 0.50, 3.00, 3.00, 3.00, 30.00, 30.00];
 
 pub const N_CONT_ACTIONS: usize = 3;
 pub const N_DISC_ACTIONS: usize = 3;
@@ -556,13 +556,18 @@ impl EpropPolicy {
                 self.z_filt[j] = kappa * self.z_filt[j] + one_m_k * z;
             }
 
-            // Update ALIF rows `n_lif..n_rec`
+            // Update ALIF rows `n_lif..n_rec` (negative `beta_a` sentinel -> sqrt-scaled `(-beta_a)*sqrt(1 - rho_j)`)
             for ai in 0..self.n_alif {
                 let j = n_lif + ai;
                 let zp = self.z_prev[j];
                 let a_new = self.rho_alif[ai] * self.a[ai] + zp;
                 self.a[ai] = a_new;
-                let thr = v_th + beta_a * a_new;
+                let beta_j = if beta_a < 0.0 {
+                    (-beta_a) * (1.0 - self.rho_alif[ai]).max(0.0).sqrt()
+                } else {
+                    beta_a
+                };
+                let thr = v_th + beta_j * a_new;
                 let vj = alpha * self.v[j] + one_m_a * self.i_tot[j] - zp * thr;
                 self.v[j] = vj;
                 let z = if (vj - thr) * inv_vth >= 0.0 {

@@ -8,10 +8,10 @@
 //!       * Anti-aliased Voja `[sqrt(0.85) * unit_IT_VSP, sqrt(0.15) * (cos θ, sin θ)]` visual loop
 //!         closure (`K = 64` slots, `nov > 0.65`, `std > 0.025`, `> 120u` spacing, `cos > 0.88` &
 //!         `8u < dist < 75u` trust gate)
-//!       * Lift-gated proprioceptive wall stamping (`cmd_fwd > 0.35 && obs_fwd < 1.5 && |dz| < 0.5`)
-//!       * Positive-only episodic salience memory `M_salient` (`r_t^+ + 0.5 * max(0, td)`)
-//!       * `33x33` local Bellman wavefront emitting egocentric `frontier_dir` & `salient_mem_dir`
-//!       * Online `K = 64` Voja + PES place cells predicting `place_safety` & `place_reward`
+//!       * Lift-gated, USE-suppressed proprioceptive wall stamping at `80u` (`cmd_fwd > 0.35 && obs_fwd < 1.5 && |dz| < 0.5 && use_recent == 0`)
+//!       * Consumable `M_unresolved_door` episodic affordance memory (`use_recent > 0 && tactile_stall`, consumed on clean pass-through)
+//!       * `33x33` non-inverted topological Bellman wavefront (`WF_ITERS = 32`, 3x3 dilated wall halo, visited-boundary frontier weighting)
+//!       * Online `K = 64` Voja + PES place cells predicting `place_safety` (`cues[9] = fam_coarse`)
 //!   - Spiking `ComputeBackend` slabs (`hipp_ssp_slabs`, `hd_slab`, `place_slab`) stepping in lockstep
 //!     at `dt = 1 ms` across `tiny` / `dev` / `realtime` / `flex` (1.07B) scales.
 
@@ -27,7 +27,7 @@ pub const HEX_VSP_DIM: usize = 128;
 pub const WF_RES: usize = 33;
 pub const WF_HALF: usize = WF_RES / 2;
 pub const WF_STEP: f32 = 80.0;
-pub const WF_ITERS: usize = 24;
+pub const WF_ITERS: usize = 32;
 pub const VOJA_LC_SLOTS: usize = 64;
 pub const VOJA_PLACE_CELLS: usize = 64;
 
@@ -43,7 +43,7 @@ pub struct HippocampusCues {
     pub salient_sin: f32,
     pub salient_mag: f32,
     pub place_safety: f32,
-    pub place_reward: f32,
+    pub fam_coarse: f32,
     pub dist_start_norm: f32,
     pub hd_cos: f32,
     pub hd_sin: f32,
@@ -62,7 +62,7 @@ impl Default for HippocampusCues {
             salient_sin: 0.0,
             salient_mag: 0.0,
             place_safety: 0.0,
-            place_reward: 0.0,
+            fam_coarse: 0.0,
             dist_start_norm: 0.0,
             hd_cos: 1.0,
             hd_sin: 0.0,
@@ -83,7 +83,7 @@ impl HippocampusCues {
             self.salient_sin,
             self.salient_mag,
             self.place_safety,
-            self.place_reward,
+            self.fam_coarse,
             self.dist_start_norm,
             self.hd_cos,
             self.hd_sin,
@@ -219,6 +219,8 @@ pub struct HexSspCore {
     pc_w_safety: [f32; VOJA_PLACE_CELLS],
     pc_w_reward: [f32; VOJA_PLACE_CELLS],
 
+    use_recent: u8,
+
     pub last_cues: HippocampusCues,
     pub last_r_novelty: f32,
     pub loop_closures: u64,
@@ -250,7 +252,7 @@ impl HexSspCore {
                 let gx = (ix as f32 - WF_HALF as f32) * WF_STEP;
                 let rx = ix as f32 - WF_HALF as f32;
                 let g_idx = iy * WF_RES + ix;
-                center_excl_mask[g_idx] = if rx * rx + ry * ry > 1.5 { 1.0 } else { 0.0 };
+                center_excl_mask[g_idx] = if rx * rx + ry * ry > 0.5 { 1.0 } else { 0.0 };
                 for m in 0..m_bins {
                     let ph_f = wx_fine[m] * gx + wy_fine[m] * gy;
                     grid_cos_f[m * n_grid + g_idx] = ph_f.cos() * inv_m;
@@ -302,6 +304,7 @@ impl HexSspCore {
             pc_ptr: 0,
             pc_w_safety: [0.0; VOJA_PLACE_CELLS],
             pc_w_reward: [0.0; VOJA_PLACE_CELLS],
+            use_recent: 0,
             last_cues: HippocampusCues::default(),
             last_r_novelty: 0.0,
             loop_closures: 0,
@@ -334,6 +337,7 @@ impl HexSspCore {
         self.pc_ptr = 0;
         self.pc_w_safety = [0.0; VOJA_PLACE_CELLS];
         self.pc_w_reward = [0.0; VOJA_PLACE_CELLS];
+        self.use_recent = 0;
         self.last_cues = HippocampusCues::default();
         self.last_r_novelty = 0.0;
         self.loop_closures = 0;
@@ -379,6 +383,30 @@ impl HexSspCore {
         }
         for v in &mut out {
             *v = v.clamp(0.0, 1.0);
+        }
+        out
+    }
+
+    fn max_pool_3x3(grid: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0_f32; WF_RES * WF_RES];
+        for iy in 0..WF_RES {
+            let ym = iy.saturating_sub(1);
+            let yp = (iy + 1).min(WF_RES - 1);
+            for ix in 0..WF_RES {
+                let xm = ix.saturating_sub(1);
+                let xp = (ix + 1).min(WF_RES - 1);
+                let mut m = f32::NEG_INFINITY;
+                for ny in ym..=yp {
+                    let row = ny * WF_RES;
+                    for nx in xm..=xp {
+                        let v = grid[row + nx];
+                        if v > m {
+                            m = v;
+                        }
+                    }
+                }
+                out[iy * WF_RES + ix] = m;
+            }
         }
         out
     }
@@ -445,11 +473,15 @@ impl HexSspCore {
         subtic_motion: &[[f32; 4]],
         it_vsp: &[f32],
         cmd_fwd: f32,
-        r_ext: f32,
+        cmd_use: f32,
         damage_signal: f32,
-        prev_td: f32,
     ) -> (HippocampusCues, f32) {
         let deg2rad = PI / 180.0;
+        if cmd_use > 0.5 {
+            self.use_recent = 6;
+        } else {
+            self.use_recent = self.use_recent.saturating_sub(1);
+        }
         let mut dx_tot = 0.0_f32;
         let mut dy_tot = 0.0_f32;
         let mut speed_sum = 0.0_f32;
@@ -597,9 +629,11 @@ impl HexSspCore {
             self.lc_last_write_xy = [self.pose_x, self.pose_y];
         }
 
-        // 4. Lift-gated proprioceptive wall stamping (`|dz| < 0.5 u/tic`)
-        let w_dx = 48.0 * hd_cos;
-        let w_dy = 48.0 * hd_sin;
+        let mean_speed = speed_sum / (subtic_motion.len().max(1) as f32);
+
+        // 4. Lift-gated, USE-suppressed proprioceptive wall stamping at `80.0u` (`== WF_STEP`)
+        let w_dx = 80.0 * hd_cos;
+        let w_dy = 80.0 * hd_sin;
         let mut cur_w_sum = 0.0_f32;
         let mut wp_re = vec![0.0_f32; self.m_bins];
         let mut wp_im = vec![0.0_f32; self.m_bins];
@@ -615,32 +649,39 @@ impl HexSspCore {
             cur_w_sum += self.wall_f_re[m] * wr + self.wall_f_im[m] * wi;
         }
         let cur_w = (cur_w_sum * self.inv_m).clamp(0.0, 1.0);
-        if tactile_stall_any {
-            let w_gain = 0.55 * (1.0 - cur_w);
+        if tactile_stall_any && self.use_recent == 0 {
+            let w_gain = 0.65 * (1.0 - cur_w);
             for m in 0..self.m_bins {
                 self.wall_f_re[m] += w_gain * wp_re[m];
                 self.wall_f_im[m] += w_gain * wp_im[m];
             }
         }
 
-        // 5. Positive-only episodic salience memory (`R2-4`: NEVER bind negative pain!)
+        // 5. Consumable `M_unresolved_door` episodic affordance memory (stored in `sal_f`, zero GPS!)
         let mut cur_sal_sum = 0.0_f32;
         for m in 0..self.m_bins {
-            self.sal_f_re[m] *= 0.9985;
-            self.sal_f_im[m] *= 0.9985;
+            self.sal_f_re[m] *= 0.9995;
+            self.sal_f_im[m] *= 0.9995;
             cur_sal_sum += self.sal_f_re[m] * self.pos_f_re[m] + self.sal_f_im[m] * self.pos_f_im[m];
         }
-        let sal_w = (r_ext.max(0.0) + 0.5 * prev_td.max(0.0)).clamp(0.0, 2.0);
-        if sal_w > 0.15 {
-            let cur_sal = (cur_sal_sum * self.inv_m).clamp(0.0, 1.0);
-            let sal_add = 0.35 * sal_w * (1.0 - cur_sal);
+        let cur_goal = (cur_sal_sum * self.inv_m).clamp(0.0, 1.5);
+        let stamp_door = tactile_stall_any && self.use_recent > 0;
+        let consume_door = !tactile_stall_any && mean_speed > 1.8 && cur_goal > 0.15;
+        let sal_delta = if stamp_door {
+            0.60 * (1.0 - cur_goal.clamp(0.0, 1.0))
+        } else if consume_door {
+            -0.85 * cur_goal.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if sal_delta != 0.0 {
             for m in 0..self.m_bins {
-                self.sal_f_re[m] += sal_add * self.pos_f_re[m];
-                self.sal_f_im[m] += sal_add * self.pos_f_im[m];
+                self.sal_f_re[m] += sal_delta * self.pos_f_re[m];
+                self.sal_f_im[m] += sal_delta * self.pos_f_im[m];
             }
         }
 
-        // 6. 33x33 local Bellman wavefront (`frontier_dir` & `salient_mem_dir`)
+        // 6. 33x33 non-inverted topological local Bellman wavefront (`frontier_dir` & `unresolved_door_dir`)
         let vis_f_grid = Self::decode_local_grid(
             self.m_bins,
             &self.vis_f_re,
@@ -679,28 +720,47 @@ impl HexSspCore {
         );
 
         let n_grid = WF_RES * WF_RES;
-        let mut g_cond = vec![0.0_f32; n_grid];
-        let mut src_frontier = vec![0.0_f32; n_grid];
-        let mut src_salient = vec![0.0_f32; n_grid];
+        let center_idx = WF_HALF * WF_RES + WF_HALF;
+        let mut wb_raw = vec![0.0_f32; n_grid];
         for i in 0..n_grid {
-            let wb = ((wall_grid[i] - 0.22) / 0.38).clamp(0.0, 1.0);
-            g_cond[i] =
-                ((0.35 + 0.60 * (vis_f_grid[i] / 0.35).clamp(0.0, 1.0)) * (1.0 - wb)).clamp(0.0, 0.95);
-            src_frontier[i] = (1.0 - 0.65 * vis_f_grid[i] - 0.35 * vis_c_grid[i]).clamp(0.0, 1.0)
-                * (1.0 - wb)
-                * self.center_excl_mask[i];
-            src_salient[i] = (sal_grid[i] - 0.12).clamp(0.0, 1.0)
-                * (1.0 - wb)
-                * self.center_excl_mask[i];
+            wb_raw[i] = ((wall_grid[i] - 0.18) / 0.35).clamp(0.0, 1.0);
         }
-        g_cond[WF_HALF * WF_RES + WF_HALF] = 0.95;
+        let wb_max3 = Self::max_pool_3x3(&wb_raw);
+        let vis_nbr = Self::max_pool_3x3(&vis_f_grid);
 
-        let wf_frontier = Self::propagate_wavefront(&g_cond, &src_frontier);
-        let wf_salient = Self::propagate_wavefront(&g_cond, &src_salient);
+        let mut g_front = vec![0.0_f32; n_grid];
+        let mut g_goal = vec![0.0_f32; n_grid];
+        let mut src_frontier = vec![0.0_f32; n_grid];
+        let mut src_goal = vec![0.0_f32; n_grid];
+        for i in 0..n_grid {
+            let wb = if i == center_idx {
+                0.0
+            } else {
+                wb_raw[i].max(0.75 * wb_max3[i])
+            };
+            let u_unvis = (1.0 - vis_c_grid[i]).clamp(0.0, 1.0)
+                * (1.0 - vis_f_grid[i]).clamp(0.0, 1.0)
+                * (1.0 - wb)
+                * self.center_excl_mask[i];
+            let nbr_w = ((vis_nbr[i] - 0.08) / 0.25).clamp(0.0, 1.0);
+            src_frontier[i] = (u_unvis * nbr_w).max(0.35 * u_unvis);
+            g_front[i] = ((0.08 + 0.87 * (vis_f_grid[i] / 0.30).clamp(0.0, 1.0)) * (1.0 - wb))
+                .clamp(0.0, 0.95);
+            src_goal[i] = (sal_grid[i] - 0.12).clamp(0.0, 1.0)
+                * (1.0 - wb_raw[i])
+                * self.center_excl_mask[i];
+            g_goal[i] = ((0.05 + 0.90 * (vis_f_grid[i] / 0.30).clamp(0.0, 1.0)) * (1.0 - wb_raw[i]))
+                .clamp(0.0, 0.95);
+        }
+        g_front[center_idx] = 0.95;
+        g_goal[center_idx] = 0.95;
+
+        let wf_frontier = Self::propagate_wavefront(&g_front, &src_frontier);
+        let wf_salient = Self::propagate_wavefront(&g_goal, &src_goal);
         let (fr_cos, fr_sin, fr_mag) = Self::extract_egocentric_dir(&wf_frontier, hd_cos, hd_sin);
         let (sal_cos, sal_sin, sal_mag) = Self::extract_egocentric_dir(&wf_salient, hd_cos, hd_sin);
 
-        // 7. Online Voja + PES Place Cells (`place_safety`, `place_reward`)
+        // 7. Online Voja + PES Place Cells (`place_safety`)
         let mut act_pc = [0.0_f32; VOJA_PLACE_CELLS];
         let mut act_sum = 0.0_f32;
         const INV_2S2: f32 = 1.0 / (2.0 * 140.0 * 140.0);
@@ -726,14 +786,11 @@ impl HexSspCore {
         }
         let inv_act = 1.0 / act_sum.max(1e-4);
         let mut place_safety = 0.0_f32;
-        let mut place_reward = 0.0_f32;
         for k in 0..VOJA_PLACE_CELLS {
             let na = act_pc[k] * inv_act;
             place_safety += na * self.pc_w_safety[k];
-            place_reward += na * self.pc_w_reward[k];
         }
         place_safety = place_safety.clamp(-1.0, 1.0);
-        place_reward = place_reward.clamp(-1.0, 1.0);
 
         let target_safety = if damage_signal > 0.02 {
             -damage_signal.clamp(0.0, 1.0)
@@ -741,14 +798,11 @@ impl HexSspCore {
             0.15
         };
         let err_safety = target_safety - place_safety;
-        let err_reward = r_ext.clamp(-1.0, 1.0) - place_reward;
         for k in 0..VOJA_PLACE_CELLS {
             let na = act_pc[k] * inv_act;
             self.pc_w_safety[k] = (self.pc_w_safety[k] + 0.08 * err_safety * na).clamp(-1.0, 1.0);
-            self.pc_w_reward[k] = (self.pc_w_reward[k] + 0.06 * err_reward * na).clamp(-1.0, 1.0);
         }
 
-        let mean_speed = speed_sum / (subtic_motion.len().max(1) as f32);
         let r_novelty = if mean_speed > 1.8 { novelty } else { 0.0 };
         let dist_start_norm = (self.pose_x.hypot(self.pose_y) / 1200.0).clamp(0.0, 2.0);
 
@@ -762,7 +816,7 @@ impl HexSspCore {
             salient_sin: sal_sin,
             salient_mag: sal_mag,
             place_safety,
-            place_reward,
+            fam_coarse,
             dist_start_norm,
             hd_cos,
             hd_sin,
@@ -939,17 +993,15 @@ impl<B: ComputeBackend> Hippocampus<B> {
         subtic_motion: &[[f32; 4]],
         it_vsp: &[f32],
         cmd_fwd: f32,
-        r_ext: f32,
+        cmd_use: f32,
         damage_signal: f32,
-        prev_td: f32,
     ) -> Result<(HippocampusCues, f32)> {
         let (cues, r_nov) = self.core.step(
             subtic_motion,
             it_vsp,
             cmd_fwd,
-            r_ext,
+            cmd_use,
             damage_signal,
-            prev_td,
         );
         self.last_x = self.core.pose_x;
         self.last_y = self.core.pose_y;
@@ -1077,6 +1129,7 @@ impl<B: ComputeBackend> Hippocampus<B> {
                 self.core.pc_ptr as f32,
                 self.core.lc_last_write_xy[0],
                 self.core.lc_last_write_xy[1],
+                self.core.use_recent as f32,
             ],
         );
         m.insert("hipp.core.pos_f_re".into(), self.core.pos_f_re.clone());
@@ -1131,6 +1184,9 @@ impl<B: ComputeBackend> Hippocampus<B> {
                 self.core.lc_ptr = p[3].max(0.0) as usize;
                 self.core.pc_ptr = p[4].max(0.0) as usize;
                 self.core.lc_last_write_xy = [p[5], p[6]];
+                if p.len() >= 8 {
+                    self.core.use_recent = p[7].max(0.0).round() as u8;
+                }
                 self.last_x = self.core.pose_x;
                 self.last_y = self.core.pose_y;
                 self.last_angle_rad = self.core.hd_rad;
@@ -1190,7 +1246,7 @@ impl<B: ComputeBackend> Hippocampus<B> {
                     salient_sin: c[6],
                     salient_mag: c[7],
                     place_safety: c[8],
-                    place_reward: c[9],
+                    fam_coarse: c[9],
                     dist_start_norm: c[10],
                     hd_cos: c[11],
                     hd_sin: c[12],
@@ -1207,27 +1263,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hex_ssp_core_lift_gate_and_positive_salience() {
+    fn hex_ssp_core_five_topology_and_unresolved_door() {
         let mut h = HexSspCore::new(512, 128, 60.0, 220.0, 2026);
         let vsp = vec![0.1_f32; 128];
-        // Rising lift (`dz = 2.0 >= 0.5`) with stalled fwd must NOT stamp wall!
+
+        // 1. Lift-gate & USE-suppressed wall stamping + M_unresolved_door consumption
         let lift_motion = [[0.0, 0.0, 0.0, 2.0]; 4];
-        let (c_lift, _) = h.step(&lift_motion, &vsp, 0.8, 0.0, 0.0, 0.0);
+        let (c_lift, _) = h.step(&lift_motion, &vsp, 0.8, 0.0, 0.0);
         assert_eq!(c_lift.tactile_stall, 0.0);
         assert!(h.wall_f_re.iter().all(|&v| v == 0.0));
 
-        // Flat wall (`dz = 0.0`) with stalled fwd MUST stamp wall!
-        let flat_motion = [[0.0, 0.0, 0.0, 0.0]; 4];
-        let (c_wall, _) = h.step(&flat_motion, &vsp, 0.8, 0.0, 0.0, 0.0);
-        assert_eq!(c_wall.tactile_stall, 1.0);
-        assert!(h.wall_f_re.iter().map(|v| v.abs()).sum::<f32>() > 1.0);
+        // Locked door bump (`USE=1` + stalled) must NOT brick wall_f, MUST stamp M_unresolved_door!
+        let flat_stall = [[0.0, 0.0, 0.0, 0.0]; 4];
+        let (c_door, _) = h.step(&flat_stall, &vsp, 0.8, 1.0, 0.0);
+        assert_eq!(c_door.tactile_stall, 1.0);
+        assert!(h.wall_f_re.iter().all(|&v| v == 0.0));
+        let sal_before = h.sal_f_re.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(sal_before > 1.0);
 
-        // Pain ambush (negative reward & negative TD) must NOT bind into M_salient!
-        let _ = h.step(&flat_motion, &vsp, 0.0, -4.0, 0.8, -3.0);
-        assert!(h.sal_f_re.iter().all(|&v| v == 0.0));
+        // Passing cleanly through after unlocking consumes M_unresolved_door!
+        let pass_motion = [[4.0, 0.0, 0.0, 0.0]; 4];
+        for _ in 0..4 {
+            let _ = h.step(&pass_motion, &vsp, 0.8, 0.0, 0.0);
+        }
+        let sal_after = h.sal_f_re.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(sal_after < sal_before * 0.5, "sal_before={sal_before}, sal_after={sal_after}");
 
-        // Positive reward MUST bind into M_salient!
-        let _ = h.step(&flat_motion, &vsp, 0.0, 3.0, 0.0, 1.5);
-        assert!(h.sal_f_re.iter().map(|v| v.abs()).sum::<f32>() > 1.0);
+        // 2. T1: Straight 800u corridor -> frontier_cos > +0.85 continuously!
+        h.reset();
+        let fwd_motion = [[8.0, 0.0, 0.0, 0.0]; 4];
+        let mut min_cos = 1.0_f32;
+        for step in 0..25 {
+            let (c, _) = h.step(&fwd_motion, &vsp, 0.8, 0.0, 0.0);
+            if step >= 2 {
+                min_cos = min_cos.min(c.frontier_cos);
+            }
+        }
+        assert!(min_cos > 0.85, "T1 straight corridor frontier inverted: min_cos={min_cos}");
+
+        // 3. T2: Dead-end wall bump (USE=0) -> crisp 180-deg U-turn (`frontier_cos < -0.70`)!
+        for _ in 0..5 {
+            let _ = h.step(&flat_stall, &vsp, 0.8, 0.0, 0.0);
+        }
+        assert!(
+            h.last_cues.frontier_cos < -0.70,
+            "T2 dead-end U-turn failed: fr_cos={}",
+            h.last_cues.frontier_cos
+        );
+
+        // 4. T3: Turn 180 deg and walk out of dead-end -> frontier_cos > +0.80!
+        let turn_90 = [[0.0, 0.0, 22.5, 0.0]; 4];
+        let _ = h.step(&turn_90, &vsp, 0.0, 0.0, 0.0);
+        let _ = h.step(&turn_90, &vsp, 0.0, 0.0, 0.0);
+        let mut exit_min_cos = 1.0_f32;
+        for _ in 0..10 {
+            let (c, _) = h.step(&fwd_motion, &vsp, 0.8, 0.0, 0.0);
+            exit_min_cos = exit_min_cos.min(c.frontier_cos);
+        }
+        assert!(exit_min_cos > 0.80, "T3 dead-end exit failed: min_cos={exit_min_cos}");
     }
 }

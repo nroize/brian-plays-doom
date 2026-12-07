@@ -93,7 +93,9 @@ def run_warmstart(args: argparse.Namespace) -> None:
         n_lif=args.n_lif,
         n_alif=args.n_alif,
         k_substeps=args.k_substeps,
-        beta_a=0.10,
+        tau_a_min=0.30,
+        tau_a_max=15.00,
+        beta_a=-1.8,
         gamma=args.gamma,
         lambda_pi=0.82,
         lambda_v=0.92,
@@ -135,10 +137,11 @@ def run_warmstart(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[warmstart_eprop] ZERO-BACKPROP Supervised e-prop + Unbiased PopArt Critic (`v3.2`) | "
+        f"[warmstart_eprop] ZERO-BACKPROP Supervised e-prop + Unbiased PopArt Critic (`v4`) | "
         f"device={device} | B={args.envs} K={args.workers} | D_in={d_in} (C_grid={vc.c_grid}, C_fov={vc.c_fov}) | "
         f"total_frames={args.total_frames:,} | lr={args.lr} accum={args.accum_steps} gamma={args.gamma} | "
-        f"p_teacher={args.p_teacher_start:.2f}->{args.p_teacher_end:.2f} (ep_dagger={args.episode_dagger}) | "
+        f"p_teacher={args.p_teacher_start:.2f}->{args.p_teacher_end:.2f} "
+        f"(chunk={args.dagger_chunk_steps}, ep_dagger={args.episode_dagger}) | "
         f"obs_calib={obs_calib_steps} | stage={args.curriculum_stage}",
         flush=True,
     )
@@ -191,15 +194,29 @@ def run_warmstart(args: argparse.Namespace) -> None:
             x_obs, deterministic=True, update_traces=True, commit_slow=True, rng=rng
         )
         env_use_teach = torch.rand((args.envs, 1), generator=rng, device=device) < args.p_teacher_start
+        chunk_k = max(1, int(args.dagger_chunk_steps))
+        # Stagger initial chunk countdowns across envs so all 64 envs never switch teacher/student in lockstep!
+        chunk_rem = torch.randint(1, chunk_k + 1, (args.envs,), generator=rng, device=device)
 
         for step_i in range(1, total_steps + 1):
             frac = float(step_i) / float(total_steps)
             p_teach = args.p_teacher_start + (args.p_teacher_end - args.p_teacher_start) * frac
             lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.90 + 0.10
 
-            # DAgger mixture: episode-level (true Ross et al. DAgger rollouts!) or per-step mixing
+            # DAgger mixture: episode-level, chunked (v4 default K=12 -> breaks 114ms efference leakage!), or per-step
             if args.episode_dagger:
                 use_teach = env_use_teach
+            elif chunk_k > 1:
+                use_teach = env_use_teach
+                chunk_rem.sub_(1)
+                expired = chunk_rem <= 0
+                if bool(expired.any().item()):
+                    new_draw = torch.rand((args.envs, 1), generator=rng, device=device) < p_teach
+                    env_use_teach = torch.where(expired.unsqueeze(1), new_draw, env_use_teach)
+                    lo_k = max(1, (chunk_k * 2) // 3)
+                    hi_k = max(lo_k + 1, (chunk_k * 4) // 3 + 1)
+                    new_rem = torch.randint(lo_k, hi_k, (args.envs,), generator=rng, device=device)
+                    chunk_rem = torch.where(expired, new_rem, chunk_rem)
             else:
                 use_teach = (torch.rand((args.envs, 1), generator=rng, device=device) < p_teach)
             exec_act = torch.where(use_teach, t_act_t, act_pol)
@@ -210,9 +227,12 @@ def run_warmstart(args: argparse.Namespace) -> None:
 
             reset_np = (done_np > 0) | (trunc_np > 0)
             reset_t = torch.from_numpy(reset_np).to(device)
-            if args.episode_dagger and bool(reset_np.any()):
+            if (args.episode_dagger or chunk_k > 1) and bool(reset_np.any()):
                 new_draw = torch.rand((args.envs, 1), generator=rng, device=device) < p_teach
                 env_use_teach = torch.where(reset_t.unsqueeze(1), new_draw, env_use_teach)
+                if chunk_k > 1:
+                    new_rem = torch.randint(1, chunk_k + 1, (args.envs,), generator=rng, device=device)
+                    chunk_rem = torch.where(reset_t, new_rem, chunk_rem)
             done_t = torch.from_numpy(done_np).to(device)
             trunc_t = torch.from_numpy(trunc_np).to(device)
             cont_f = (~reset_t).float()
@@ -236,9 +256,8 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 subtic_motion=sub_t * cont_f.view(-1, 1, 1),
                 it_vsp=it_vsp_nxt,
                 cmd_fwd=exec_act[:, 0] * cont_f,
-                r_ext=r_intero_t * cont_f,
+                cmd_use=exec_act[:, 4] * cont_f,
                 damage_signal=dmg_t,
-                prev_td=prev_td * cont_f,
             )
             # Thresholded non-farmable novelty matching RL (`u_lmu[:, 7]` still receives raw `r_nov_raw`!)
             r_nov_t = (args.beta_nov * (r_nov_raw - 0.35).clamp(min=0.0)) * cont_f
@@ -352,8 +371,9 @@ def main() -> None:
     p.add_argument("--vision-weights", type=str, default="outputs/dswgt008_multimap.dsweights")
     p.add_argument("--init-weights", type=str, default=None, help="Optional DSEPR001 checkpoint for DAgger continuation")
     p.add_argument("--episode-dagger", action="store_true", help="Roll out whole episodes as student or teacher (Ross et al. DAgger)")
-    p.add_argument("--output", type=str, default="outputs/eprop_warmstart_v31.dsepr001")
-    p.add_argument("--metrics-out", type=str, default="outputs/warmstart_v31.json")
+    p.add_argument("--dagger-chunk-steps", type=int, default=12, help="Chunked DAgger segment length K in decision steps (v4 default 12; 1 = per-step)")
+    p.add_argument("--output", type=str, default="outputs/eprop_warmstart_v4.dsepr001")
+    p.add_argument("--metrics-out", type=str, default="outputs/warmstart_v4.json")
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--envs", type=int, default=64)
     p.add_argument("--workers", type=int, default=8)
@@ -363,8 +383,8 @@ def main() -> None:
     p.add_argument("--accum-steps", type=int, default=1)
     p.add_argument("--gamma", type=float, default=0.995)
     p.add_argument("--beta-nov", type=float, default=0.005)
-    p.add_argument("--p-teacher-start", type=float, default=0.90)
-    p.add_argument("--p-teacher-end", type=float, default=0.50)
+    p.add_argument("--p-teacher-start", type=float, default=0.75)
+    p.add_argument("--p-teacher-end", type=float, default=0.10)
     p.add_argument("--mid-spawn-prob", type=float, default=0.0)
     p.add_argument("--curriculum-stage", type=int, default=3)
     p.add_argument("--single-map", type=str, default=None, help="Single DOOM1 map (e.g. e1m1 for Gate 4.4)")

@@ -15,21 +15,24 @@ Fourier phase axes matching `crates/nef-core/src/ssp.rs::SspSpace::new_hexagonal
         (eliminating `t-1` viscous velocity drag and blank-wall writes!)
       * Query applies conservative pull ONLY when `cos_sim > 0.88`, `8u < dist < 75u`
         (strict Mahalanobis trust gate — immune to tiled-wall teleportation & 180° corridor flip!).
-  - Lift-Gated Proprioceptive Wall Stamping (`P0-3` + `vel_z` lift gate):
-      * Whenever `cmd_fwd > 0.35`, `obs_fwd < 1.5 u/tic`, AND `|dz| < 0.5 u/tic` (prevents rising
-        lifts from bricking upper lift exits!), stamps `WALL ⊛ SSP(x + 48 cos θ, y + 48 sin θ)`.
-  - Positive-Only `M_salient` Episodic Memory (`R2-4`):
-      * Binds `r_t^+ + 0.5 * max(0.0, δ_t)` (strictly positive surprise — never turns pain
-        ambushes into attractors!), decaying locally when standing on top of a spent beacon.
-  - Ultra-Fast GPU `33x33` Local Bellman Wavefront (`~0.4 ms` for `B = 64`):
-      * Decodes `visited_fine`, `visited_coarse`, `walls_fine`, and `salient_fine` in one
-        Fourier-shift GEMM `(B, M_bins) @ (M_bins, 1089)` and runs 24 local 8-neighbor Bellman
-        relaxation steps to emit clean egocentric `frontier_dir` and `salient_mem_dir`.
-  - Online Voja + PES Place Cells predicting `place_safety ∈ [-1, 1]` and `place_reward ∈ [-1, 1]`.
+  - Lift-Gated, USE-Suppressed Proprioceptive Wall Stamping (`P0-3` + `vel_z` lift gate + v4):
+      * Whenever `cmd_fwd > 0.35`, `obs_fwd < 1.5 u/tic`, `|dz| < 0.5 u/tic`, AND `use_recent == 0`
+        (prevents rising lifts AND locked doors from bricking `wall_f`!), stamps `WALL ⊛ SSP(x + 80 cos θ, y + 80 sin θ)`.
+  - Consumable `M_unresolved_door` Episodic Affordance Memory (v4):
+      * Whenever `use_recent > 0` (`cmd_use > 0.5` within last 6 steps) AND `tactile_stall_any`,
+        stamps `pos_f` into `sal_f` (`M_unresolved_door`) and suppresses `wall_f` bricking.
+      * Consumes locally when `!tactile_stall_any & mean_speed > 1.8 & cur_goal > 0.25` (passing cleanly
+        through an unlocked doorway extinguishes the beacon!).
+  - Ultra-Fast GPU `33x33` Non-Inverted Topological Bellman Wavefront (`WF_ITERS = 32`, `~0.5 ms` for `B = 64`):
+      * Decodes `visited_fine`, `visited_coarse`, `walls_fine`, and `sal_f` (`M_unresolved_door`) in one
+        Fourier-shift GEMM, applies a 3x3 dilated wall halo (`max(wb_raw, 0.75 * max3(wb_raw))`) to seal
+        dead-end diagonal leaks, weights frontier sources by coarse+fine unvisited boundary (`vis_nbr`),
+        and routes `wf_frontier` & `wf_goal` along visited-corridor highways!
+  - Online Voja + PES Place Cells predicting `place_safety ∈ [-1, 1]`.
 
 Clean 14-Dim Spatial Cue Output (`HIPP_DIM = 14`):
   `[novelty, local_familiarity, frontier_cos, frontier_sin, frontier_mag,
-    salient_cos, salient_sin, salient_mag, place_safety, place_reward,
+    salient_cos, salient_sin, salient_mag, place_safety, fam_coarse,
     dist_start_norm, hd_cos, hd_sin, tactile_stall]`
 """
 
@@ -49,7 +52,7 @@ DEFAULT_L_COARSE: float = 220.0
 WF_RES: int = 33
 WF_HALF: int = WF_RES // 2
 WF_STEP: float = 80.0
-WF_ITERS: int = 24
+WF_ITERS: int = 32
 VOJA_LC_SLOTS: int = 64
 VOJA_PLACE_CELLS: int = 64
 
@@ -210,9 +213,9 @@ class BatchedHexSSPHippocampus:
         self.grid_cos_c = torch.cos(ph_c) * self.inv_m
         self.grid_sin_c = torch.sin(ph_c) * self.inv_m
 
-        # Precompute mask zeroing the immediate 1-cell center of frontier sources so gradient points outward
+        # Precompute mask zeroing ONLY the center cell `(H, H)` (preserving all 4 cardinal neighbors!)
         rad2 = (gx / self.wf_step) ** 2 + (gy / self.wf_step) ** 2
-        self.center_excl_mask = (rad2 > 1.5).float().view(1, 1, self.wf_res, self.wf_res)
+        self.center_excl_mask = (rad2 > 0.5).float().view(1, 1, self.wf_res, self.wf_res)
 
         # Allocate per-env episodic state tensors (strictly no_grad!)
         self.pose_xy = torch.zeros((self.B, 2), device=self.device, dtype=torch.float32)
@@ -249,6 +252,9 @@ class BatchedHexSSPHippocampus:
         self.pc_w_safety = torch.zeros((self.B, VOJA_PLACE_CELLS), device=self.device, dtype=torch.float32)
         self.pc_w_reward = torch.zeros((self.B, VOJA_PLACE_CELLS), device=self.device, dtype=torch.float32)
 
+        # 6-step countdown after `cmd_use > 0.5` separating locked doors (`M_unresolved_door`) from solid walls
+        self.use_recent = torch.zeros((self.B,), device=self.device, dtype=torch.int32)
+
         # Last computed cues & diagnostics
         self.last_cues = torch.zeros((self.B, HIPP_DIM), device=self.device, dtype=torch.float32)
         self.last_loop_closures = torch.zeros((self.B,), device=self.device, dtype=torch.long)
@@ -281,6 +287,7 @@ class BatchedHexSSPHippocampus:
             self.pc_ptr.zero_()
             self.pc_w_safety.zero_()
             self.pc_w_reward.zero_()
+            self.use_recent.zero_()
             self.last_cues.zero_()
             self.last_cues[:, 0] = 1.0   # initial novelty = 1.0
             self.last_cues[:, 11] = 1.0  # initial hd_cos = 1.0
@@ -314,6 +321,7 @@ class BatchedHexSSPHippocampus:
         self.pc_ptr[m] = 0
         self.pc_w_safety[m] = 0.0
         self.pc_w_reward[m] = 0.0
+        self.use_recent[m] = 0
         self.last_cues[m] = 0.0
         self.last_cues[m, 0] = 1.0
         self.last_cues[m, 11] = 1.0
@@ -348,13 +356,17 @@ class BatchedHexSSPHippocampus:
         return vals.view(self.B, 1, self.wf_res, self.wf_res)
 
     def _propagate_wavefront_pair(
-        self, g: torch.Tensor, src_frontier: torch.Tensor, src_salient: torch.Tensor
+        self,
+        g_frontier: torch.Tensor,
+        g_goal: torch.Tensor,
+        src_frontier: torch.Tensor,
+        src_goal: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused vectorized GPU 8-neighbor Bellman wavefront for `[frontier, salient]` (`[2*B, 1, R, R]`).
+        """Fused vectorized GPU 8-neighbor Bellman wavefront for `[frontier, goal]` (`[2*B, 1, R, R]`).
         Mathematically bit-identical to explicit neighbor slicing (since `g * gamma < 1` & `gamma_diag < gamma_card`),
         using `F.max_pool2d` for ~6x fewer ROCm/CUDA kernel launches!"""
-        g2 = torch.cat([g, g], dim=0)
-        sources = torch.cat([src_frontier, src_salient], dim=0)
+        g2 = torch.cat([g_frontier, g_goal], dim=0)
+        sources = torch.cat([src_frontier, src_goal], dim=0)
         cur = sources
         gamma_card = 0.91
         gamma_diag = 0.875
@@ -401,19 +413,17 @@ class BatchedHexSSPHippocampus:
         subtic_motion: torch.Tensor,
         it_vsp: torch.Tensor,
         cmd_fwd: torch.Tensor,
-        r_ext: torch.Tensor,
+        cmd_use: torch.Tensor,
         damage_signal: torch.Tensor,
-        prev_td: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance zero-GPS HexSSP Hippocampus across one 4-tic policy step.
 
         Args:
           subtic_motion: `[B, K_t, 4]` float32 `(fwd_vel, strafe_vel, turn_vel_deg, dz)` per tic
-          it_vsp: `[B, vsp_dim]` float32 unsupervised visual semantic pointer from `DSWGT007`
+          it_vsp: `[B, vsp_dim]` float32 unsupervised visual semantic pointer from `DSWGT008`
           cmd_fwd: `[B]` float32 commanded forward velocity in `[-1, 1]`
-          r_ext: `[B]` float32 extrinsic step reward
+          cmd_use: `[B]` float32 commanded USE pulse (`> 0.5` sets 6-step `use_recent` countdown)
           damage_signal: `[B]` float32 normalized HP damage taken `[0, 1]`
-          prev_td: optional `[B]` float32 previous TD error (only `max(0, prev_td)` used for `M_salient`!)
 
         Returns:
           `cues`: `[B, 14]` spatial cue tensor (input-only to `e-prop`)
@@ -421,6 +431,12 @@ class BatchedHexSSPHippocampus:
         """
         k_tics = subtic_motion.shape[1]
         deg2rad = math.pi / 180.0
+
+        self.use_recent = torch.where(
+            cmd_use > 0.5,
+            torch.full_like(self.use_recent, 6),
+            (self.use_recent - 1).clamp(min=0),
+        )
 
         # 1. Per-tic zero-GPS Vestibular HD Ring + Exact HexSSP VCO integration (<= 18u/tic!)
         dx_tot = torch.zeros((self.B,), device=self.device, dtype=torch.float32)
@@ -544,29 +560,35 @@ class BatchedHexSSPHippocampus:
         self.lc_ptr.add_(lc_write.long())
         self.lc_last_write_xy = torch.where(lc_write.unsqueeze(1), self.pose_xy, self.lc_last_write_xy)
 
-        # 4. Lift-Gated Proprioceptive Wall Stamping (`|dz| < 0.5 u/tic`, branchless!)
+        mean_speed = speed_sum / float(max(k_tics, 1))
+
+        # 4. Lift-Gated, USE-Suppressed Proprioceptive Wall Stamping at `80.0u` (`== WF_STEP`, branchless!)
         self.wall_f_re.mul_(0.9994)
         self.wall_f_im.mul_(0.9994)
-        w_dx = 48.0 * hd_cos
-        w_dy = 48.0 * hd_sin
+        w_dx = 80.0 * hd_cos
+        w_dy = 80.0 * hd_sin
         ws_re, ws_im = self._encode_shift(w_dx, w_dy, self.wx_fine, self.wy_fine)
         wp_re, wp_im = self._cmul(self.pos_f_re, self.pos_f_im, ws_re, ws_im)
         cur_w = ((self.wall_f_re * wp_re + self.wall_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
-        w_gain = (tactile_stall_any.float() * 0.55 * (1.0 - cur_w)).unsqueeze(1)
+        stamp_wall = tactile_stall_any & (self.use_recent == 0)
+        w_gain = (stamp_wall.float() * 0.65 * (1.0 - cur_w)).unsqueeze(1)
         self.wall_f_re.add_(w_gain * wp_re)
         self.wall_f_im.add_(w_gain * wp_im)
 
-        # 5. Positive-Only Episodic Salience Memory (`R2-4`: NEVER bind negative pain!)
-        self.sal_f_re.mul_(0.9985)
-        self.sal_f_im.mul_(0.9985)
-        pos_td = prev_td.clamp(min=0.0) if prev_td is not None else torch.zeros_like(r_ext)
-        sal_w = (r_ext.clamp(min=0.0) + 0.5 * pos_td).clamp(0.0, 2.0)
-        cur_sal = ((self.sal_f_re * self.pos_f_re + self.sal_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
-        sal_add = ((sal_w > 0.15).float() * 0.35 * sal_w * (1.0 - cur_sal.clamp(0.0, 1.0))).unsqueeze(1)
-        self.sal_f_re.add_(sal_add * self.pos_f_re)
-        self.sal_f_im.add_(sal_add * self.pos_f_im)
+        # 5. Consumable `M_unresolved_door` Episodic Affordance Memory (stored in `sal_f`, zero GPS!)
+        self.sal_f_re.mul_(0.9995)
+        self.sal_f_im.mul_(0.9995)
+        cur_goal = ((self.sal_f_re * self.pos_f_re + self.sal_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
+        stamp_door = tactile_stall_any & (self.use_recent > 0)
+        consume_door = (~tactile_stall_any) & (mean_speed > 1.8) & (cur_goal > 0.15)
+        sal_delta = (
+            stamp_door.float() * 0.60 * (1.0 - cur_goal.clamp(0.0, 1.0))
+            - consume_door.float() * 0.85 * cur_goal.clamp(0.0, 1.0)
+        ).unsqueeze(1)
+        self.sal_f_re.add_(sal_delta * self.pos_f_re)
+        self.sal_f_im.add_(sal_delta * self.pos_f_im)
 
-        # 6. Fused GPU 33x33 Local Bellman Wavefront (`frontier_dir` & `salient_mem_dir`)
+        # 6. Fused GPU 33x33 Non-Inverted Topological Bellman Wavefront (`frontier_dir` & `unresolved_door_dir`)
         # Batch all 3 fine-scale decodes into a single `[3*B, M] @ [M, R*R]` GEMM!
         pos_f3_re = self.pos_f_re.repeat(3, 1)
         pos_f3_im = self.pos_f_im.repeat(3, 1)
@@ -580,17 +602,35 @@ class BatchedHexSSPHippocampus:
             self.vis_c_re, self.vis_c_im, self.pos_c_re, self.pos_c_im, self.grid_cos_c, self.grid_sin_c
         ).clamp(0.0, 1.0)
 
-        wall_block = ((wall_grid - 0.22) / 0.38).clamp(0.0, 1.0)
-        g_cond = ((0.35 + 0.60 * (vis_f_grid / 0.35).clamp(0.0, 1.0)) * (1.0 - wall_block)).clamp(0.0, 0.95)
-        g_cond[:, :, self.wf_half, self.wf_half] = 0.95
+        # 3x3 dilated wall halo seals dead-end diagonal leaks; keep un-dilated `wb_raw` for `wf_goal`!
+        wb_raw = ((wall_grid - 0.18) / 0.35).clamp(0.0, 1.0)
+        wb_max3 = F.max_pool2d(wb_raw, kernel_size=3, stride=1, padding=1)
+        wb = torch.maximum(wb_raw, 0.75 * wb_max3)
+        wb[:, :, self.wf_half, self.wf_half] = 0.0
 
-        src_frontier = ((1.0 - 0.65 * vis_f_grid - 0.35 * vis_c_grid).clamp(0.0, 1.0)) * (1.0 - wall_block) * self.center_excl_mask
-        src_salient = ((sal_grid - 0.12).clamp(0.0, 1.0)) * (1.0 - wall_block) * self.center_excl_mask
-        wf_frontier, wf_salient = self._propagate_wavefront_pair(g_cond, src_frontier, src_salient)
+        vis_nbr = F.max_pool2d(vis_f_grid, kernel_size=3, stride=1, padding=1)
+        u_unvis = (
+            (1.0 - vis_c_grid).clamp(0.0, 1.0)
+            * (1.0 - vis_f_grid).clamp(0.0, 1.0)
+            * (1.0 - wb)
+            * self.center_excl_mask
+        )
+        src_frontier = torch.maximum(
+            u_unvis * ((vis_nbr - 0.08) / 0.25).clamp(0.0, 1.0),
+            0.35 * u_unvis,
+        )
+        g_front = ((0.08 + 0.87 * (vis_f_grid / 0.30).clamp(0.0, 1.0)) * (1.0 - wb)).clamp(0.0, 0.95)
+        g_front[:, :, self.wf_half, self.wf_half] = 0.95
+
+        src_goal = ((sal_grid - 0.12).clamp(0.0, 1.0)) * (1.0 - wb_raw) * self.center_excl_mask
+        g_goal = ((0.05 + 0.90 * (vis_f_grid / 0.30).clamp(0.0, 1.0)) * (1.0 - wb_raw)).clamp(0.0, 0.95)
+        g_goal[:, :, self.wf_half, self.wf_half] = 0.95
+
+        wf_frontier, wf_salient = self._propagate_wavefront_pair(g_front, g_goal, src_frontier, src_goal)
         fr_cos, fr_sin, fr_mag = self._extract_egocentric_dir(wf_frontier, hd_cos, hd_sin)
         sal_cos, sal_sin, sal_mag = self._extract_egocentric_dir(wf_salient, hd_cos, hd_sin)
 
-        # 7. Online Voja + PES Place Cells (`place_safety`, `place_reward`, branchless!)
+        # 7. Online Voja + PES Place Cells (`place_safety`, branchless!)
         diff_pc = self.pc_centers - self.pose_xy.unsqueeze(1)  # [B, K_pc, 2]
         dist2_pc = (diff_pc ** 2).sum(dim=2)                   # [B, K_pc]
         act_pc = torch.exp(-dist2_pc / (2.0 * 140.0 * 140.0)) * self.pc_valid.float()
@@ -610,17 +650,13 @@ class BatchedHexSSPHippocampus:
 
         norm_act = act_pc / act_sum.clamp(min=1e-4).unsqueeze(1)
         place_safety = (norm_act * self.pc_w_safety).sum(dim=1).clamp(-1.0, 1.0)
-        place_reward = (norm_act * self.pc_w_reward).sum(dim=1).clamp(-1.0, 1.0)
 
-        # Online PES update on place cells (local safety from damage, local reward from r_ext)
+        # Online PES update on place cells (local safety from damage)
         target_safety = torch.where(damage_signal > 0.02, -damage_signal.clamp(0.0, 1.0), torch.full_like(damage_signal, 0.15))
         err_safety = target_safety - place_safety
-        err_reward = r_ext.clamp(-1.0, 1.0) - place_reward
         self.pc_w_safety.add_(0.08 * err_safety.unsqueeze(1) * norm_act).clamp_(-1.0, 1.0)
-        self.pc_w_reward.add_(0.06 * err_reward.unsqueeze(1) * norm_act).clamp_(-1.0, 1.0)
 
         # Movement-gated intrinsic HexSSP novelty reward signal
-        mean_speed = speed_sum / float(max(k_tics, 1))
         moving = (mean_speed > 1.8).float()
         r_novelty = novelty * moving
 
@@ -637,7 +673,7 @@ class BatchedHexSSPHippocampus:
                 sal_sin,
                 sal_mag,
                 place_safety,
-                place_reward,
+                fam_coarse,
                 dist_start_norm,
                 hd_cos,
                 hd_sin,
@@ -703,7 +739,7 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
             subtic_motion=sub,
             it_vsp=vsp,
             cmd_fwd=torch.ones(4, device=dev),
-            r_ext=torch.zeros(4, device=dev),
+            cmd_use=torch.zeros(4, device=dev),
             damage_signal=torch.zeros(4, device=dev),
         )
     vco_err = math.hypot(float(hipp.pose_xy[0, 0]) - true_x, float(hipp.pose_xy[0, 1]) - true_y)
@@ -713,40 +749,43 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
         f"Loop closure failed to reduce injected drift! after_drift={err_right_after_drift:.2f}u -> final={vco_err:.2f}u"
     )
 
-    # Test 2: Lift-gated wall stamping vs solid wall stamping
+    # Test 2: Lift-gated & USE-suppressed wall stamping vs solid wall stamping + M_unresolved_door
     hipp.reset_mask()
     vsp_dummy = torch.randn((4, DEFAULT_VSP_DIM), device=dev)
-    # Env 0: stalled on flat floor (`dz=0`) -> MUST stamp wall!
+    # Env 0: stalled on flat floor (`dz=0`, `use=0`) -> MUST stamp wall!
     # Env 1: rising on lift (`dz=+4.0 u/tic`, `fwd=0`) -> MUST NOT stamp wall!
+    # Env 2: stalled at locked door (`dz=0`, `use=1`) -> MUST NOT stamp wall, MUST stamp M_unresolved_door!
     sub_lift = torch.zeros((4, 4, 4), device=dev)
     sub_lift[1, :, 3] = 4.0  # env 1 rising lift
+    cmd_use_t2 = torch.tensor([0.0, 0.0, 1.0, 0.0], device=dev)
     for _ in range(12):
         cues, _ = hipp.step(
             subtic_motion=sub_lift,
             it_vsp=vsp_dummy,
             cmd_fwd=torch.ones(4, device=dev),
-            r_ext=torch.zeros(4, device=dev),
+            cmd_use=cmd_use_t2,
             damage_signal=torch.zeros(4, device=dev),
         )
     wall_norm_0 = float(hipp.wall_f_re[0].norm().item())
     wall_norm_1 = float(hipp.wall_f_re[1].norm().item())
+    wall_norm_2 = float(hipp.wall_f_re[2].norm().item())
+    sal_norm_0 = float(hipp.sal_f_re[0].norm().item())
+    sal_norm_2 = float(hipp.sal_f_re[2].norm().item())
     assert wall_norm_0 > 2.0, f"Expected tactile wall stamp on flat floor, got norm={wall_norm_0}"
     assert wall_norm_1 < 1e-6, f"Rising lift stamped a fake wall! norm={wall_norm_1}"
+    assert wall_norm_2 < 1e-6, f"Locked door (USE=1) bricked wall_f! norm={wall_norm_2}"
+    assert sal_norm_0 < 1e-6, f"Plain wall stamped M_unresolved_door! norm={sal_norm_0}"
+    assert sal_norm_2 > 1.0, f"Locked door failed to stamp M_unresolved_door! norm={sal_norm_2}"
     # Verify frontier_dir on env 0 does NOT point straight forward into the stamped wall!
     assert float(cues[0, 2].item()) < 0.25, f"Frontier still pointing into wall: fr_cos={cues[0,2].item():.3f}"
 
-    # Test 3: Positive-only M_salient (R2-4) — heavy pain + negative TD must stamp ZERO salience!
-    hipp.reset_mask()
-    sub_zero = torch.zeros((4, 4, 4), device=dev)
-    # Env 0: heavy pain (-4.0 reward, -5.0 TD); Env 1: positive reward (+3.0 key, +3.0 TD)
-    r_test = torch.tensor([-4.0, 3.0, 0.0, 0.0], device=dev)
-    td_test = torch.tensor([-5.0, 3.0, 0.0, 0.0], device=dev)
-    dmg_test = torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev)
-    hipp.step(sub_zero, vsp_dummy, torch.zeros(4, device=dev), r_test, dmg_test, prev_td=td_test)
-    sal_0 = float(hipp.sal_f_re[0].norm().item())
-    sal_1 = float(hipp.sal_f_re[1].norm().item())
-    assert sal_0 < 1e-6, f"Negative pain/TD stamped into M_salient! norm={sal_0}"
-    assert sal_1 > 1.0, f"Positive surprise failed to stamp into M_salient! norm={sal_1}"
+    # Test 3: Local consumption of M_unresolved_door when passing cleanly through unlocked doorway
+    sub_pass = torch.zeros((4, 4, 4), device=dev)
+    sub_pass[2, :, 0] = 4.0  # moving smoothly forward (`mean_speed=4.0 > 1.8`, no stall)
+    for _ in range(4):
+        hipp.step(sub_pass, vsp_dummy, torch.ones(4, device=dev), torch.zeros(4, device=dev), torch.zeros(4, device=dev))
+    sal_after_pass = float(hipp.sal_f_re[2].norm().item())
+    assert sal_after_pass < sal_norm_2 * 0.5, f"M_unresolved_door failed to consume on pass-through! {sal_norm_2:.2f} -> {sal_after_pass:.2f}"
 
     # Test 4: Throughput benchmark at B = 64
     h64 = BatchedHexSSPHippocampus(batch_size=64, device=dev)
@@ -769,8 +808,8 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
     ms_per_step = (time.perf_counter() - t0) * 1000.0 / 50.0
     print(
         f"[Gate 1.3 PASS] device={dev} | 2000-tic VCO err={vco_err:.4f}u | "
-        f"wall(flat={wall_norm_0:.2f}, lift={wall_norm_1:.4f}) | "
-        f"salient(pain={sal_0:.4f}, pos={sal_1:.2f}) | B=64 latency={ms_per_step:.2f} ms/step"
+        f"wall(flat={wall_norm_0:.2f}, lift={wall_norm_1:.4f}, use={wall_norm_2:.4f}) | "
+        f"door_goal(stamp={sal_norm_2:.2f}->pass={sal_after_pass:.2f}) | B=64 latency={ms_per_step:.2f} ms/step"
     )
 
 

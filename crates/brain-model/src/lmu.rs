@@ -1,9 +1,9 @@
 //! Clean 8-Channel 3-Timescale Spiking Legendre Memory Unit (`lmu.rs`).
 //!
-//! Zero semantic dependencies (`P0-3`):
-//!   Fast (`0.50 s`): `[0: global_flow_x, 1: global_flow_div, 2: efference_attack]`
-//!   Med  (`2.00 s`): `[3: efference_use, 4: lift_gated_fwd_stall, 5: efference_turn, 6: pain_delta]`
-//!   Slow (`18.0 s`): `[7: novelty_flow]`
+//! Zero semantic dependencies & zero autoregressive action leakage (`v4`):
+//!   Fast (`0.50 s`): `[0: global_flow_x, 1: global_flow_div, 2: lift_gated_fwd_stall]`
+//!   Med  (`3.00 s`): `[3: efference_use, 4: pain_delta, 5: novelty_rate]`
+//!   Slow (`30.0 s`): `[6: efference_use_slow, 7: key_chroma_sum]`
 //!
 //! Combines exact `CleanLmu8` ZOH Legendre state (matching `python/doom_spaun/eprop_policy.py`
 //! to `< 1e-5`) with the GPU/CPU `ComputeBackend` spiking LIF LMU slab.
@@ -88,9 +88,9 @@ impl<B: ComputeBackend> SpikingLmu<B> {
             flow_x_mem: self.clean.state[0][0],
             flow_div_mem: self.clean.state[1][0],
             use_mem: self.clean.state[3][0],
-            stall_mem: self.clean.state[4][0],
-            turn_mem: self.clean.state[5][0],
-            pain_mem: self.clean.state[6][0],
+            stall_mem: self.clean.state[2][0],
+            turn_mem: self.clean.state[7][0],
+            pain_mem: self.clean.state[4][0],
         }
     }
 

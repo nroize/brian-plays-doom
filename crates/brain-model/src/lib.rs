@@ -38,9 +38,7 @@ use checkpoint::{
     load_snapshot_mmap, save_snapshot_mmap, BrainMutableSnapshot, CheckpointBaseMeta,
 };
 pub use config::{BrainBudget, ScaleConfig, ScalePreset, ACTION_NAMES, NUM_ACTIONS};
-use eprop_policy::{
-    EpropActionOut, EpropPolicy, CLEAN_LMU_DIM, MAX_TURN_4TIC_DEG,
-};
+use eprop_policy::{EpropActionOut, EpropPolicy, CLEAN_LMU_DIM};
 use hippocampus::Hippocampus;
 pub use hippocampus::{HippocampalMapSnapshot, HippocampusCues, HIPP_CUE_DIM};
 use lmu::{LmuReadout, SpikingLmu};
@@ -548,39 +546,51 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                     &self.subtic_motion_buf,
                     &vis_out.it_vsp,
                     self.prev_act_eprop[0],
-                    r_intero,
+                    self.prev_act_eprop[4],
                     dmg,
-                    self.prev_td_eprop,
                 )?
             };
 
             let prev_rew_for_obs = if is_first_frame { 0.0 } else { r_intero };
 
-            // Advance clean 8-channel 3-timescale LMU (`P0-3`, zero semantic dependencies!)
+            // Advance clean 8-channel 3-timescale LMU (`v4`: 0.5s / 3.0s / 30.0s, zero action-copy leaks!)
             let pain = (-ego[6]).clamp(0.0, 2.0);
-            let turn_norm = (self.prev_act_eprop[2] / MAX_TURN_4TIC_DEG).clamp(-1.0, 1.0);
+            let mut key_chroma_sum = 0.0_f32;
+            for k in 0..3 {
+                let r = ego[21 + k * 3];
+                let g = ego[21 + k * 3 + 1];
+                let b = ego[21 + k * 3 + 2];
+                key_chroma_sum += (r * r + g * g + b * b).sqrt();
+            }
+            let key_chroma_sum = key_chroma_sum.clamp(0.0, 2.0);
+            let use_pulse = self.prev_act_eprop[4];
             let u_lmu = [
                 vis_out.global_flow_x,
                 vis_out.global_flow_div,
-                self.prev_act_eprop[3],
-                self.prev_act_eprop[4],
                 cues.tactile_stall,
-                turn_norm,
+                use_pulse,
                 pain,
                 r_nov_raw,
+                use_pulse,
+                key_chroma_sum,
             ];
             let lmu_feat = self.lmu.step_decision(&self.backend, u_lmu)?;
 
             // Assemble exact `[D_in]` observation vector matching `train_eprop.py::_assemble_policy_obs`
+            // Pillar A: zero-mask autoregressive & post-kill shortcuts (`ego[0:3]`, `ego[8:10]`, `prev_act`, `prev_rew`)
+            let mut ego_masked = ego;
+            ego_masked[0] = 0.0;
+            ego_masked[1] = 0.0;
+            ego_masked[2] = 0.0;
+            ego_masked[8] = 0.0;
+            ego_masked[9] = 0.0;
             self.obs_buf.clear();
             self.obs_buf.extend_from_slice(&vis_out.grid_flat);
             self.obs_buf.extend_from_slice(&lmu_feat);
             self.obs_buf.extend_from_slice(&cues.as_array());
-            self.obs_buf.extend_from_slice(&ego);
-            let mut prev_act_norm = self.prev_act_eprop;
-            prev_act_norm[2] = turn_norm;
-            self.obs_buf.extend_from_slice(&prev_act_norm);
-            self.obs_buf.push((prev_rew_for_obs * 0.5).tanh());
+            self.obs_buf.extend_from_slice(&ego_masked);
+            self.obs_buf.extend_from_slice(&[0.0_f32; N_TOTAL_ACTIONS]);
+            self.obs_buf.push(0.0_f32);
 
             // Step spiking ALIF+LIF `EpropPolicy` (`K_sub = 12` sub-steps!)
             let prev_v = self.held_eprop_out.critic_value;
@@ -982,15 +992,11 @@ mod tests {
         assert!(last_cmd.selected_action < NUM_ACTIONS);
         assert!(brain.telemetry().critic_value.is_finite());
 
-        // After 8 frames (>= 2 decision strides), HexSSP visited & positive salience maps must be populated!
+        // After 8 frames (>= 2 decision strides), HexSSP visited map must be populated!
         let map = brain.query_hippocampal_map(17).unwrap();
         assert_eq!(map.items.len(), 17 * 17);
-        let max_item = map.items.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let max_vis = map.visited.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            max_item > 0.01 && max_vis > 0.01,
-            "max_item={max_item}, max_vis={max_vis}"
-        );
+        assert!(max_vis > 0.01, "max_vis={max_vis}");
 
         let ckpt = std::env::temp_dir().join("doom_spaun_v3_test_roundtrip.dscheckpoint");
         let saved_bytes = brain.save_checkpoint(&ckpt).unwrap();

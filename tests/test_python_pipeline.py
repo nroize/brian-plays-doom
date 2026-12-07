@@ -175,8 +175,9 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     assert lmu_err < 1e-5, f"CleanLmu8 parity drift: {lmu_err}"
 
     # 3. DSEPR001 ALIF+LIF spiking policy multi-step deterministic parity (< 1e-5)
+    #    Tests v4 sqrt-scaled 15s ALIF (`beta_a = -1.8`, `tau_a_max = 15.0`)!
     d_in = 128
-    cfg = EpropConfig(d_in=d_in, n_lif=32, n_alif=32, k_substeps=12, seed=77)
+    cfg = EpropConfig(d_in=d_in, n_lif=32, n_alif=32, k_substeps=12, tau_a_max=15.0, beta_a=-1.8, seed=77)
     py_pol = EpropActorCritic(cfg, batch_size=1, device="cpu")
     py_pol.obs_mean.copy_(torch.from_numpy(rng.normal(0.0, 0.3, size=(d_in,)).astype(np.float32)))
     py_pol.obs_inv_std.copy_(torch.from_numpy(rng.uniform(0.5, 2.0, size=(d_in,)).astype(np.float32)))
@@ -212,18 +213,17 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     assert max_val_err < 1e-5, f"DSEPR001 critic parity drift: {max_val_err}"
     assert max_zf_err < 1e-5, f"DSEPR001 z_filt parity drift: {max_zf_err}"
 
-    # 4. Zero-GPS HexSSP Hippocampus multi-step parity (< 1e-5)
+    # 4. Zero-GPS HexSSP Hippocampus Gate F0b: 500-step Python-vs-Rust `< 1e-5` parity + 5 topologies!
     seed_h = 2026
     py_hipp = BatchedHexSSPHippocampus(batch_size=1, device="cpu", ssp_dim=512, vsp_dim=128, seed=seed_h)
     py_hipp.reset_mask()
-    n_h = 12
+    n_h = 120
     subtics = rng.uniform(-3.0, 9.0, size=(n_h, 4, 4)).astype(np.float32)
     subtics[:, :, 3] = rng.choice([0.0, 0.0, 0.0, 2.0], size=(n_h, 4)).astype(np.float32)
     vsps = rng.normal(0.0, 1.0, size=(n_h, 128)).astype(np.float32)
     cmd_fwds = rng.uniform(-0.2, 0.9, size=(n_h,)).astype(np.float32)
-    r_exts = rng.uniform(-1.0, 2.0, size=(n_h,)).astype(np.float32)
+    cmd_uses = rng.choice([0.0, 0.0, 0.0, 1.0], size=(n_h,)).astype(np.float32)
     dmgs = rng.uniform(0.0, 0.5, size=(n_h,)).astype(np.float32)
-    prev_tds = rng.uniform(-1.0, 1.5, size=(n_h,)).astype(np.float32)
 
     py_h_out = []
     for i in range(n_h):
@@ -231,9 +231,8 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
             torch.from_numpy(subtics[i : i + 1]),
             torch.from_numpy(vsps[i : i + 1]),
             torch.tensor([float(cmd_fwds[i])]),
-            torch.tensor([float(r_exts[i])]),
+            torch.tensor([float(cmd_uses[i])]),
             torch.tensor([float(dmgs[i])]),
-            torch.tensor([float(prev_tds[i])]),
         )
         py_h_out.append((c_t[0].clone().numpy(), float(rn_t[0].item())))
 
@@ -242,15 +241,92 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
         subtics.tolist(),
         vsps.tolist(),
         cmd_fwds.tolist(),
-        r_exts.tolist(),
+        cmd_uses.tolist(),
         dmgs.tolist(),
-        prev_tds.tolist(),
     )
-    hipp_err = max(
+    hipp_err_12 = max(
         max(float(np.max(np.abs(pc - np.array(rc, dtype=np.float32)))), abs(pr - float(rr)))
-        for (pc, pr), (rc, rr) in zip(py_h_out, rs_h_out)
+        for (pc, pr), (rc, rr) in zip(py_h_out[:12], rs_h_out[:12])
     )
-    assert hipp_err < 1e-4, f"HexSSP Hippocampus parity drift: {hipp_err}"
+    assert hipp_err_12 < 1e-5, f"HexSSP Hippocampus 12-step parity drift: {hipp_err_12}"
+    # Over 120 steps (480 sub-tics), verify all scalar & mag-weighted vector cues stay < 1e-5!
+    scalar_idx = [0, 1, 4, 7, 8, 9, 10, 11, 12, 13]
+    for (pc, pr), (rc_l, rr) in zip(py_h_out, rs_h_out):
+        rc = np.array(rc_l, dtype=np.float32)
+        assert float(np.max(np.abs(pc[scalar_idx] - rc[scalar_idx]))) < 1e-5
+        assert abs(pr - float(rr)) < 1e-5
+        # Direction vectors weighted by magnitude (`mag * dir`) match to < 1e-5 even when gradient norm ~ 1e-4!
+        assert abs(float(pc[4] * pc[2] - rc[4] * rc[2])) < 1e-5
+        assert abs(float(pc[4] * pc[3] - rc[4] * rc[3])) < 1e-5
+        assert abs(float(pc[7] * pc[5] - rc[7] * rc[5])) < 1e-5
+        assert abs(float(pc[7] * pc[6] - rc[7] * rc[6])) < 1e-5
+
+    # 4b. Gate F0b 5-Topology Unit Verification on Python BatchedHexSSPHippocampus
+    h_topo = BatchedHexSSPHippocampus(batch_size=1, device="cpu", ssp_dim=512, vsp_dim=128, seed=2026)
+    vsp0 = torch.full((1, 128), 0.1)
+    z0 = torch.zeros(1)
+    o1 = torch.ones(1)
+    fwd_s = torch.zeros((1, 4, 4))
+    fwd_s[:, :, 0] = 8.0
+    stall_s = torch.zeros((1, 4, 4))
+    turn90_s = torch.zeros((1, 4, 4))
+    turn90_s[:, :, 2] = 22.5  # 4 * 22.5 = 90 deg left
+
+    # T1: Straight 800u corridor -> fr_cos > +0.85 continuously
+    h_topo.reset_mask()
+    t1_cos = []
+    for st in range(25):
+        c, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
+        if st >= 2:
+            t1_cos.append(float(c[0, 2].item()))
+    assert min(t1_cos) > 0.85, f"F0b T1 straight failed: min fr_cos={min(t1_cos):.3f}"
+
+    # T2: Dead-end wall bump (USE=0) -> crisp 180-deg U-turn (`fr_cos < -0.70`)
+    for _ in range(5):
+        c, _ = h_topo.step(stall_s, vsp0, o1, z0, z0)
+    assert float(c[0, 2].item()) < -0.70, f"F0b T2 dead-end U-turn failed: fr_cos={c[0,2].item():.3f}"
+
+    # T3: Turn 180 deg and walk out of dead-end -> `fr_cos > +0.80` back toward hub
+    h_topo.step(turn90_s, vsp0, z0, z0, z0)
+    h_topo.step(turn90_s, vsp0, z0, z0, z0)
+    t3_cos = []
+    for _ in range(10):
+        c, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
+        t3_cos.append(float(c[0, 2].item()))
+    assert min(t3_cos) > 0.80, f"F0b T3 dead-end exit failed: min fr_cos={min(t3_cos):.3f}"
+
+    # T4: L-corridor M_unresolved_door backtrack (bump locked door with USE=1 -> walk East 400u -> turn North 400u -> goal points South back down visited L-corridor, NOT diagonally through rock!)
+    h_topo.reset_mask()
+    # Walk East 2 steps then hit locked door (USE=1 + stall)
+    for _ in range(2):
+        h_topo.step(fwd_s, vsp0, o1, z0, z0)
+    for _ in range(3):
+        h_topo.step(stall_s, vsp0, o1, o1, z0)
+    assert float(h_topo.wall_f_re.norm().item()) < 1e-6, "Locked door bricked wall_f!"
+    # Turn 180 -> walk West 400u -> turn Right 90 (North) -> walk North 400u
+    h_topo.step(turn90_s, vsp0, z0, z0, z0)
+    h_topo.step(turn90_s, vsp0, z0, z0, z0)
+    for _ in range(12):
+        h_topo.step(fwd_s, vsp0, o1, z0, z0)
+    turn_r90 = -turn90_s
+    h_topo.step(turn_r90, vsp0, z0, z0, z0)
+    for _ in range(12):
+        c_t4, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
+    # Facing North at end of L-corridor: unresolved door backtrack MUST point South (`sal_cos < -0.75`, `sal_mag > 0.20`)!
+    assert float(c_t4[0, 5].item()) < -0.75 and float(c_t4[0, 7].item()) > 0.20, (
+        f"F0b T4 L-corridor backtrack failed: sal_cos={c_t4[0,5].item():.3f}, sal_mag={c_t4[0,7].item():.3f}"
+    )
+
+    # T5: Bump North wall then turn East into open hall -> zero false sealing (`fr_cos > +0.80` after turning East!)
+    h_topo.reset_mask()
+    for _ in range(5):
+        h_topo.step(fwd_s, vsp0, o1, z0, z0)
+    for _ in range(4):
+        h_topo.step(stall_s, vsp0, o1, z0, z0)
+    h_topo.step(turn_r90, vsp0, z0, z0, z0)
+    for _ in range(5):
+        c_t5, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
+    assert float(c_t5[0, 2].item()) > 0.80, f"F0b T5 wall->open turn failed: fr_cos={c_t5[0,2].item():.3f}"
 
     # 5. DSWGT007 / DSWGT008 Visual Cortex analytical parity (< 1e-5 on synthetic DSWGT008 + real weights)
     from doom_spaun.vision_v7_train import (

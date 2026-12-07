@@ -482,9 +482,8 @@ fn parity_hex_ssp_steps(
     subtic_steps: Vec<Vec<[f32; 4]>>,
     vsp_steps: Vec<Vec<f32>>,
     cmd_fwds: Vec<f32>,
-    r_exts: Vec<f32>,
+    cmd_uses: Vec<f32>,
     dmgs: Vec<f32>,
-    prev_tds: Vec<f32>,
 ) -> Vec<(Vec<f32>, f32)> {
     let mut core = HexSspCore::new(512, 128, 60.0, 220.0, seed);
     let mut out = Vec::with_capacity(subtic_steps.len());
@@ -493,9 +492,8 @@ fn parity_hex_ssp_steps(
             &subtic_steps[i],
             &vsp_steps[i],
             cmd_fwds[i],
-            r_exts[i],
+            cmd_uses[i],
             dmgs[i],
-            prev_tds[i],
         );
         out.push((cues.as_array().to_vec(), r_nov));
     }

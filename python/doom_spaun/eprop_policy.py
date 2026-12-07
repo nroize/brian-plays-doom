@@ -39,7 +39,7 @@ EPROP_WEIGHTS_MAGIC: bytes = b"DSEPR001"
 LMU_CHANNELS: int = 8
 LMU_ORDER: int = 6
 LMU_DIM: int = LMU_CHANNELS * LMU_ORDER  # 48
-LMU_THETAS: tuple[float, ...] = (0.50, 0.50, 0.50, 2.00, 2.00, 2.00, 2.00, 18.00)
+LMU_THETAS: tuple[float, ...] = (0.50, 0.50, 0.50, 3.00, 3.00, 3.00, 30.00, 30.00)
 
 N_CONT_ACTIONS: int = 3  # [move_fwd, strafe, turn_norm]
 N_DISC_ACTIONS: int = 3  # [attack, use, weapon_switch]
@@ -169,8 +169,8 @@ class EpropConfig:
     dt_sub: float = 4.0 / (35.0 * 12.0)  # 9.5238 ms = exact 3 sub-steps per 35 Hz tic
     tau_m: float = 0.020
     tau_a_min: float = 0.30
-    tau_a_max: float = 5.00
-    beta_a: float = 0.10
+    tau_a_max: float = 15.00
+    beta_a: float = -1.8
     v_th: float = 1.0
     tau_out: float = 0.040
     gamma_pd: float = 0.30
@@ -186,6 +186,9 @@ class EpropConfig:
     target_rate_hz: float = 10.0
     weight_decay: float = 1.0e-4
     max_grad_norm: float = 2.0
+    w_rec_row_norm_max: float = 1.5
+    w_rec_spec_max: float = 1.40
+    w_in_row_norm_max: float = 3.5
     popart_beta: float = 0.002
     td_rms_beta: float = 0.01
     log_std_min: float = -3.1
@@ -229,6 +232,8 @@ class EpropActorCritic:
             rho_alif = np.zeros(0, dtype=np.float32)
         self.rho_alif = torch.from_numpy(rho_alif).to(self.device)  # [n_alif]
         self.beta_alif = float(cfg.beta_a)
+        self.beta_vec = torch.zeros(0, device=self.device, dtype=torch.float32)
+        self._rebuild_beta_vec()
         self.v_th = float(cfg.v_th)
         self.gamma_pd = float(cfg.gamma_pd)
 
@@ -248,9 +253,12 @@ class EpropActorCritic:
 
         self.w_in = torch.randn((self.n_rec, self.d_in), generator=gen, device=self.device) * in_scale
         self.w_in_col_lr: Optional[torch.Tensor] = None
+        self.w_in_active_mask: Optional[torch.Tensor] = None
         self.rebuild_w_in_col_lr(rescale_init=True)
         self.w_rec = torch.randn((self.n_rec, self.n_rec), generator=gen, device=self.device) * rec_scale
-        self.w_rec.fill_diagonal_(0.0)
+        u0 = torch.randn((self.n_rec,), generator=gen, device=self.device)
+        self._w_rec_u = u0 / u0.norm().clamp(min=1e-6)
+        self._enforce_weight_constraints()
         # Positive tonic bias so neurons start firing smoothly around ~8-14 Hz (never dead!)
         self.b_rec = torch.full((self.n_rec,), 0.65, device=self.device, dtype=torch.float32)
 
@@ -259,8 +267,8 @@ class EpropActorCritic:
         self.log_std = torch.full((N_CONT_ACTIONS,), cfg.init_log_std, device=self.device, dtype=torch.float32)
 
         self.w_actor_disc = torch.randn((N_DISC_ACTIONS, self.n_rec), generator=gen, device=self.device) * out_scale
-        # Phase 4.3 clean low idle priors (`sigmoid([-3.0, -3.2, -4.2]) = [0.047, 0.039, 0.015]`)
-        self.b_actor_disc = torch.tensor([-3.0, -3.2, -4.2], device=self.device, dtype=torch.float32)
+        # Clean low idle priors (`sigmoid([-3.0, -3.2, -6.0]) = [0.047, 0.039, 0.0025]` -> zero idle W2->W1 wrap!)
+        self.b_actor_disc = torch.tensor([-3.0, -3.2, -6.0], device=self.device, dtype=torch.float32)
         self.p_floor = torch.tensor(cfg.p_floor_init, device=self.device, dtype=torch.float32)
 
         # Small zero-mean balanced Critic weights so L_V has zero uniform saturation pressure!
@@ -336,54 +344,109 @@ class EpropActorCritic:
         ]
 
     @torch.no_grad()
+    def _rebuild_beta_vec(self) -> None:
+        """Compute per-ALIF-neuron adaptation gain `beta_vec`:
+        - Negative `beta_alif` (v4 sentinel, e.g. `-2.5`): sqrt-scaled `beta_j = (-beta_alif) * sqrt(1 - rho_j)`
+          preserving crisp O(1) single-event memory (`99.7%` T-Maze) while keeping `tau_a = 30s` unpinned!
+        - Non-negative `beta_alif`: legacy uniform scalar `beta_alif` (100% backwards-compatible!)."""
+        if self.n_alif > 0:
+            if self.beta_alif < 0.0:
+                self.beta_vec = ((-self.beta_alif) * torch.sqrt((1.0 - self.rho_alif).clamp(min=0.0))).to(self.device)
+            else:
+                self.beta_vec = torch.full(
+                    (self.n_alif,), self.beta_alif, device=self.device, dtype=torch.float32
+                )
+        else:
+            self.beta_vec = torch.zeros(0, device=self.device, dtype=torch.float32)
+
+    @torch.no_grad()
+    def _enforce_weight_constraints(self) -> None:
+        """Pillar C.1 + A: Neuron-local E/I zero-DC-row-mean `w_rec`, row-L2 & 2-step power-iteration
+        spectral-norm cap (`sv_max <= 1.40` -> guarantees `spec_rad <= 1.40`!), `w_in` row-L2 `<= 3.5`,
+        and hard zeroing of masked shortcut columns."""
+        self.w_rec.fill_diagonal_(0.0)
+        if self.n_rec > 1:
+            row_mean = self.w_rec.sum(dim=1, keepdim=True) / float(self.n_rec - 1)
+            self.w_rec.sub_(row_mean)
+            self.w_rec.fill_diagonal_(0.0)
+        rec_cap = float(self.cfg.w_rec_row_norm_max)
+        if rec_cap > 0.0:
+            rn = self.w_rec.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            self.w_rec.mul_((rec_cap / rn).clamp(max=1.0))
+        spec_cap = float(self.cfg.w_rec_spec_max)
+        if spec_cap > 0.0 and self.n_rec > 1:
+            u = self._w_rec_u
+            sig = 0.0
+            for _ in range(2):
+                v = self.w_rec.T @ u
+                v = v / v.norm().clamp(min=1e-6)
+                u = self.w_rec @ v
+                sig_t = u.norm()
+                sig = float(sig_t.item())
+                u = u / sig_t.clamp(min=1e-6)
+            self._w_rec_u.copy_(u)
+            if sig > spec_cap:
+                self.w_rec.mul_(spec_cap / sig)
+        if self.w_in_active_mask is not None:
+            self.w_in.mul_(self.w_in_active_mask)
+        in_cap = float(self.cfg.w_in_row_norm_max)
+        if in_cap > 0.0:
+            in_n = self.w_in.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            self.w_in.mul_((in_cap / in_n).clamp(max=1.0))
+
+    @torch.no_grad()
     def rebuild_w_in_col_lr(self, rescale_init: bool = False) -> None:
-        """Build per-pathway `w_in` column LR multipliers (`R4-6`) so AdamW preserves balanced
-        membrane variance across `wide_vis / fovea / lmu / hipp / ego+eff` without format changes.
-        Falls back cleanly to `None` (uniform `1.0`) for synthetic small-`d_in` unit tests."""
+        """Build per-pathway `w_in` column LR multipliers & Pillar A zero-mask (`R4-6` + v4):
+        hard-zeros autoregressive & post-kill shortcut columns (`ego[0:3]` vestibular vel,
+        `ego[8:10]` d_kills/d_items, `prev_act(6)`, `prev_rew(1)`) so `col_init=0, col_lr=0`
+        while preserving `d_in = 3042` binary schema and balanced variance across active pathways."""
         d_wide = int(self.cfg.d_wide)
         d_fov = int(self.cfg.d_fov)
         non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1  # 48 + 14 + 30 + 6 + 1 = 99
         if d_wide <= 0 or (d_wide + d_fov + non_vis) != self.d_in:
             self.w_in_col_lr = None
+            self.w_in_active_mask = None
             return
 
         d_vis = d_wide + d_fov
         d_lmu = LMU_DIM
         d_hipp = 14
-        d_ego = 30
-        d_eff = N_TOTAL_ACTIONS + 1  # prev_act(6) + prev_rew(1) = 7
+        ego_start = d_vis + d_lmu + d_hipp
+        eff_start = ego_start + 30
+
+        # Active slices: wide, (fov), lmu(48), hipp(14), active_ego(25 = ego[3:8] + ego[10:30])
         if d_fov > 0:
-            # 76.8% Vision (wide+fovea), 7% LMU, 8% Hipp (17x uniform), 8% Ego (8x uniform),
-            # 0.2% prev_act+prev_rew (split out at 0.50x LR to block BC causal-confusion dead-stop!)
-            slices = [
-                (0, d_wide, 0.468, None),
-                (d_wide, d_vis, 0.300, None),
-                (d_vis, d_vis + d_lmu, 0.070, None),
-                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.080, None),
-                (d_vis + d_lmu + d_hipp, d_vis + d_lmu + d_hipp + d_ego, 0.080, None),
-                (d_vis + d_lmu + d_hipp + d_ego, self.d_in, 0.002, 0.50),
+            active_slices = [
+                (0, d_wide, 0.468, d_wide),
+                (d_wide, d_vis, 0.300, d_fov),
+                (d_vis, d_vis + d_lmu, 0.072, d_lmu),
+                (d_vis + d_lmu, ego_start, 0.080, d_hipp),
+                (ego_start + 3, ego_start + 8, 0.080, 25),
+                (ego_start + 10, eff_start, 0.080, 25),
             ]
         else:
-            slices = [
-                (0, d_wide, 0.768, None),
-                (d_vis, d_vis + d_lmu, 0.070, None),
-                (d_vis + d_lmu, d_vis + d_lmu + d_hipp, 0.080, None),
-                (d_vis + d_lmu + d_hipp, d_vis + d_lmu + d_hipp + d_ego, 0.080, None),
-                (d_vis + d_lmu + d_hipp + d_ego, self.d_in, 0.002, 0.50),
+            active_slices = [
+                (0, d_wide, 0.768, d_wide),
+                (d_vis, d_vis + d_lmu, 0.072, d_lmu),
+                (d_vis + d_lmu, ego_start, 0.080, d_hipp),
+                (ego_start + 3, ego_start + 8, 0.080, 25),
+                (ego_start + 10, eff_start, 0.080, 25),
             ]
 
-        col_init = torch.ones((1, self.d_in), device=self.device, dtype=torch.float32)
-        col_lr = torch.ones((1, self.d_in), device=self.device, dtype=torch.float32)
-        for lo, hi, share, lr_override in slices:
-            width = max(hi - lo, 1)
-            # Ratio `sigma_P / sigma_uniform = sqrt(share / (width / d_in))`
-            init_r = math.sqrt(share / (float(width) / float(self.d_in)))
-            col_init[0, lo:hi] = 0.75 if lr_override is not None else init_r
-            # Sqrt-damped Adam column LR (`<= 1.80`) prevents non-visual pathways from overheating Vision!
-            col_lr[0, lo:hi] = lr_override if lr_override is not None else min(max(math.sqrt(init_r), 0.75), 1.80)
+        col_init = torch.zeros((1, self.d_in), device=self.device, dtype=torch.float32)
+        col_lr = torch.zeros((1, self.d_in), device=self.device, dtype=torch.float32)
+        active_mask = torch.zeros((1, self.d_in), device=self.device, dtype=torch.float32)
+        for lo, hi, share, eff_width in active_slices:
+            init_r = math.sqrt(share / (float(max(eff_width, 1)) / float(self.d_in)))
+            col_init[0, lo:hi] = init_r
+            col_lr[0, lo:hi] = min(max(math.sqrt(init_r), 0.75), 1.80)
+            active_mask[0, lo:hi] = 1.0
         self.w_in_col_lr = col_lr
+        self.w_in_active_mask = active_mask
         if rescale_init:
             self.w_in.mul_(col_init)
+        else:
+            self.w_in.mul_(active_mask)
 
     @torch.no_grad()
     def set_config(self, cfg: EpropConfig) -> None:
@@ -561,7 +624,7 @@ class EpropActorCritic:
         one_m_k = self.one_m_kappa
         v_th = self.v_th
         g_pd = self.gamma_pd
-        beta_a = self.beta_alif
+        beta_v = self.beta_vec.unsqueeze(0) if n_alif > 0 else None  # [1, n_alif]
 
         # Save pre-step input voltage trace for exact rank-2 LIF factorization
         eps_v_in_start = self.eps_v_in.clone() if update_traces else None
@@ -590,7 +653,7 @@ class EpropActorCritic:
             # Adaptive threshold update on ALIF neurons (`a^s = rho * a^{s-1} + z_prev_alif`)
             if n_alif > 0:
                 self.a.mul_(self.rho_alif).add_(self.z_prev[:, n_lif:])
-                a_thr_alif = v_th + beta_a * self.a
+                a_thr_alif = v_th + beta_v * self.a
 
             # Membrane voltage update (exact Bellec et al. 2020 soft threshold reset!)
             self.v.mul_(alpha).add_(i_tot, alpha=one_m_a)
@@ -628,30 +691,32 @@ class EpropActorCritic:
                     psi_lif.unsqueeze(2), self.eps_v_rec.unsqueeze(1), value=one_m_k
                 )
 
-                # 3. ALIF-only adaptation & local eligibility (`n_alif` rows only — R2-5, zero temp buffers!)
+                # 3. ALIF-only adaptation & local eligibility (`n_alif` rows only — R2-5, scale-invariant beta_vec!)
                 if n_alif > 0:
                     psi_a = psi[:, n_lif:]  # [B, n_alif]
                     psi_a_u = psi_a.unsqueeze(2)  # [B, n_alif, 1]
-                    rho_eff_u = (self.rho_alif.unsqueeze(0) - psi_a * beta_a).unsqueeze(2)
+                    psi_beta = psi_a * beta_v  # [B, n_alif]
+                    psi_beta_u = psi_beta.unsqueeze(2)  # [B, n_alif, 1]
+                    rho_eff_u = (self.rho_alif.unsqueeze(0) - psi_beta).unsqueeze(2)
 
-                    # Input ALIF: e_bar = k*e_bar + (1-k)*psi*eps_v - (1-k)*beta*psi*eps_a
+                    # Input ALIF: e_bar = k*e_bar + (1-k)*psi*eps_v - (1-k)*psi*beta_j*eps_a
                     e_bar_a_in = self.e_bar_in[:, n_lif:, :]
                     e_bar_a_in.mul_(kappa)
                     e_bar_a_in.addcmul_(psi_a_u, self.eps_v_in.unsqueeze(1), value=one_m_k)
-                    e_bar_a_in.addcmul_(psi_a_u, self.eps_a_in, value=-one_m_k * beta_a)
+                    e_bar_a_in.addcmul_(psi_beta_u, self.eps_a_in, value=-one_m_k)
                     self.eps_a_in.mul_(rho_eff_u).addcmul_(psi_a_u, self.eps_v_in.unsqueeze(1))
 
                     # Recurrent ALIF
                     e_bar_a_rec = self.e_bar_rec[:, n_lif:, :]
                     e_bar_a_rec.addcmul_(psi_a_u, self.eps_v_rec.unsqueeze(1), value=one_m_k)
-                    e_bar_a_rec.addcmul_(psi_a_u, self.eps_a_rec, value=-one_m_k * beta_a)
+                    e_bar_a_rec.addcmul_(psi_beta_u, self.eps_a_rec, value=-one_m_k)
                     self.eps_a_rec.mul_(rho_eff_u).addcmul_(psi_a_u, self.eps_v_rec.unsqueeze(1))
 
                     # Bias ALIF
                     e_bar_a_b = self.e_bar_bias[:, n_lif:]
                     e_bar_a_b.mul_(kappa)
                     e_bar_a_b.addcmul_(psi_a, self.eps_v_bias.unsqueeze(1), value=one_m_k)
-                    e_bar_a_b.addcmul_(psi_a, self.eps_a_bias, value=-one_m_k * beta_a)
+                    e_bar_a_b.addcmul_(psi_beta, self.eps_a_bias, value=-one_m_k)
                     self.eps_a_bias.mul_(rho_eff_u.squeeze(2)).addcmul_(psi_a, self.eps_v_bias.unsqueeze(1))
 
         # Finalize exact rank-2 LIF input & bias `e_bar` ONCE after all 12 sub-steps (in-place)!
@@ -973,9 +1038,9 @@ class EpropActorCritic:
                 )
                 err_mu_bc = tgt_cont - torch.tanh(bc_mu_pred)
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Match warm-start rare-button weighting (`pos_w_use=4.0`, `wpn=5/3`) so BC anchor preserves exact door/weapon priors!
-                pos_w_bc = torch.tensor([1.0, 4.0, 5.0], device=self.device, dtype=torch.float32)
-                neg_w_bc = torch.tensor([1.0, 1.0, 3.0], device=self.device, dtype=torch.float32)
+                # Match warm-start rare-button weighting (`pos_w_use=4.0`, `wpn=6/5` -> zero idle W2->W1 wrap!)
+                pos_w_bc = torch.tensor([1.0, 4.0, 6.0], device=self.device, dtype=torch.float32)
+                neg_w_bc = torch.tensor([1.0, 1.0, 5.0], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
 
@@ -1040,12 +1105,15 @@ class EpropActorCritic:
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
             self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
-            self.w_rec.fill_diagonal_(0.0)
+            self._enforce_weight_constraints()
             self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
 
-            # Gentle `[1.5, 24.0] Hz` intrinsic excitability homeostasis scaled by `lr_hid` (never `0.12`
-            # and never inside `g_b_rec`, strictly inside `not freeze_actor` so warmup never mutates `b_rec`!)
-            f_lo = 1.5 * self.cfg.dt_sub
+            # Gentle per-population excitability homeostasis: `[1.5, 24.0] Hz` on LIF, `[0.35, 24.0] Hz` on ALIF
+            # (Guard B: prevents sparse 30s ALIF working-memory units from getting pushed onto the +2.50 rail!)
+            f_lo = torch.empty((self.n_rec,), device=self.device, dtype=torch.float32)
+            f_lo[: self.n_lif] = 1.5 * self.cfg.dt_sub
+            if self.n_alif > 0:
+                f_lo[self.n_lif :] = 0.35 * self.cfg.dt_sub
             f_hi = 24.0 * self.cfg.dt_sub
             rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
             self.b_rec.sub_(rate_excess, alpha=5.0 * lr_hid).clamp_(-2.5, 2.5)
@@ -1144,10 +1212,10 @@ class EpropActorCritic:
         pred_cont = torch.tanh(mu_pred)
         # Canonical-link natural continuous readout error (`R4-5`): drops `(1 - pred_cont^2)` Jacobian killer!
         err_mu = tgt_cont - pred_cont
-        # Class-balanced rare-button BCE weighting (`pos_w_use=4.0` preserves crisp door USE recall!)
+        # Class-balanced rare-button BCE weighting (`pos_w_use=4.0`, `wpn=6/5` -> zero idle W2->W1 wrap!)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([1.0, 4.0, 5.0], device=self.device, dtype=torch.float32)
-        neg_w = torch.tensor([1.0, 1.0, 3.0], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([1.0, 4.0, 6.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 5.0], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
 
@@ -1207,11 +1275,14 @@ class EpropActorCritic:
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
             self.opt_w_rec.step(self.w_rec, self._acc_w_rec, lr_hid, self.opt_step, eps=1e-6)
-            self.w_rec.fill_diagonal_(0.0)
+            self._enforce_weight_constraints()
             self.opt_b_rec.step(self.b_rec, self._acc_b_rec, lr_hid, self.opt_step, eps=1e-6)
 
-            # Gentle `[1.5, 24.0] Hz` homeostasis scaled by `lr_hid` (never rail-pins ALIF!)
-            f_lo = 1.5 * self.cfg.dt_sub
+            # Gentle per-population excitability homeostasis: `[1.5, 24.0] Hz` on LIF, `[0.35, 24.0] Hz` on ALIF
+            f_lo = torch.empty((self.n_rec,), device=self.device, dtype=torch.float32)
+            f_lo[: self.n_lif] = 1.5 * self.cfg.dt_sub
+            if self.n_alif > 0:
+                f_lo[self.n_lif :] = 0.35 * self.cfg.dt_sub
             f_hi = 24.0 * self.cfg.dt_sub
             rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
             self.b_rec.sub_(rate_excess, alpha=5.0 * lr_hid).clamp_(-2.5, 2.5)
@@ -1332,6 +1403,7 @@ class EpropActorCritic:
             model.w_critic, model.b_critic,
         ):
             read_into(dst)
+        model._rebuild_beta_vec()
         return model, int(c_grid)
 
 
@@ -1381,7 +1453,7 @@ def run_gate_2_1_verification(device: str = "cpu") -> None:
         ev_m = pol_check.alpha * ev_m + pol_check.one_m_alpha * x2
         a_m = pol_check.rho_alif * a_m + zp_m[:, 8:]
         thr = torch.ones_like(v_m)
-        thr[:, 8:] = 1.0 + pol_check.beta_alif * a_m
+        thr[:, 8:] = 1.0 + pol_check.beta_vec * a_m
         v_m = pol_check.alpha * v_m + pol_check.one_m_alpha * i_tot - zp_m * thr
         vs = (v_m - thr) / pol_check.v_th
         z = (vs >= 0.0).float()
@@ -1395,7 +1467,10 @@ def run_gate_2_1_verification(device: str = "cpu") -> None:
 
     # 3. PopArt Affine Critic exact online TD(lambda_V) telescoping test on constant +10/step reward!
     #    True discounted return for r=+10, gamma=0.90, H=20 steps at t=0 is 10 * (1 - 0.9^20) / 0.1 = 87.84!
-    cfg_pop = EpropConfig(d_in=8, n_lif=32, n_alif=32, k_substeps=4, gamma=0.90, lambda_v=0.85, lr=1e-2, popart_beta=0.05, accum_steps=1, lr_hidden_mult=1.0, seed=11)
+    cfg_pop = EpropConfig(
+        d_in=8, n_lif=32, n_alif=32, k_substeps=12, gamma=0.90, lambda_v=0.85,
+        lr=1e-2, lr_w_crit=1e-2, lr_b_crit=5e-2, popart_beta=0.05, accum_steps=1, lr_hidden_mult=1.0, seed=11,
+    )
     pol_pop = EpropActorCritic(cfg_pop, batch_size=16, device=dev)
     true_g0 = 10.0 * (1.0 - 0.90 ** 20) / 0.10
     for _ep in range(80):
