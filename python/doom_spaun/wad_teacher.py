@@ -1370,6 +1370,28 @@ class WadNavGraph:
                     if added >= 14:
                         break
 
+        # 4b. DOOM keycard pickup radius (`16u` player + `20u` key = `36u`): allow grabbing a keycard
+        #     sitting on an elevated <=48u console/pedestal (e.g. DOOM1 E1M7 Blue Key on 32u sector 76)
+        #     from an adjacent walkable floor node without climbing the pedestal!
+        for kid in self.key_nodes:
+            kn = self.nodes[kid]
+            if not kn.sectors:
+                continue
+            k_fl = self._sector_floors[kn.sectors[0]]
+            for u, nu in enumerate(self.nodes):
+                if u == kid or not nu.sectors:
+                    continue
+                if kn.sectors[0] in nu.sectors:
+                    continue
+                d_hk = math.hypot(nu.x - kn.x, nu.y - kn.y)
+                if d_hk > 36.0:
+                    continue
+                u_fl = self._sector_floors[nu.sectors[0]]
+                if 0 < (k_fl - u_fl) <= 48 and self.has_walkable_los(nu.x, nu.y, kn.x, kn.y):
+                    cost_k = max(16.0, d_hk)
+                    self._add_edge(u, kid, cost_k, kind="walk")
+                    self._add_edge(kid, u, cost_k, kind="walk")
+
         # 5. Run polynomial `8V` Dijkstra + Monotone Iterative Reachability Relaxation (`R3-1`!)
         self._solve_monotone_reachability()
 
