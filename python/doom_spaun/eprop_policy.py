@@ -188,7 +188,7 @@ class EpropConfig:
     max_grad_norm: float = 2.0
     popart_beta: float = 0.002
     td_rms_beta: float = 0.01
-    log_std_min: float = -2.5
+    log_std_min: float = -3.1
     log_std_max: float = -0.4
     init_log_std: float = -1.25
     p_floor_init: tuple[float, float, float] = (0.008, 0.006, 0.002)
@@ -911,8 +911,8 @@ class EpropActorCritic:
             # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1`!)
             g_w_mu = (delta_pi.view(-1, 1, 1) * self.E_out_mu).sum(dim=0) * inv_b
             g_b_mu = (delta_pi.unsqueeze(1) * self.E_out_b_mu).sum(dim=0) * inv_b
-            # Only apply continuous-std floor entropy if log_std approaches minimum (-2.5 -> crisp aiming!)
-            std_floor_push = (self.log_std < -2.3).float() * (c_h * 0.25)
+            # Only apply continuous-std floor entropy if log_std approaches minimum (-2.95 -> crisp aiming!)
+            std_floor_push = (self.log_std < -2.95).float() * (c_h * 0.25)
             g_log_std = (delta_pi.unsqueeze(1) * self.E_out_log_std).sum(dim=0) * inv_b + std_floor_push
 
             g_w_disc = (

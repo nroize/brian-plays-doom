@@ -414,7 +414,10 @@ def train_eprop(args: argparse.Namespace) -> None:
         policy.set_config(cfg_pol)
         # Reset teacher-calibrated Critic offset & PopArt stats so RL starts unbiased (`V ~ 0 -> V_student`)!
         policy.reset_critic_for_rl()
-        policy.log_std.fill_(float(args.init_log_std))
+        turn_ls = float(args.init_turn_log_std) if args.init_turn_log_std is not None else float(args.init_log_std)
+        policy.log_std.copy_(
+            torch.tensor([float(args.init_log_std), float(args.init_log_std), turn_ls], device=device)
+        )
         policy.set_p_floor(cfg_pol.p_floor_init)
     else:
         policy = EpropActorCritic(cfg_pol, batch_size=args.envs, device=device)
@@ -721,11 +724,39 @@ def train_eprop(args: argparse.Namespace) -> None:
                     st_clr = float(np.mean(stage_clear_win)) if len(stage_clear_win) >= 24 else 0.0
                     max_st_f = args.max_stage_frames
                     if st_clr >= args.stage_advance_clear or (
-                        max_st_f > 0 and (frames_done - stage_start_frames) >= max_st_f and st_clr >= 0.45
+                        max_st_f > 0 and (frames_done - stage_start_frames) >= max_st_f and st_clr >= 0.15
                     ):
                         old_s = cur_stage
+                        stage_snap = out_path.with_name(out_path.stem + f"_s{old_s}" + out_path.suffix)
+                        policy.save_dsepr001(stage_snap, c_grid=vc.c_grid)
                         cur_stage += 1
                         pool.set_curriculum_stage(cur_stage)
+                        # Immediately reset ALL 64 envs + recurrent/hipp/LMU states onto pure new-stage spawns
+                        # so `stage_warmup` calibrates Critic V with ZERO in-flight previous-stage bleed!
+                        obs_rgb, obs_subtic, obs_ego = pool.reset()
+                        intero.reset_from_ego(obs_ego)
+                        hipp.reset_mask()
+                        lmu.reset_mask()
+                        policy.reset_mask()
+                        policy.td_bias_ema = 0.0
+                        prev_act.zero_()
+                        prev_rew.zero_()
+                        prev_td.zero_()
+                        cur_ret.fill(0.0)
+                        cur_ext.fill(0.0)
+                        cur_len.fill(0)
+                        rgb_t = torch.from_numpy(obs_rgb)
+                        ego_t = torch.from_numpy(obs_ego).to(device)
+                        grid, it_vsp, g_fx, g_div = vc.forward_pair_uint8(rgb_t)
+                        u_lmu = _build_lmu_input(
+                            g_fx, g_div, prev_act, hipp.last_cues, ego_t, torch.zeros(args.envs, device=device)
+                        )
+                        lmu_feat = lmu.step(u_lmu)
+                        x_obs = _assemble_policy_obs(grid, lmu_feat, hipp.last_cues, ego_t, prev_act, prev_rew)
+                        act_t, _, _ = policy.forward_step(
+                            x_obs, deterministic=False, update_traces=True, commit_slow=True, rng=rng
+                        )
+                        prev_act.copy_(act_t)
                         stage_clear_win.clear()
                         ep_ret_win.clear()
                         ep_ext_win.clear()
@@ -741,7 +772,7 @@ def train_eprop(args: argparse.Namespace) -> None:
                             stage_warmup_max_step = step_i + 2 * sw_steps
                         print(
                             f"  >>> [Curriculum Advance] Stage {old_s} -> Stage {cur_stage} at {frames_done:,} frames "
-                            f"(rolling clear={st_clr*100:.1f}%, Critic re-warmup={args.stage_warmup_frames:,}f)",
+                            f"(saved {stage_snap}, rolling clear={st_clr*100:.1f}%, Critic re-warmup={args.stage_warmup_frames:,}f)",
                             flush=True,
                         )
                 history.append(
@@ -760,7 +791,7 @@ def train_eprop(args: argparse.Namespace) -> None:
                         "g_v_over_pi": round(gv_ratio, 3),
                     }
                 )
-                if n_ep >= 10 and (not freeze_actor) and m_ext > best_score:
+                if args.eval_every == 0 and len(ep_ret_win) >= 30 and (not freeze_actor) and m_ext > best_score:
                     best_score = m_ext
                     policy.save_dsepr001(best_path, c_grid=vc.c_grid)
                 t_log = now
@@ -878,6 +909,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--popart-beta", type=float, default=0.002)
     p.add_argument("--td-rms-beta", type=float, default=0.01)
     p.add_argument("--init-log-std", type=float, default=-1.25)
+    p.add_argument("--init-turn-log-std", type=float, default=None, help="Optional tighter turn log_std on --init-weights")
     p.add_argument("--accum-steps", type=int, default=4)
     p.add_argument("--lr-hidden-mult", type=float, default=0.35)
     p.add_argument("--beta-nov", type=float, default=None)
