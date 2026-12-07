@@ -333,16 +333,19 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
         f"F0b T4 L-corridor backtrack failed: sal_cos={c_t4[0,5].item():.3f}, sal_mag={c_t4[0,7].item():.3f}"
     )
 
-    # T5: Bump North wall then turn East into open hall -> zero false sealing (`fr_cos > +0.80` after turning East!)
+    # T5: Bump North wall then turn East into open hall -> zero false sealing & clean gate release (`fr_mag == 0` in fresh open hall!)
     h_topo.reset_mask()
     for _ in range(5):
         h_topo.step(fwd_s, vsp0, o1, z0, z0)
     for _ in range(4):
-        h_topo.step(stall_s, vsp0, o1, z0, z0)
+        c_bump, _ = h_topo.step(stall_s, vsp0, o1, z0, z0)
+    assert float(c_bump[0, 2].item()) < 0.05 and float(c_bump[0, 4].item()) > 0.15, (
+        f"F0b T5 wall bump did not engage frontier away from wall: fr_cos={c_bump[0,2].item():.3f}, fr_mag={c_bump[0,4].item():.3f}"
+    )
     h_topo.step(turn_r90, vsp0, z0, z0, z0)
     for _ in range(5):
         c_t5, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
-    assert float(c_t5[0, 2].item()) > 0.80, f"F0b T5 wall->open turn failed: fr_cos={c_t5[0,2].item():.3f}"
+    assert float(c_t5[0, 4].item()) < 1e-4, f"F0b T5 failed to release gate in fresh open hall: fr_mag={c_t5[0,4].item():.4f}"
 
     # 5. DSWGT007 / DSWGT008 Visual Cortex analytical parity (< 1e-5 on synthetic DSWGT008 + real weights)
     from doom_spaun.vision_v7_train import (

@@ -469,7 +469,9 @@ impl HexSspCore {
         let mut dx_tot = 0.0_f32;
         let mut dy_tot = 0.0_f32;
         let mut speed_sum = 0.0_f32;
-        let mut tactile_stall_any = false;
+        let mut fv_sum = 0.0_f32;
+        let mut fv_last = 0.0_f32;
+        let mut max_abs_dz = 0.0_f32;
 
         for &[fv_raw, sv_raw, tv_raw, dz] in subtic_motion {
             let fv = fv_raw.clamp(-48.0, 48.0);
@@ -483,11 +485,12 @@ impl HexSspCore {
             dx_tot += fv * c_h + sv * s_h;
             dy_tot += fv * s_h - sv * c_h;
             speed_sum += fv.hypot(sv);
-
-            if cmd_fwd > 0.22 && fv < 1.5 && dz.abs() < 0.5 {
-                tactile_stall_any = true;
-            }
+            fv_sum += fv;
+            fv_last = fv;
+            max_abs_dz = max_abs_dz.max(dz.abs());
         }
+        let mean_fv = fv_sum / (subtic_motion.len().max(1) as f32);
+        let tactile_stall_any = cmd_fwd > 0.30 && mean_fv < 1.0 && fv_last < 1.0 && max_abs_dz < 0.5;
 
         self.pose_x += dx_tot;
         self.pose_y += dy_tot;
@@ -754,22 +757,9 @@ impl HexSspCore {
         g_front[center_idx] = 0.95;
         g_goal[center_idx] = 0.95;
 
-        let mut wb_near = 0.0_f32;
-        for iy in (WF_HALF - 2)..=(WF_HALF + 2) {
-            let row = iy * WF_RES;
-            for ix in (WF_HALF - 2)..=(WF_HALF + 2) {
-                let idx = row + ix;
-                if idx != center_idx {
-                    let wb_v = ((wall_grid[idx] - 0.18) / 0.35).clamp(0.0, 1.0);
-                    if wb_v > wb_near {
-                        wb_near = wb_v;
-                    }
-                }
-            }
-        }
-        let fr_gate = ((revisit - 0.12) / 0.20)
-            .clamp(0.0, 1.0)
-            .max((wb_near * 2.0).clamp(0.0, 1.0));
+        let w_act = (if tactile_stall_any { 1.0_f32 } else { 0.0_f32 })
+            .max((((cur_w - 0.18) / 0.35).clamp(0.0, 1.0) * 2.0).clamp(0.0, 1.0));
+        let fr_gate = ((revisit - 0.12) / 0.20).clamp(0.0, 1.0).max(w_act);
 
         let wf_frontier = Self::propagate_wavefront(&g_front, &src_frontier);
         let wf_salient = Self::propagate_wavefront(&g_goal, &src_goal);

@@ -171,9 +171,9 @@ def run_warmstart(args: argparse.Namespace) -> None:
     tf_sxx = 0.0
     tf_syy = 0.0
     tf_sxy = 0.0
-    # Training-only episode-level fovea lighting/palette DC jitter (`N(0, 0.05^2)` on appearance chs `0..c_fov-1`)
+    # Training-only episode-level fovea lighting/palette DC jitter (`N(0, 0.10^2)` on appearance chs `0..c_fov-1`)
     fov_jitter = (
-        torch.randn((args.envs, 1, vc.c_fov), generator=rng, device=device) * 0.05
+        torch.randn((args.envs, 1, vc.c_fov), generator=rng, device=device) * 0.10
         if vc.fovea_dim > 0 and vc.c_fov > 0
         else None
     )
@@ -213,8 +213,8 @@ def run_warmstart(args: argparse.Namespace) -> None:
 
         for step_i in range(1, total_steps + 1):
             frac = float(step_i) / float(total_steps)
-            # Plateau p_teach at p_teacher_start for first 25% before linear anneal -> prevents premature DAgger collapse!
-            anneal_frac = max(0.0, (frac - 0.25) / 0.75)
+            # Plateau p_teach at p_teacher_start for first 20% before linear anneal -> prevents premature DAgger collapse!
+            anneal_frac = max(0.0, (frac - 0.20) / 0.80)
             p_teach = args.p_teacher_start + (args.p_teacher_end - args.p_teacher_start) * anneal_frac
             lr_scale = 0.5 * (1.0 + math.cos(math.pi * frac)) * 0.80 + 0.20
 
@@ -243,7 +243,7 @@ def run_warmstart(args: argparse.Namespace) -> None:
             reset_np = (done_np > 0) | (trunc_np > 0)
             reset_t = torch.from_numpy(reset_np).to(device)
             if fov_jitter is not None and bool(reset_np.any()):
-                new_jit = torch.randn((args.envs, 1, vc.c_fov), generator=rng, device=device) * 0.05
+                new_jit = torch.randn((args.envs, 1, vc.c_fov), generator=rng, device=device) * 0.10
                 fov_jitter = torch.where(reset_t.view(-1, 1, 1), new_jit, fov_jitter)
             if (args.episode_dagger or chunk_k > 1) and bool(reset_np.any()):
                 new_draw = torch.rand((args.envs, 1), generator=rng, device=device) < p_teach
@@ -296,6 +296,13 @@ def run_warmstart(args: argparse.Namespace) -> None:
             x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act, prev_rew)
             if step_i <= obs_calib_steps:
                 policy.update_obs_stats(x_nxt)
+                if step_i == obs_calib_steps:
+                    h_s = vc.grid_flat_dim + 48
+                    print(
+                        f"[obs_calib DONE @ step {step_i}] obs_mean: stall={float(policy.obs_mean[h_s + 13]):.4f} "
+                        f"fr_mag={float(policy.obs_mean[h_s + 4]):.4f} sal_mag={float(policy.obs_mean[h_s + 7]):.4f}",
+                        flush=True,
+                    )
             elif fov_jitter is not None:
                 # Strictly post-calib training-only episode-level fovea palette-DC jitter (never calib or eval!)
                 fov_view = x_nxt[:, vc.wide_grid_dim : vc.grid_flat_dim].view(args.envs, 24, vc.c_fov + 3)

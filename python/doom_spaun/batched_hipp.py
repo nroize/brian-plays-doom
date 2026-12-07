@@ -448,7 +448,9 @@ class BatchedHexSSPHippocampus:
         dx_tot = torch.zeros((self.B,), device=self.device, dtype=torch.float32)
         dy_tot = torch.zeros((self.B,), device=self.device, dtype=torch.float32)
         speed_sum = torch.zeros((self.B,), device=self.device, dtype=torch.float32)
-        tactile_stall_any = torch.zeros((self.B,), device=self.device, dtype=torch.bool)
+        fv_sum = torch.zeros((self.B,), device=self.device, dtype=torch.float32)
+        fv_last = torch.zeros((self.B,), device=self.device, dtype=torch.float32)
+        max_abs_dz = torch.zeros((self.B,), device=self.device, dtype=torch.float32)
 
         for s in range(k_tics):
             fv = subtic_motion[:, s, 0].clamp(-48.0, 48.0)
@@ -469,10 +471,13 @@ class BatchedHexSSPHippocampus:
             dx_tot += dx_s
             dy_tot += dy_s
             speed_sum += torch.hypot(fv, sv)
+            fv_sum += fv
+            fv_last = fv
+            max_abs_dz = torch.maximum(max_abs_dz, dz.abs())
 
-            # Lift-gated proprioceptive tactile stall (`cmd_fwd > 0.22` matches DOOM MOVE_FORWARD deadzone; `|dz| < 0.5 u/tic` lift gate!)
-            stall_s = (cmd_fwd > 0.22) & (fv < 1.5) & (dz.abs() < 0.5)
-            tactile_stall_any |= stall_s
+        # 4-tic aggregate lift-gated proprioceptive tactile stall (eliminates s=0 startup false walls!)
+        mean_fv = fv_sum / float(max(k_tics, 1))
+        tactile_stall_any = (cmd_fwd > 0.30) & (mean_fv < 1.0) & (fv_last < 1.0) & (max_abs_dz < 0.5)
 
         self.pose_xy[:, 0] += dx_tot
         self.pose_xy[:, 1] += dy_tot
@@ -642,13 +647,12 @@ class BatchedHexSSPHippocampus:
 
         wf_frontier, wf_salient = self._propagate_wavefront_pair(g_front, g_goal, src_frontier, src_goal)
         fr_cos, fr_sin, fr_mag = self._extract_egocentric_dir(wf_frontier, hd_cos, hd_sin)
-        # Gate frontier cues by delayed revisit OR local 5x5 wall proximity -> zero smooth-turn velocity lag!
-        c_wf = self.wf_half
-        wb_near = wb[:, 0, c_wf - 2 : c_wf + 3, c_wf - 2 : c_wf + 3].amax(dim=(1, 2))
-        fr_gate = torch.maximum(
-            ((revisit - 0.12) / 0.20).clamp(0.0, 1.0),
-            (wb_near * 2.0).clamp(0.0, 1.0),
+        # Gate frontier cues by delayed revisit OR active stall / +80u forward wall (`cur_w`) -> low duty, positive tf_r!
+        w_act = torch.maximum(
+            tactile_stall_any.float(),
+            (((cur_w - 0.18) / 0.35).clamp(0.0, 1.0) * 2.0).clamp(0.0, 1.0),
         )
+        fr_gate = torch.maximum(((revisit - 0.12) / 0.20).clamp(0.0, 1.0), w_act)
         fr_cos = fr_cos * fr_gate
         fr_sin = fr_sin * fr_gate
         fr_mag = fr_mag * fr_gate
