@@ -677,7 +677,7 @@ class OfflineMultiMapTeacher:
                 if tgt.kind in ("door", "lift", "trigger", "exit"):
                     already_trig = tgt.kind == "trigger" and tgt.trigger_tag > 0 and (tgt.trigger_tag in self.activated_tags)
                     is_use_ready = (self.node_cooldown.get(tgt.idx, 0) <= self.step_i) and (not already_trig)
-                    use_reach = 56.0 if tgt.kind == "exit" else (48.0 if is_wall_switch else 54.0)
+                    use_reach = 56.0 if is_wall_switch else 54.0
                     cur_reach_dist = dist_wall if is_wall_switch else dist_t
                     # If approaching/inside a door and depth buffer clearly sees far open hallway beyond it, walk straight through!
                     door_already_open = (
@@ -691,12 +691,13 @@ class OfflineMultiMapTeacher:
                             if nd_c.kind == "door" and math.hypot(nd_c.x - tgt.x, nd_c.y - tgt.y) < 72.0:
                                 self.node_cooldown[nd_c.idx] = cd_until
                     elif tgt.interact == "use" and cur_reach_dist < use_reach and is_use_ready:
-                        # Geometry-locked switch/door aim tolerance (keeps exit switch raycast inside ±14u half-width!)
+                        # Geometry-locked switch/door aim tolerance (keeps ALL 32u wall-switch raycasts inside ±14u!)
                         if supervisor_mode:
-                            if tgt.kind == "exit":
-                                aim_tol = min(0.42, math.atan2(14.0, max(cur_reach_dist, 14.0)))
-                            else:
-                                aim_tol = 0.20 if is_wall_switch else 0.55
+                            aim_tol = (
+                                min(0.42, math.atan2(14.0, max(cur_reach_dist, 14.0)))
+                                if is_wall_switch
+                                else 0.55
+                            )
                         else:
                             aim_tol = 0.18 if tgt.kind == "exit" else (0.14 if is_wall_switch else 0.55)
                         if abs(rel_ccw) < aim_tol:

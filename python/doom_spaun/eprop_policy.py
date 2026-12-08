@@ -1400,12 +1400,12 @@ class EpropActorCritic:
                 err_mu_bc[:, 0] = err_mu_bc[:, 0] * fwd_w_bc
                 err_mu_bc[:, 2] = err_mu_bc[:, 2] * 2.0
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Balanced rare-button weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,16], neg_w=[1,1,0.75]`)
-                pos_w_bc = torch.tensor([2.0, 5.0, 16.0], device=self.device, dtype=torch.float32)
-                neg_w_bc = torch.tensor([1.0, 1.0, 0.75], device=self.device, dtype=torch.float32)
+                # Balanced rare-button weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,8], neg_w=[1,1,1.25]`)
+                pos_w_bc = torch.tensor([2.0, 5.0, 8.0], device=self.device, dtype=torch.float32)
+                neg_w_bc = torch.tensor([1.0, 1.0, 1.25], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
-                idle_wpn_bc = (tgt_disc[:, 2] < 0.5) & (bc_disc_probs[:, 2] < 8e-5)
+                idle_wpn_bc = (tgt_disc[:, 2] < 0.5) & (bc_disc_probs[:, 2] < 3.5e-4)
                 err_disc_bc[:, 2] = torch.where(idle_wpn_bc, torch.zeros_like(err_disc_bc[:, 2]), err_disc_bc[:, 2])
 
                 L_bc, _ = self._compute_balanced_feedback(err_mu_bc, err_disc_bc)
@@ -1629,13 +1629,13 @@ class EpropActorCritic:
         fwd_w = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
         err_mu[:, 0] = err_mu[:, 0] * fwd_w
         err_mu[:, 2] = err_mu[:, 2] * 2.0
-        # Class-balanced rare-button BCE weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,16], neg_w=[1,1,0.75]`)
+        # Class-balanced rare-button BCE weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,8], neg_w=[1,1,1.25]`)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([2.0, 5.0, 16.0], device=self.device, dtype=torch.float32)
-        neg_w = torch.tensor([1.0, 1.0, 0.75], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([2.0, 5.0, 8.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 1.25], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
-        idle_wpn = (tgt_disc[:, 2] < 0.5) & (disc_probs[:, 2] < 8e-5)
+        idle_wpn = (tgt_disc[:, 2] < 0.5) & (disc_probs[:, 2] < 3.5e-4)
         err_disc[:, 2] = torch.where(idle_wpn, torch.zeros_like(err_disc[:, 2]), err_disc[:, 2])
 
         inv_b = 1.0 / float(self.B)

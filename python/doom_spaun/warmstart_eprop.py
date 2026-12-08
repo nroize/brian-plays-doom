@@ -391,6 +391,14 @@ def run_warmstart(args: argparse.Namespace) -> None:
                 tf_sx = tf_sy = tf_sxx = tf_syy = tf_sxy = 0.0
                 frames_since_log = 0
                 t_log = now
+            if args.save_every > 0 and step_i > 0 and step_i < total_steps and (step_i % args.save_every == 0):
+                frames_k = (step_i * args.envs) // 1000
+                snap_path = out_path.with_name(f"{out_path.stem}_{frames_k}k{out_path.suffix}")
+                saved_ls = policy.log_std.clone()
+                policy.log_std.fill_(-2.05)
+                policy.save_dsepr001(snap_path, c_grid=vc.c_grid)
+                policy.log_std.copy_(saved_ls)
+                print(f"  >>> [WS Snapshot] saved {snap_path}", flush=True)
 
     # Ensure log_std hands off cleanly at crisp low exploration noise (-2.05 -> std=0.129) for RL!
     policy.log_std.fill_(-2.05)
@@ -447,6 +455,7 @@ def main() -> None:
     p.add_argument("--n-alif", type=int, default=384)
     p.add_argument("--k-substeps", type=int, default=12)
     p.add_argument("--log-every", type=int, default=100)
+    p.add_argument("--save-every", type=int, default=0, help="Optional mid-run snapshot interval in decision steps")
     p.add_argument("--eval-episodes", type=int, default=16)
     p.add_argument("--seed", type=int, default=2027)
     run_warmstart(p.parse_args())
