@@ -34,18 +34,23 @@ from typing import Optional
 import numpy as np
 import torch
 
+from doom_spaun.batched_hipp import HIPP_DIM
+
 EPROP_WEIGHTS_MAGIC: bytes = b"DSEPR001"
 EPROP_WEIGHTS_MAGIC_V2: bytes = b"DSEPR002"
 
 LMU_CHANNELS: int = 8
 LMU_ORDER: int = 6
 LMU_DIM: int = LMU_CHANNELS * LMU_ORDER  # 48
-LMU_THETAS: tuple[float, ...] = (0.50, 0.50, 0.50, 3.00, 3.00, 3.00, 30.00, 30.00)
+# v5 Anti-Latch CleanLmu8: ch3 = 6.00s linear `ammo_spent` (breaks muzzle-flash/corpse firing lock!)
+LMU_THETAS: tuple[float, ...] = (0.50, 0.50, 0.50, 6.00, 3.00, 3.00, 30.00, 30.00)
+IF_ACCUM_LEAK: float = 0.985  # Uniform leaky I&F across all 3 discrete heads (tau ≈ 7.6s; blocks p<0.015 drift!)
 
 N_CONT_ACTIONS: int = 3  # [move_fwd, strafe, turn_norm]
 N_DISC_ACTIONS: int = 3  # [attack, use, weapon_switch]
 N_TOTAL_ACTIONS: int = N_CONT_ACTIONS + N_DISC_ACTIONS  # 6
 MAX_TURN_4TIC_DEG: float = 38.0  # 4 tics * 9.5 deg/tic
+_BASE_NON_HIPP_CTX: int = LMU_DIM + 30 + N_TOTAL_ACTIONS + 1  # 48 + 30 + 6 + 1 = 85
 
 
 # ---------------------------------------------------------------------------
@@ -275,12 +280,14 @@ class EpropActorCritic:
 
         # Pillar C.3 Apical-Dendritic Multiplicative Context Gating (`DSEPR002`, strictly zero-BPTT!)
         auto_d_vis = 0
-        non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1
         if cfg.use_apical:
             if int(cfg.d_vis_apical) > 0 and int(cfg.d_vis_apical) < self.d_in:
                 auto_d_vis = int(cfg.d_vis_apical)
-            elif int(cfg.d_wide) > 0 and (int(cfg.d_wide) + int(cfg.d_fov) + non_vis) == self.d_in:
-                auto_d_vis = int(cfg.d_wide) + int(cfg.d_fov)
+            elif int(cfg.d_wide) > 0:
+                d_vis_cand = int(cfg.d_wide) + int(cfg.d_fov)
+                d_hipp_cand = self.d_in - d_vis_cand - _BASE_NON_HIPP_CTX
+                if d_hipp_cand in (HIPP_DIM, 14):
+                    auto_d_vis = d_vis_cand
         if auto_d_vis > 0:
             self._init_apical(auto_d_vis, float(cfg.apical_gain), gen=gen, alloc_batch=False)
 
@@ -401,25 +408,27 @@ class EpropActorCritic:
         active_n = max(self.d_ctx - 12, 1) if self.w_in_active_mask is not None else max(self.d_ctx, 1)
         ap_scale = 0.08 / math.sqrt(float(active_n))
         self.w_apical = torch.randn((self.n_rec, self.d_ctx), generator=gen, device=self.device) * ap_scale
+        d_hipp_ctx = self.d_ctx - _BASE_NON_HIPP_CTX
+        is_std_doom_ctx = d_hipp_ctx in (HIPP_DIM, 14)
         if self.w_in_active_mask is not None:
             ap_mask = self.w_in_active_mask[:, self.d_vis :].clone()
             # Gate F2b/F2c: hard-mask hipp[11:13] (`hd_cos/sin`) and ammo+weapons (`ego[10:21]`) out of `w_apical`!
-            if self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
-                ego_c = LMU_DIM + 14
+            if is_std_doom_ctx:
+                ego_c = LMU_DIM + d_hipp_ctx
                 ap_mask[0, LMU_DIM + 11 : LMU_DIM + 13] = 0.0
                 ap_mask[0, ego_c + 10 : ego_c + 21] = 0.0
             self.w_apical_active_mask = ap_mask
             self.w_apical.mul_(self.w_apical_active_mask)
             # Equal 1.0x LR on active context cols, 1.5x on keys(9), 0.0x on masked shortcut & ammo/wpn cols
             col_lr = self.w_apical_active_mask.clone()
-            if self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
-                k_lo = LMU_DIM + 14 + 21
+            if is_std_doom_ctx:
+                k_lo = LMU_DIM + d_hipp_ctx + 21
                 col_lr[0, k_lo : k_lo + 9] = 1.5
             self.w_apical_col_lr = col_lr
-        elif self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
-            # Standard 99-dim DOOM context layout: hard-mask lmu_ch0 (global_flow_x), hipp[11:13], ego[0:3], ego[8:21], eff(7)!
+        elif is_std_doom_ctx:
+            # Standard DOOM context layout (v5 135-dim or legacy v4 99-dim): hard-mask lmu_ch0, hipp[11:13], ego[0:3], ego[8:21], eff(7)!
             ap_mask = torch.ones((1, self.d_ctx), device=self.device, dtype=torch.float32)
-            ego_c = LMU_DIM + 14
+            ego_c = LMU_DIM + d_hipp_ctx
             ap_mask[0, :6] = 0.0
             ap_mask[0, LMU_DIM + 11 : LMU_DIM + 13] = 0.0
             ap_mask[0, ego_c : ego_c + 3] = 0.0
@@ -646,8 +655,9 @@ class EpropActorCritic:
         while preserving `d_in = 3042` binary schema and balanced variance across active pathways."""
         d_wide = int(self.cfg.d_wide)
         d_fov = int(self.cfg.d_fov)
-        non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1  # 48 + 14 + 30 + 6 + 1 = 99
-        if d_wide <= 0 or (d_wide + d_fov + non_vis) != self.d_in:
+        d_vis = d_wide + d_fov
+        d_hipp = self.d_in - d_vis - _BASE_NON_HIPP_CTX
+        if d_wide <= 0 or d_hipp not in (HIPP_DIM, 14):
             self.w_in_col_lr = None
             self.w_in_active_mask = None
             self.n_wpn_pool = 0
@@ -655,35 +665,39 @@ class EpropActorCritic:
             self.wpn_ego_hi = 0
             return
 
-        d_vis = d_wide + d_fov
         d_lmu = LMU_DIM
-        d_hipp = 14
         ego_start = d_vis + d_lmu + d_hipp
         eff_start = ego_start + 30
         self.n_wpn_pool = 32 if self.n_lif >= 64 else 0
         self.wpn_ego_lo = ego_start + 10
         self.wpn_ego_hi = ego_start + 21
 
-        # Active slices: wide, (fov), lmu(42: excl ch0 global_flow_x[0:6]), hipp(12: excl hd_cos/sin[11:13]),
-        # ego_vit(5), ego_ammo_wpn(11, isolated 32-LIF pool), keys(9)
+        # Active slices: wide, (fov), lmu(42: excl ch0 global_flow_x[0:6]), hipp(d_hipp-2: excl hd_cos/sin[11:13]),
+        # ego_vit(5), ego_ammo_wpn(11, isolated 32-LIF pool), keys(9).
+        # v5 (d_hipp=50): raise hipp variance share 8% -> 14% (wide 46% -> 42%, fov 30% -> 28%), sum = 1.000!
         hipp_s = d_vis + d_lmu
+        hipp_eff_w = d_hipp - 2
+        if d_hipp >= 50:
+            sh_wide, sh_fov, sh_hipp = 0.420, 0.280, 0.140
+        else:
+            sh_wide, sh_fov, sh_hipp = 0.460, 0.300, 0.080
         if d_fov > 0:
             active_slices = [
-                (0, d_wide, 0.460, d_wide),
-                (d_wide, d_vis, 0.300, d_fov),
+                (0, d_wide, sh_wide, d_wide),
+                (d_wide, d_vis, sh_fov, d_fov),
                 (d_vis + 6, hipp_s, 0.072, d_lmu - 6),
-                (hipp_s, hipp_s + 11, 0.080, 12),
-                (hipp_s + 13, ego_start, 0.080, 12),
+                (hipp_s, hipp_s + 11, sh_hipp, hipp_eff_w),
+                (hipp_s + 13, ego_start, sh_hipp, hipp_eff_w),
                 (ego_start + 3, ego_start + 8, 0.016, 5),
                 (ego_start + 10, ego_start + 21, 0.012, 11),
                 (ego_start + 21, eff_start, 0.060, 9),
             ]
         else:
             active_slices = [
-                (0, d_wide, 0.760, d_wide),
+                (0, d_wide, sh_wide + sh_fov, d_wide),
                 (d_vis + 6, hipp_s, 0.072, d_lmu - 6),
-                (hipp_s, hipp_s + 11, 0.080, 12),
-                (hipp_s + 13, ego_start, 0.080, 12),
+                (hipp_s, hipp_s + 11, sh_hipp, hipp_eff_w),
+                (hipp_s + 13, ego_start, sh_hipp, hipp_eff_w),
                 (ego_start + 3, ego_start + 8, 0.016, 5),
                 (ego_start + 10, ego_start + 21, 0.012, 11),
                 (ego_start + 21, eff_start, 0.060, 9),
@@ -697,8 +711,10 @@ class EpropActorCritic:
             col_init[0, lo:hi] = init_r
             col_lr[0, lo:hi] = min(max(math.sqrt(init_r), 0.75), 1.80)
             active_mask[0, lo:hi] = 1.0
-        # Gate F3b: boost Hipp wavefront cues (`hipp[2:8]`) LR to 2.5 so pure RL + r_nov activates `fr_sin`!
+        # Boost Hipp wavefront compass (`hipp[2:8]`) & v5 coarse/polar spatial cues (`hipp[14:34]`) LR!
         col_lr[0, hipp_s + 2 : hipp_s + 8] = 2.5
+        if d_hipp >= 50:
+            col_lr[0, hipp_s + 14 : hipp_s + 34] = 2.0
         col_lr[0, ego_start + 10 : ego_start + 21] = 1.0 if self.n_wpn_pool > 0 else 0.35
         self.w_in_col_lr = col_lr
         self.w_in_active_mask = active_mask
@@ -724,13 +740,13 @@ class EpropActorCritic:
                 self.w_in[p:, a_lo:a_hi].zero_()
         if self.d_ctx > 0 and self.d_vis == d_vis:
             ap_mask = active_mask[:, d_vis:].clone()
-            ego_c = LMU_DIM + 14
+            ego_c = LMU_DIM + d_hipp
             ap_mask[0, LMU_DIM + 11 : LMU_DIM + 13] = 0.0
             ap_mask[0, ego_c + 10 : ego_c + 21] = 0.0
             self.w_apical_active_mask = ap_mask
             self.w_apical.mul_(self.w_apical_active_mask)
             ap_lr = self.w_apical_active_mask.clone()
-            k_lo = LMU_DIM + 14 + 21
+            k_lo = LMU_DIM + d_hipp + 21
             ap_lr[0, k_lo : k_lo + 9] = 1.5
             self.w_apical_col_lr = ap_lr
 
@@ -837,13 +853,15 @@ class EpropActorCritic:
             self._obs_count = tot
         var = self._obs_m2 / float(max(self._obs_count, 1))
         std = torch.sqrt(var.clamp(min=0.0)).clamp(min=std_floor)
-        # Prevent sparse gated Hipp wavefront cues (`hipp[2:8]`) and rare ammo/weapons (`ego[10:21]`) from `+5 sigma` shocks!
-        non_vis = LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1
+        # Prevent sparse gated Hipp wavefront & polar-ring cues and rare ammo/weapons (`ego[10:21]`) from `+5 sigma` shocks!
         d_vis_cfg = int(self.cfg.d_wide) + int(self.cfg.d_fov)
-        if int(self.cfg.d_wide) > 0 and (d_vis_cfg + non_vis) == self.d_in:
+        d_hipp_cfg = self.d_in - d_vis_cfg - _BASE_NON_HIPP_CTX
+        if int(self.cfg.d_wide) > 0 and d_hipp_cfg in (HIPP_DIM, 14):
             h_lo = d_vis_cfg + LMU_DIM
-            std[h_lo + 2 : h_lo + 8].clamp_(min=0.30)
-            a_lo = d_vis_cfg + LMU_DIM + 14 + 10
+            std[h_lo + 2 : h_lo + 11].clamp_(min=0.30)
+            if d_hipp_cfg > 14:
+                std[h_lo + 14 : h_lo + d_hipp_cfg].clamp_(min=0.30)
+            a_lo = d_vis_cfg + LMU_DIM + d_hipp_cfg + 10
             std[a_lo : a_lo + 11].clamp_(min=0.35)
         self.obs_inv_std.copy_(1.0 / std)
 
@@ -1087,8 +1105,9 @@ class EpropActorCritic:
         if deterministic:
             u_act = mu
             a_cont = torch.tanh(u_act)
-            # Deterministic I&F motor accumulator (`P2-1`: prevents `p=0.30` collapse!)
-            self.if_accum.add_(probs)
+            # Uniform leaky I&F motor accumulator (`v5`: 0.985 decay -> tau ≈ 7.6s; prevents sub-threshold
+            # W2->W1 drift while firing p_use=0.030..0.045 doors cleanly in 26..45 steps!)
+            self.if_accum.mul_(IF_ACCUM_LEAK).add_(probs)
             a_disc = (self.if_accum >= 1.0).float()
             self.if_accum.sub_(a_disc)
         else:

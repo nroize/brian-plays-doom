@@ -216,19 +216,34 @@ def compute_r_intero_step(
 
 
 class InteroValenceTracker:
-    """Zero-GPS batched tracker computing `r_intero` identically across Python training/eval & Rust."""
+    """Zero-GPS batched tracker computing `r_intero` & linear `ammo_spent` identically across Python & Rust."""
 
     def __init__(self, batch_size: int) -> None:
         self.batch_size = int(batch_size)
         self.prev_ammo = np.zeros((self.batch_size, 4), dtype=np.float32)
         self.seen_keys = np.zeros((self.batch_size,), dtype=np.uint8)
+        self.last_ammo_spent = np.zeros((self.batch_size,), dtype=np.float32)
 
     def reset_from_ego(self, ego: np.ndarray) -> np.ndarray:
+        self.last_ammo_spent.fill(0.0)
         return compute_r_intero_step(
             ego, self.prev_ammo, self.seen_keys, np.ones(self.batch_size, dtype=bool)
         )
 
     def step(self, ego: np.ndarray, reset_mask: np.ndarray) -> np.ndarray:
+        # Snapshot linear `prev_ammo` BEFORE `compute_r_intero_step` overwrites `self.prev_ammo`!
+        cur_ammo = ego[:, 10:14].astype(np.float32, copy=False)
+        d_spent = np.maximum(np.float32(0.0), self.prev_ammo - cur_ammo)
+        ammo_spent = np.clip(
+            np.float32(70.0) * d_spent[:, 0]
+            + np.float32(25.0) * d_spent[:, 1]
+            + np.float32(50.0) * d_spent[:, 2]
+            + np.float32(30.0) * d_spent[:, 3],
+            np.float32(0.0),
+            np.float32(2.0),
+        ).astype(np.float32)
+        first_b = np.asarray(reset_mask, dtype=bool)
+        self.last_ammo_spent[:] = np.where(first_b, np.float32(0.0), ammo_spent)
         return compute_r_intero_step(ego, self.prev_ammo, self.seen_keys, reset_mask)
 
 

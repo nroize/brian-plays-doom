@@ -267,6 +267,7 @@ def run_warmstart(args: argparse.Namespace) -> None:
             rew_ext_t = torch.from_numpy(rew_ext_np).to(device)
             r_intero_np = intero.step(obs_ego, reset_np)
             r_intero_t = torch.from_numpy(r_intero_np).to(device)
+            ammo_spent_t = torch.from_numpy(intero.last_ammo_spent).to(device)
             grid_nxt, it_vsp_nxt, g_fx_nxt, g_div_nxt = vc.forward_pair_uint8(rgb_t)
 
             dmg_t = (-ego_t[:, 6]).clamp(0.0, 2.0) * cont_f
@@ -291,7 +292,7 @@ def run_warmstart(args: argparse.Namespace) -> None:
 
             prev_act = torch.where(reset_t.unsqueeze(1), torch.zeros_like(exec_act), exec_act)
             prev_rew = torch.where(reset_t, torch.zeros_like(r_intero_t), r_intero_t)
-            u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act, cues_nxt, ego_t, r_nov_raw * cont_f)
+            u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act, cues_nxt, ego_t, r_nov_raw * cont_f, ammo_spent_t)
             lmu_nxt = lmu.step(u_lmu_nxt)
             x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act, prev_rew)
             if step_i <= obs_calib_steps:

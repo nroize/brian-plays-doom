@@ -1,39 +1,41 @@
-"""Batched GPU Closed-Loop Multi-Scale HexSSP Hippocampus (`batched_hipp.py`).
+"""Batched GPU Closed-Loop Multi-Scale HexSSP Hippocampus (`batched_hipp.py`, v5).
 
-Exact vectorized PyTorch/ROCm twin of the cleaned Phase 3 Rust `Hippocampus` (`D = 512` unitary
-HexSSP, fine `L = 60u`, coarse `L = 220u`) with bit-identical `DeterministicRng` hexagonal
-Fourier phase axes matching `crates/nef-core/src/ssp.rs::SspSpace::new_hexagonal`.
+Exact vectorized PyTorch/ROCm twin of the Phase 5 Rust `Hippocampus` (`D = 2048` unitary
+HexSSP, continuous Rayleigh-stratified scales, fine `L = 60u`, coarse `L = 160u`) with
+bit-identical `DeterministicRng` hexagonal Fourier phase axes matching `hippocampus.rs`.
 
 100% ZERO GPS `(x, y, angle)`, 100% ZERO BACKPROP, STRICTLY INPUT TO `e-prop` (never overrides!):
   - Per-tic zero-GPS Vestibular Head-Direction Ring `[cos θ, sin θ]` + Fourier-domain HexSSP VCO
     path integration (`[B, 4, 4]` sub-tic `(fwd_vel, strafe_vel, turn_vel_deg, dz)` -> `<= 18u/tic
     << L_fine = 60u`, zero phase aliasing or 4-tic chord distortion!).
-  - Anti-Aliased Voja Visual Loop Closure (`K = 64` slots/env, `P1-2`):
+  - Anti-Aliased Voja Visual Loop Closure (`K = 128` slots/env, `P1-2`):
       * Key = `[sqrt(0.85) * unit_IT_VSP, sqrt(0.15) * cos θ, sqrt(0.15) * sin θ]`
       * Value = `(x_vco, y_vco)`
       * Write ONLY when `novelty > 0.65`, `it_vsp_std > 0.025`, and `dist_last_write > 120u`
         (eliminating `t-1` viscous velocity drag and blank-wall writes!)
       * Query applies conservative pull ONLY when `cos_sim > 0.88`, `8u < dist < 75u`
         (strict Mahalanobis trust gate — immune to tiled-wall teleportation & 180° corridor flip!).
-  - Lift-Gated, USE-Suppressed Proprioceptive Wall Stamping (`P0-3` + `vel_z` lift gate + v4):
-      * Whenever `cmd_fwd > 0.35`, `obs_fwd < 1.5 u/tic`, `|dz| < 0.5 u/tic`, AND `use_recent == 0`
-        (prevents rising lifts AND locked doors from bricking `wall_f`!), stamps `WALL ⊛ SSP(x + 80 cos θ, y + 80 sin θ)`.
-  - Consumable `M_unresolved_door` Episodic Affordance Memory (v4):
-      * Whenever `use_recent > 0` (`cmd_use > 0.5` within last 6 steps) AND `tactile_stall_any`,
-        stamps `pos_f` into `sal_f` (`M_unresolved_door`) and suppresses `wall_f` bricking.
-      * Consumes locally when `!tactile_stall_any & mean_speed > 1.8 & cur_goal > 0.25` (passing cleanly
-        through an unlocked doorway extinguishes the beacon!).
-  - Ultra-Fast GPU `33x33` Non-Inverted Topological Bellman Wavefront (`WF_ITERS = 32`, `~0.5 ms` for `B = 64`):
-      * Decodes `visited_fine`, `visited_coarse`, `walls_fine`, and `sal_f` (`M_unresolved_door`) in one
-        Fourier-shift GEMM, applies a 3x3 dilated wall halo (`max(wb_raw, 0.75 * max3(wb_raw))`) to seal
-        dead-end diagonal leaks, weights frontier sources by coarse+fine unvisited boundary (`vis_nbr`),
-        and routes `wf_frontier` & `wf_goal` along visited-corridor highways!
-  - Online Voja + PES Place Cells predicting `place_safety ∈ [-1, 1]`.
+  - Lift-Gated, USE-Suppressed Proprioceptive Wall Stamping (`P0-3` + `vel_z` lift gate + v5):
+      * Whenever `cmd_fwd > 0.30`, `mean_fv < 1.0`, `fv_last < 1.0`, `|dz| < 0.5 u/tic`, AND `use_recent == 0`,
+        stamps `WALL ⊛ SSP(x + 80 cos θ, y + 80 sin θ)` into BOTH `wall_f` (`L=60u`) and `wall_c` (`L=160u`).
+  - Consumable 2-Scale `M_unresolved_door` Episodic Affordance Memory (v5):
+      * Whenever `use_recent > 0` (`cmd_use > 0.5` within last 6 steps) AND `tactile_stall_any` AND `cur_w < 0.35`,
+        stamps `pos_f` into `sal_f` AND `pos_c` into `sal_c` (surviving >6,000 steps!).
+      * Consumes BOTH `sal_f` and `sal_c` when `!tactile_stall_any & mean_speed > 1.8 & cur_goal_f > 0.15`
+        (strictly local pass-through at the doorway, immune to adjacent-hallway bleed!).
+  - 2-Scale GPU `33x33` Topological Bellman Wavefronts (`±1,280u` fine @ `80u` + `±3,200u` coarse @ `200u`):
+      * Fine scale routes local room/corridor turns (`gamma=0.91`); coarse scale routes map-spanning
+        post-key returns up to `±3,200u` (`6,400u` span, `gamma=0.95`) around `wall_c` barriers!
+  - Online Voja + PES Place Cells (`K = 128`) predicting `place_safety ∈ [-1, 1]`.
 
-Clean 14-Dim Spatial Cue Output (`HIPP_DIM = 14`):
-  `[novelty, local_familiarity, frontier_cos, frontier_sin, frontier_mag,
-    salient_cos, salient_sin, salient_mag, place_safety, fam_coarse,
-    dist_start_norm, hd_cos, hd_sin, tactile_stall]`
+50-Dim Spatial Cue Output (`HIPP_DIM = 50`):
+  `[0:14]`:  `[novelty, local_familiarity, fr_cos, fr_sin, fr_mag, sal_cos, sal_sin, sal_mag,
+              place_safety, fam_coarse, dist_start_norm, hd_cos, hd_sin, tactile_stall]`
+  `[14:18]`: `[fr_c_cos, fr_c_sin, sal_c_cos, sal_c_sin]` (coarse ±3,200u global compass)
+  `[18:26]`: 8-sector 360° egocentric fused frontier polar ring (breaks 180° sin=0 dead-end saddle!)
+  `[26:34]`: 8-sector 360° egocentric fused unresolved-door polar ring
+  `[34:42]`: 8-sector 360° egocentric local open-passage ring (`1 - wb` bilinear @ 80u & 160u)
+  `[42:50]`: 8-sector 360° egocentric always-active coarse unvisited density (±3,200u disk)
 """
 
 from __future__ import annotations
@@ -44,17 +46,22 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-HIPP_DIM: int = 14
-DEFAULT_SSP_DIM: int = 512
+HIPP_DIM: int = 50
+DEFAULT_SSP_DIM: int = 2048
 DEFAULT_VSP_DIM: int = 128
 DEFAULT_L_FINE: float = 60.0
-DEFAULT_L_COARSE: float = 220.0
+DEFAULT_L_COARSE: float = 160.0
 WF_RES: int = 33
 WF_HALF: int = WF_RES // 2
 WF_STEP: float = 80.0
+WF_STEP_COARSE: float = 200.0
 WF_ITERS: int = 32
-VOJA_LC_SLOTS: int = 64
-VOJA_PLACE_CELLS: int = 64
+VOJA_LC_SLOTS: int = 128
+VOJA_PLACE_CELLS: int = 128
+
+_S2: float = 0.7071067811865476
+_SEC_COS_NP = np.array([1.0, _S2, 0.0, -_S2, -1.0, -_S2, 0.0, _S2], dtype=np.float32)
+_SEC_SIN_NP = np.array([0.0, _S2, 1.0, _S2, 0.0, -_S2, -1.0, -_S2], dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -118,17 +125,15 @@ def build_hex_ssp_axes(dim: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
     half = dim // 2
     n_pos = max(0, half - 1)
     n_hex_modules = n_pos // 3
-    n_scales = 8 if n_hex_modules >= 12 else max(1, n_hex_modules)
+    phi_hex = (math.pi / 3.0) * 0.6180339887498949
 
     k = 1
     for m in range(n_hex_modules):
-        scale_idx = m % n_scales
-        rot_idx = m // n_scales
-        n_rots = max(1, n_hex_modules // n_scales)
-
-        u = 0.04 + 0.92 * ((scale_idx + 0.5) / float(n_scales))
+        # Continuous Rayleigh-stratified radial scale + golden-angle hex rotation per module
+        # (eliminates 8-ring constructive side-lobes so holographic noise scales cleanly as 1/sqrt(D)!)
+        u = 0.04 + 0.92 * ((m + 0.5) / float(max(1, n_hex_modules)))
         freq = float(np.clip(1.45 * math.sqrt(-2.0 * math.log(u)), 0.30, 3.80))
-        base_rot = (math.pi / 3.0) * ((rot_idx + 0.5) / float(n_rots))
+        base_rot = (m * phi_hex) % (math.pi / 3.0)
         rot = base_rot + rng.uniform_range(-0.04, 0.04)
         sr, cr = math.sin(rot), math.cos(rot)
 
@@ -174,6 +179,7 @@ class BatchedHexSSPHippocampus:
         seed: int = 2026_0003,
         wf_res: int = WF_RES,
         wf_step: float = WF_STEP,
+        wf_step_coarse: float = WF_STEP_COARSE,
         wf_iters: int = WF_ITERS,
     ) -> None:
         self.B = int(batch_size)
@@ -185,6 +191,7 @@ class BatchedHexSSPHippocampus:
         self.wf_res = int(wf_res)
         self.wf_half = self.wf_res // 2
         self.wf_step = float(wf_step)
+        self.wf_step_coarse = float(wf_step_coarse)
         self.wf_iters = int(wf_iters)
 
         # Positive non-DC, non-Nyquist Fourier bins: M = ssp_dim // 2 - 1
@@ -200,7 +207,8 @@ class BatchedHexSSPHippocampus:
         self.wy_coarse = torch.from_numpy(ty_c / self.l_coarse).to(self.device)  # [M]
 
         # Precompute relative 33x33 wavefront Fourier shift kernels `[M, R*R]` (cos, sin)
-        coords = (torch.arange(self.wf_res, device=self.device, dtype=torch.float32) - self.wf_half) * self.wf_step
+        rel_idx = torch.arange(self.wf_res, device=self.device, dtype=torch.float32) - self.wf_half
+        coords = rel_idx * self.wf_step
         gy, gx = torch.meshgrid(coords, coords, indexing="ij")
         gx_flat = gx.reshape(-1)  # [N_grid]
         gy_flat = gy.reshape(-1)
@@ -213,9 +221,40 @@ class BatchedHexSSPHippocampus:
         self.grid_cos_c = torch.cos(ph_c) * self.inv_m
         self.grid_sin_c = torch.sin(ph_c) * self.inv_m
 
+        coords_c200 = rel_idx * self.wf_step_coarse
+        gy_c200, gx_c200 = torch.meshgrid(coords_c200, coords_c200, indexing="ij")
+        ph_c200 = (
+            self.wx_coarse[:, None] * gx_c200.reshape(-1)[None, :]
+            + self.wy_coarse[:, None] * gy_c200.reshape(-1)[None, :]
+        )
+        self.grid_cos_c200 = torch.cos(ph_c200) * self.inv_m
+        self.grid_sin_c200 = torch.sin(ph_c200) * self.inv_m
+
         # Precompute mask zeroing ONLY the center cell `(H, H)` (preserving all 4 cardinal neighbors!)
         rad2 = (gx / self.wf_step) ** 2 + (gy / self.wf_step) ** 2
         self.center_excl_mask = (rad2 > 0.5).float().view(1, 1, self.wf_res, self.wf_res)
+
+        # Precompute circular disk cell indices & unit world directions for rotation-invariant
+        # 8-sector coarse unvisited polar ring (`0 < rx^2 + ry^2 <= H^2`, integer boundary -> bit-identical!)
+        self.sec_cos = torch.from_numpy(_SEC_COS_NP).to(self.device)  # [8]
+        self.sec_sin = torch.from_numpy(_SEC_SIN_NP).to(self.device)  # [8]
+        disk_idx_list: list[int] = []
+        disk_ux_list: list[float] = []
+        disk_uy_list: list[float] = []
+        r2_max_i = self.wf_half * self.wf_half
+        for iy in range(self.wf_res):
+            ry_i = iy - self.wf_half
+            for ix in range(self.wf_res):
+                rx_i = ix - self.wf_half
+                r2_i = rx_i * rx_i + ry_i * ry_i
+                if 0 < r2_i <= r2_max_i:
+                    inv_r = 1.0 / math.sqrt(float(r2_i))
+                    disk_idx_list.append(iy * self.wf_res + ix)
+                    disk_ux_list.append(float(rx_i) * inv_r)
+                    disk_uy_list.append(float(ry_i) * inv_r)
+        self.disk_idx = torch.tensor(disk_idx_list, device=self.device, dtype=torch.long)       # [N_disk]
+        self.disk_ux = torch.tensor(disk_ux_list, device=self.device, dtype=torch.float32)     # [N_disk]
+        self.disk_uy = torch.tensor(disk_uy_list, device=self.device, dtype=torch.float32)     # [N_disk]
 
         # Allocate per-env episodic state tensors (strictly no_grad!)
         self.pose_xy = torch.zeros((self.B, 2), device=self.device, dtype=torch.float32)
@@ -236,8 +275,12 @@ class BatchedHexSSPHippocampus:
         self.rec_f_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.wall_f_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.wall_f_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
+        self.wall_c_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
+        self.wall_c_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.sal_f_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
         self.sal_f_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
+        self.sal_c_re = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
+        self.sal_c_im = torch.zeros((self.B, self.M), device=self.device, dtype=torch.float32)
 
         # Anti-aliased Voja visual loop-closure memory (`K = 64` slots/env, `P1-2`)
         self.lc_key_dim = self.vsp_dim + 2
@@ -279,8 +322,12 @@ class BatchedHexSSPHippocampus:
             self.rec_f_im.zero_()
             self.wall_f_re.zero_()
             self.wall_f_im.zero_()
+            self.wall_c_re.zero_()
+            self.wall_c_im.zero_()
             self.sal_f_re.zero_()
             self.sal_f_im.zero_()
+            self.sal_c_re.zero_()
+            self.sal_c_im.zero_()
             self.lc_keys.zero_()
             self.lc_poses.zero_()
             self.lc_valid.zero_()
@@ -293,8 +340,9 @@ class BatchedHexSSPHippocampus:
             self.pc_w_reward.zero_()
             self.use_recent.zero_()
             self.last_cues.zero_()
-            self.last_cues[:, 0] = 1.0   # initial novelty = 1.0
-            self.last_cues[:, 11] = 1.0  # initial hd_cos = 1.0
+            self.last_cues[:, 0] = 1.0      # initial novelty = 1.0
+            self.last_cues[:, 11] = 1.0     # initial hd_cos = 1.0
+            self.last_cues[:, 34:50] = 1.0  # initial open-passage & unvisited polar rings = 1.0
             self.last_loop_closures.zero_()
             return
 
@@ -315,8 +363,12 @@ class BatchedHexSSPHippocampus:
         self.rec_f_im[m] = 0.0
         self.wall_f_re[m] = 0.0
         self.wall_f_im[m] = 0.0
+        self.wall_c_re[m] = 0.0
+        self.wall_c_im[m] = 0.0
         self.sal_f_re[m] = 0.0
         self.sal_f_im[m] = 0.0
+        self.sal_c_re[m] = 0.0
+        self.sal_c_im[m] = 0.0
         self.lc_keys[m] = 0.0
         self.lc_poses[m] = 0.0
         self.lc_valid[m] = False
@@ -331,6 +383,7 @@ class BatchedHexSSPHippocampus:
         self.last_cues[m] = 0.0
         self.last_cues[m, 0] = 1.0
         self.last_cues[m, 11] = 1.0
+        self.last_cues[m, 34:50] = 1.0
         self.last_loop_closures[m] = 0
 
     def _encode_shift(self, dx: torch.Tensor, dy: torch.Tensor, wx: torch.Tensor, wy: torch.Tensor):
@@ -367,13 +420,13 @@ class BatchedHexSSPHippocampus:
         g_goal: torch.Tensor,
         src_frontier: torch.Tensor,
         src_goal: torch.Tensor,
+        gamma_card: float = 0.91,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fused vectorized GPU 4-neighbor cardinal Bellman wavefront (`[2*B, 1, R, R]`).
         Strictly cardinal propagation seals dead-end diagonal leaks without wall dilation!"""
         g2 = torch.cat([g_frontier, g_goal], dim=0)
         sources = torch.cat([src_frontier, src_goal], dim=0)
         cur = sources
-        gamma_card = 0.91
         for _ in range(self.wf_iters):
             c_h = F.max_pool2d(cur, kernel_size=(1, 3), stride=1, padding=(0, 1))
             c_v = F.max_pool2d(cur, kernel_size=(3, 1), stride=1, padding=(1, 0))
@@ -383,7 +436,11 @@ class BatchedHexSSPHippocampus:
         return cur[: self.B], cur[self.B :]
 
     def _extract_egocentric_dir(
-        self, field: torch.Tensor, hd_cos: torch.Tensor, hd_sin: torch.Tensor
+        self,
+        field: torch.Tensor,
+        hd_cos: torch.Tensor,
+        hd_sin: torch.Tensor,
+        mag_scale: float = 6.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Extract smooth egocentric `(dir_cos, dir_sin, mag)` via 4-neighbor relative-temperature softmax."""
         c = self.wf_half
@@ -394,7 +451,7 @@ class BatchedHexSSPHippocampus:
         vmax = torch.maximum(torch.maximum(ve, vw), torch.maximum(vn, vs))
         vmin = torch.minimum(torch.minimum(ve, vw), torch.minimum(vn, vs))
         span = vmax - vmin
-        mag = torch.clamp(span * 6.0, 0.0, 1.0)
+        mag = torch.clamp(span * mag_scale, 0.0, 1.0)
         temp = torch.clamp(0.09 * vmax, min=1e-4)
         we = torch.exp((ve - vmax) / temp)
         ww = torch.exp((vw - vmax) / temp)
@@ -412,6 +469,28 @@ class BatchedHexSSPHippocampus:
         ego_left = -ux * hd_sin + uy * hd_cos
         active = ((span > 1e-4) & (norm > 1e-4)).float()
         return ego_fwd * active, ego_left * active, mag
+
+    def _sample_bilinear_8(
+        self, grid: torch.Tensor, fy: torch.Tensor, fx: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact bilinear sample of `[B, 1, R, R]` at `[B, 8]` continuous `(fy, fx)` coords."""
+        R = self.wf_res
+        flat = grid.view(self.B, R * R)
+        x0 = torch.floor(fx).long().clamp(0, R - 2)
+        y0 = torch.floor(fy).long().clamp(0, R - 2)
+        tx = fx - x0.float()
+        ty = fy - y0.float()
+        idx00 = y0 * R + x0
+        idx01 = idx00 + 1
+        idx10 = idx00 + R
+        idx11 = idx10 + 1
+        v00 = flat.gather(1, idx00)
+        v01 = flat.gather(1, idx01)
+        v10 = flat.gather(1, idx10)
+        v11 = flat.gather(1, idx11)
+        top = (1.0 - tx) * v00 + tx * v01
+        bot = (1.0 - tx) * v10 + tx * v11
+        return (1.0 - ty) * top + ty * bot
 
     @torch.no_grad()
     def step(
@@ -591,29 +670,48 @@ class BatchedHexSSPHippocampus:
 
         mean_speed = speed_sum / float(max(k_tics, 1))
 
-        # 4. Lift-Gated, USE-Suppressed Proprioceptive Wall Stamping at `80.0u` (`== WF_STEP`, branchless!)
+        # 4. Lift-Gated, USE-Suppressed Proprioceptive Wall Stamping at `80.0u` (fine `wall_f` + coarse `wall_c`!)
         self.wall_f_re.mul_(0.9994)
         self.wall_f_im.mul_(0.9994)
+        self.wall_c_re.mul_(0.9998)
+        self.wall_c_im.mul_(0.9998)
+        wsc_re, wsc_im = self._encode_shift(w_dx, w_dy, self.wx_coarse, self.wy_coarse)
+        wpc_re, wpc_im = self._cmul(self.pos_c_re, self.pos_c_im, wsc_re, wsc_im)
         cur_w = ((self.wall_f_re * wp_re + self.wall_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
+        cur_wc = ((self.wall_c_re * wpc_re + self.wall_c_im * wpc_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.0)
         stamp_wall = tactile_stall_any & (self.use_recent == 0)
         w_gain = (stamp_wall.float() * 0.65 * (1.0 - cur_w)).unsqueeze(1)
+        wc_gain = (stamp_wall.float() * 0.65 * (1.0 - cur_wc)).unsqueeze(1)
         self.wall_f_re.add_(w_gain * wp_re)
         self.wall_f_im.add_(w_gain * wp_im)
+        self.wall_c_re.add_(wc_gain * wpc_re)
+        self.wall_c_im.add_(wc_gain * wpc_im)
 
-        # 5. Consumable `M_unresolved_door` Episodic Affordance Memory (guarded against known solid walls `cur_w < 0.35`!)
+        # 5. Consumable 2-Scale `M_unresolved_door` Episodic Affordance Memory (guarded against known solid walls `cur_w < 0.35`!)
         self.sal_f_re.mul_(0.9995)
         self.sal_f_im.mul_(0.9995)
+        self.sal_c_re.mul_(0.99985)
+        self.sal_c_im.mul_(0.99985)
         cur_goal = ((self.sal_f_re * self.pos_f_re + self.sal_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
+        cur_goal_c = ((self.sal_c_re * self.pos_c_re + self.sal_c_im * self.pos_c_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
         stamp_door = tactile_stall_any & (self.use_recent > 0) & (cur_w < 0.35)
+        # Strictly local fine `cur_goal > 0.15` gates consumption for BOTH fine and coarse beacons
+        # (prevents premature erasure when walking down an adjacent parallel hallway!).
         consume_door = (~tactile_stall_any) & (mean_speed > 1.8) & (cur_goal > 0.15)
         sal_delta = (
             stamp_door.float() * 0.60 * (1.0 - cur_goal.clamp(0.0, 1.0))
             - consume_door.float() * 0.85 * cur_goal.clamp(0.0, 1.0)
         ).unsqueeze(1)
+        sal_c_delta = (
+            stamp_door.float() * 0.60 * (1.0 - cur_goal_c.clamp(0.0, 1.0))
+            - consume_door.float() * 0.85 * cur_goal_c.clamp(0.0, 1.0)
+        ).unsqueeze(1)
         self.sal_f_re.add_(sal_delta * self.pos_f_re)
         self.sal_f_im.add_(sal_delta * self.pos_f_im)
+        self.sal_c_re.add_(sal_c_delta * self.pos_c_re)
+        self.sal_c_im.add_(sal_c_delta * self.pos_c_im)
 
-        # 6. Fused GPU 33x33 Non-Inverted Topological Bellman Wavefront (`frontier_dir` & `unresolved_door_dir`)
+        # 6a. Fine `33x33 @ 80u` (`±1,280u`) Non-Inverted Topological Bellman Wavefront
         # Batch all 3 fine-scale decodes into a single `[3*B, M] @ [M, R*R]` GEMM!
         pos_f3_re = self.pos_f_re.repeat(3, 1)
         pos_f3_im = self.pos_f_im.repeat(3, 1)
@@ -645,8 +743,8 @@ class BatchedHexSSPHippocampus:
         g_goal = ((0.05 + 0.90 * (vis_f_grid / 0.30).clamp(0.0, 1.0)) * (1.0 - wb)).clamp(0.0, 0.95)
         g_goal[:, :, self.wf_half, self.wf_half] = 0.95
 
-        wf_frontier, wf_salient = self._propagate_wavefront_pair(g_front, g_goal, src_frontier, src_goal)
-        fr_cos, fr_sin, fr_mag = self._extract_egocentric_dir(wf_frontier, hd_cos, hd_sin)
+        wf_frontier, wf_salient = self._propagate_wavefront_pair(g_front, g_goal, src_frontier, src_goal, gamma_card=0.91)
+        fr_cos, fr_sin, fr_mag = self._extract_egocentric_dir(wf_frontier, hd_cos, hd_sin, mag_scale=6.0)
         # Gate frontier cues by delayed revisit OR active stall / +80u forward wall (`cur_w`) -> low duty, positive tf_r!
         w_act = torch.maximum(
             tactile_stall_any.float(),
@@ -656,7 +754,68 @@ class BatchedHexSSPHippocampus:
         fr_cos = fr_cos * fr_gate
         fr_sin = fr_sin * fr_gate
         fr_mag = fr_mag * fr_gate
-        sal_cos, sal_sin, sal_mag = self._extract_egocentric_dir(wf_salient, hd_cos, hd_sin)
+        sal_f_cos, sal_f_sin, sal_f_mag = self._extract_egocentric_dir(wf_salient, hd_cos, hd_sin, mag_scale=6.0)
+
+        # 6b. Coarse `33x33 @ 200u` (`±3,200u = 6,400u` span) Map-Wide Geodesic Bellman Wavefront
+        pos_c3_re = self.pos_c_re.repeat(3, 1)
+        pos_c3_im = self.pos_c_im.repeat(3, 1)
+        mem_c3_re = torch.cat([self.vis_c_re, self.wall_c_re, self.sal_c_re], dim=0)
+        mem_c3_im = torch.cat([self.vis_c_im, self.wall_c_im, self.sal_c_im], dim=0)
+        loc_c3_re, loc_c3_im = self._cmul_conj_b(mem_c3_re, mem_c3_im, pos_c3_re, pos_c3_im)
+        coarse_grids = (loc_c3_re @ self.grid_cos_c200 + loc_c3_im @ self.grid_sin_c200).clamp(0.0, 1.0).view(3, self.B, 1, self.wf_res, self.wf_res)
+        vis_c200, wall_c200, sal_c200 = coarse_grids[0], coarse_grids[1], coarse_grids[2]
+
+        wb_c = ((wall_c200 - 0.22) / 0.35).clamp(0.0, 1.0)
+        wb_c[:, :, self.wf_half, self.wf_half] = 0.0
+
+        src_frontier_c = (1.0 - vis_c200).clamp(0.0, 1.0) * (1.0 - wb_c) * self.center_excl_mask
+        g_front_c = ((0.08 + 0.87 * (vis_c200 / 0.30).clamp(0.0, 1.0)) * (1.0 - wb_c)).clamp(0.0, 0.95)
+        g_front_c[:, :, self.wf_half, self.wf_half] = 0.95
+
+        src_goal_c = (sal_c200 - 0.12).clamp(0.0, 1.0) * (1.0 - wb_c) * self.center_excl_mask
+        g_goal_c = ((0.05 + 0.90 * (vis_c200 / 0.30).clamp(0.0, 1.0)) * (1.0 - wb_c)).clamp(0.0, 0.95)
+        g_goal_c[:, :, self.wf_half, self.wf_half] = 0.95
+
+        wf_frontier_c, wf_salient_c = self._propagate_wavefront_pair(g_front_c, g_goal_c, src_frontier_c, src_goal_c, gamma_card=0.95)
+        fr_c_cos_raw, fr_c_sin_raw, fr_c_mag_raw = self._extract_egocentric_dir(wf_frontier_c, hd_cos, hd_sin, mag_scale=15.0)
+        fr_c_cos = fr_c_cos_raw * fr_gate
+        fr_c_sin = fr_c_sin_raw * fr_gate
+        fr_c_mag = fr_c_mag_raw * fr_gate
+        sal_c_cos, sal_c_sin, sal_c_mag = self._extract_egocentric_dir(wf_salient_c, hd_cos, hd_sin, mag_scale=15.0)
+
+        # Seamlessly fuse fine (<1,200u) + coarse (±3,200u) door compass into `cues[5:8]`
+        use_fine_sal = sal_f_mag >= 0.10
+        sal_cos = torch.where(use_fine_sal, sal_f_cos, sal_c_cos)
+        sal_sin = torch.where(use_fine_sal, sal_f_sin, sal_c_sin)
+        sal_mag = torch.where(use_fine_sal, sal_f_mag, sal_c_mag)
+
+        # 6c. 32-Dim 8-Sector 360° Egocentric Polar Spatial Rings (`cues[18:50]`)
+        # Ring 1 `[18:26]`: Fused frontier polar ring (breaks 180° sin=0 dead-end saddle!)
+        af_ring = (self.sec_cos[None, :] * fr_cos[:, None] + self.sec_sin[None, :] * fr_sin[:, None]).clamp(min=0.0).square() * fr_mag[:, None]
+        ac_ring = (self.sec_cos[None, :] * fr_c_cos[:, None] + self.sec_sin[None, :] * fr_c_sin[:, None]).clamp(min=0.0).square() * fr_c_mag[:, None]
+        ring_frontier = torch.maximum(af_ring, ac_ring)
+
+        # Ring 2 `[26:34]`: Fused unresolved-door polar ring
+        sf_ring = (self.sec_cos[None, :] * sal_f_cos[:, None] + self.sec_sin[None, :] * sal_f_sin[:, None]).clamp(min=0.0).square() * sal_f_mag[:, None]
+        sc_ring = (self.sec_cos[None, :] * sal_c_cos[:, None] + self.sec_sin[None, :] * sal_c_sin[:, None]).clamp(min=0.0).square() * sal_c_mag[:, None]
+        ring_salient = torch.maximum(sf_ring, sc_ring)
+
+        # Ring 3 `[34:42]`: Local open-passage ring (`1 - wb` bilinear @ r=1 [80u] & r=2 [160u])
+        rx_w = hd_cos[:, None] * self.sec_cos[None, :] - hd_sin[:, None] * self.sec_sin[None, :]
+        ry_w = hd_sin[:, None] * self.sec_cos[None, :] + hd_cos[:, None] * self.sec_sin[None, :]
+        open1 = 1.0 - self._sample_bilinear_8(wb, float(self.wf_half) + ry_w, float(self.wf_half) + rx_w)
+        open2 = 1.0 - self._sample_bilinear_8(wb, float(self.wf_half) + 2.0 * ry_w, float(self.wf_half) + 2.0 * rx_w)
+        ring_open = (0.6 * open1 + 0.4 * open2).clamp(0.0, 1.0)
+
+        # Ring 4 `[42:50]`: Always-active coarse unvisited sector density (±3,200u circular disk)
+        unvis_disk = (1.0 - vis_c200.view(self.B, self.wf_res * self.wf_res)[:, self.disk_idx]).clamp(0.0, 1.0)  # [B, N_disk]
+        ex_disk = hd_cos[:, None] * self.disk_ux[None, :] + hd_sin[:, None] * self.disk_uy[None, :]               # [B, N_disk]
+        ey_disk = -hd_sin[:, None] * self.disk_ux[None, :] + hd_cos[:, None] * self.disk_uy[None, :]              # [B, N_disk]
+        w_sec = (
+            ex_disk[:, :, None] * self.sec_cos[None, None, :]
+            + ey_disk[:, :, None] * self.sec_sin[None, None, :]
+        ).clamp(min=0.0).square()  # [B, N_disk, 8]
+        ring_unvisited = (w_sec * unvis_disk[:, :, None]).sum(dim=1) / w_sec.sum(dim=1).clamp(min=1e-5)
 
         # 7. Online Voja + PES Place Cells (`place_safety`, branchless!)
         diff_pc = self.pc_centers - self.pose_xy.unsqueeze(1)  # [B, K_pc, 2]
@@ -690,7 +849,7 @@ class BatchedHexSSPHippocampus:
 
         dist_start_norm = (torch.hypot(self.pose_xy[:, 0], self.pose_xy[:, 1]) / 1200.0).clamp(0.0, 2.0)
 
-        cues = torch.stack(
+        cues_scalars = torch.stack(
             [
                 novelty,
                 local_fam,
@@ -706,7 +865,15 @@ class BatchedHexSSPHippocampus:
                 hd_cos,
                 hd_sin,
                 tactile_stall_any.float(),
+                fr_c_cos,
+                fr_c_sin,
+                sal_c_cos,
+                sal_c_sin,
             ],
+            dim=1,
+        )
+        cues = torch.cat(
+            [cues_scalars, ring_frontier, ring_salient, ring_open, ring_unvisited],
             dim=1,
         )
         self.last_cues = cues

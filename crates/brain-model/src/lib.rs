@@ -527,6 +527,18 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                 &vis_out.stbar_key_patches,
             );
 
+            // Snapshot linear `prev_ammo` BEFORE `compute_r_intero` overwrites `decision_prev_ammo_ego`!
+            let prev_ammo_snap = self.decision_prev_ammo_ego;
+            let ammo_spent = if is_first_frame {
+                0.0
+            } else {
+                (70.0 * (prev_ammo_snap[0] - ego[10]).max(0.0)
+                    + 25.0 * (prev_ammo_snap[1] - ego[11]).max(0.0)
+                    + 50.0 * (prev_ammo_snap[2] - ego[12]).max(0.0)
+                    + 30.0 * (prev_ammo_snap[3] - ego[13]).max(0.0))
+                .clamp(0.0, 2.0)
+            };
+
             // Unified zero-GPS interoceptive valence `r_intero` (`R3-2`), bit-for-bit identical to Python!
             let r_intero = compute_r_intero(
                 &ego,
@@ -553,7 +565,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
 
             let prev_rew_for_obs = if is_first_frame { 0.0 } else { r_intero };
 
-            // Advance clean 8-channel 3-timescale LMU (`v4`: 0.5s / 3.0s / 30.0s, zero action-copy leaks!)
+            // Advance clean 8-channel 3-timescale LMU (`v5` Anti-Latch: ch3 = 6.0s linear `ammo_spent`!)
             let pain = (-ego[6]).clamp(0.0, 2.0);
             let mut key_chroma_sum = 0.0_f32;
             for k in 0..3 {
@@ -568,7 +580,7 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
                 vis_out.global_flow_x,
                 vis_out.global_flow_div,
                 cues.tactile_stall,
-                use_pulse,
+                ammo_spent,
                 pain,
                 r_nov_raw,
                 use_pulse,
@@ -578,12 +590,16 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
 
             // Assemble exact `[D_in]` observation vector matching `train_eprop.py::_assemble_policy_obs`
             // Pillar A: zero-mask autoregressive & post-kill shortcuts (`ego[0:3]`, `ego[8:10]`, `prev_act`, `prev_rew`)
+            // v5: apply `sqrt()` ammo compression strictly on `ego_masked[10..14]` (keeping `ego` 100% linear!)
             let mut ego_masked = ego;
             ego_masked[0] = 0.0;
             ego_masked[1] = 0.0;
             ego_masked[2] = 0.0;
             ego_masked[8] = 0.0;
             ego_masked[9] = 0.0;
+            for v in &mut ego_masked[10..14] {
+                *v = v.max(0.0).sqrt();
+            }
             self.obs_buf.clear();
             self.obs_buf.extend_from_slice(&vis_out.grid_flat);
             self.obs_buf.extend_from_slice(&lmu_feat);

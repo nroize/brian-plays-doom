@@ -145,10 +145,28 @@ def _make_gauss_3x3() -> np.ndarray:
     return (k / np.linalg.norm(k)).astype(np.float32)
 
 
-def build_analytical_v1_weights(c1: int) -> tuple[np.ndarray, np.ndarray]:
+def _make_bar_3x3(vertical: bool = True, sign: float = 1.0) -> np.ndarray:
+    """Strictly zero-DC symmetric 3x3 bar/jamb/lintel detector (`[-1, +2, -1]` columns or rows)."""
+    if vertical:
+        k = np.array([[-1.0, 2.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, 2.0, -1.0]], dtype=np.float32)
+    else:
+        k = np.array([[-1.0, -1.0, -1.0], [2.0, 2.0, 2.0], [-1.0, -1.0, -1.0]], dtype=np.float32)
+    k *= float(sign)
+    return (k / np.linalg.norm(k)).astype(np.float32)
+
+
+def _make_corner_3x3(sign: float = 1.0) -> np.ndarray:
+    """Strictly zero-DC 3x3 diagonal corner/texture saddle filter."""
+    k = np.array([[1.0, 0.0, -1.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 1.0]], dtype=np.float32) * float(sign)
+    return (k / np.linalg.norm(k)).astype(np.float32)
+
+
+def build_analytical_v1_weights(c1: int, v9_geometry: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Build `c1` biological LGN/V1 receptive fields `(c1, 3, 3, 3)` + biases `(c1,)`:
-    color-opponent blobs, dedicated Keycard (R/B/Y) & Fireball (incandescent orange) center-surround,
-    oriented luminance & chromatic Gabors, and spatial DoG texture cells."""
+    - Legacy (`v9_geometry=False`): 18 color/luma blobs + 10 Gabors + 4 chromatic edges.
+    - `DSWGT009` (`v9_geometry=True`): 16 strictly zero-DC albedo-invariant geometric filters
+      (8 luminance Gabors 0/45/90/135 deg ±, 4 symmetric V/H jamb/lintel bars ±, 2 luma ON/OFF DoG,
+      2 corner/texture saddles ±) + 16 chromatic-opponent / keycard / fireball / trim-edge filters."""
     w = np.zeros((c1, 3, 3, 3), dtype=np.float32)
     b = np.zeros((c1,), dtype=np.float32)
     g = _make_gauss_3x3()
@@ -166,38 +184,74 @@ def build_analytical_v1_weights(c1: int) -> tuple[np.ndarray, np.ndarray]:
             k /= n
         filters.append((k, bias))
 
-    # 1. Color-opponent, Keycard (R/B/Y), Fireball & Luminance blobs (18 channels)
-    add_blob((0.33, 0.34, 0.33), g, 0.0)           # L+
-    add_blob((-0.33, -0.34, -0.33), g, 0.55)       # L- (dark shadows / silhouettes)
-    add_blob((1.0, 0.0, 0.0), g, 0.0)              # R+
-    add_blob((0.0, 1.0, 0.0), g, 0.0)              # G+
-    add_blob((0.0, 0.0, 1.0), g, 0.0)              # B+
-    add_blob((1.0, -0.85, -0.15), g, -0.02)        # R - G
-    add_blob((-0.85, 1.0, -0.15), g, -0.02)        # G - R
-    add_blob((-0.55, -0.55, 1.25), g, -0.04)       # Electric Blue (BlueCard / Blue Door / armor)
-    add_blob((0.80, 0.78, -1.25), g, -0.04)        # Pure Gold/Yellow (YellowCard / Yellow Door / pickups)
-    add_blob((1.45, -0.80, -0.80), g, -0.06)       # Pure Crimson (RedCard / Red Door / EXIT switch!)
-    add_blob((1.15, 0.62, -1.15), cs_on, -0.04)    # Incandescent Orange-Yellow DoG (Imp Fireball!)
-    add_blob((0.75, 0.42, -0.95), g, -0.02)        # Warm brown (Imp hide / wooden crates)
-    add_blob((-0.65, 1.25, -0.60), g, -0.04)       # Slime / green armor / Baron fireball
-    add_blob((0.35, 0.35, 0.30), cs_on, 0.0)       # Luminance ON-center DoG
-    add_blob((0.35, 0.35, 0.30), cs_off, 0.0)      # Luminance OFF-center DoG
-    add_blob((1.20, -0.70, -0.50), cs_on, -0.03)   # Localized Red-center / dark-surround (RedCard / EXIT)
-    add_blob((-0.50, -0.50, 1.20), cs_on, -0.03)   # Localized Blue-center / dark-surround (BlueCard)
-    add_blob((-0.50, 1.10, -0.50), cs_on, -0.02)   # Localized Green-center / dark-surround (items)
+    if v9_geometry:
+        # 1. 16 strictly zero-DC albedo-invariant luminance geometry filters
+        # 8 oriented Gabors (0, 45, 90, 135 deg x 2 polarities)
+        for i in range(4):
+            th = i * math.pi / 4.0
+            gb = _make_gabor_3x3(th, phase_rad=math.pi / 2.0)
+            add_blob((0.30, 0.59, 0.11), gb, 0.0)
+            add_blob((-0.30, -0.59, -0.11), gb, 0.0)
+        # 4 symmetric vertical/horizontal door-jamb & lintel bar detectors (±)
+        for vert in (True, False):
+            for sgn in (+1.0, -1.0):
+                add_blob((0.30, 0.59, 0.11), _make_bar_3x3(vertical=vert, sign=sgn), 0.0)
+        # 2 luminance ON/OFF center-surround DoGs + 2 diagonal corner/texture saddles (±)
+        add_blob((0.30, 0.59, 0.11), cs_on, 0.0)
+        add_blob((0.30, 0.59, 0.11), cs_off, 0.0)
+        add_blob((0.30, 0.59, 0.11), _make_corner_3x3(+1.0), 0.0)
+        add_blob((0.30, 0.59, 0.11), _make_corner_3x3(-1.0), 0.0)
 
-    # 2. Oriented Gabor simple cells (10 channels: 5 angles x 2 polarities on luminance)
-    for i in range(5):
-        th = i * math.pi / 5.0
-        gb = _make_gabor_3x3(th, phase_rad=math.pi / 2.0)
-        add_blob((0.30, 0.59, 0.11), gb, 0.0)
-        add_blob((-0.30, -0.59, -0.11), gb, 0.0)
+        # 2. 16 chromatic-opponent / keycard / fireball / trim-edge filters
+        add_blob((0.33, 0.34, 0.33), g, 0.0)           # L+
+        add_blob((-0.33, -0.34, -0.33), g, 0.55)       # L- (dark doorway recesses / silhouettes)
+        add_blob((1.0, -0.85, -0.15), g, -0.02)        # R - G
+        add_blob((-0.85, 1.0, -0.15), g, -0.02)        # G - R
+        add_blob((-0.55, -0.55, 1.25), g, -0.04)       # Electric Blue (BlueCard / Blue Door / armor)
+        add_blob((0.80, 0.78, -1.25), g, -0.04)        # Pure Gold/Yellow (YellowCard / Yellow Door / pickups)
+        add_blob((1.45, -0.80, -0.80), g, -0.06)       # Pure Crimson (RedCard / Red Door / EXIT switch)
+        add_blob((-0.65, 1.25, -0.60), g, -0.04)       # Slime / green armor / Baron fireball
+        add_blob((1.15, 0.62, -1.15), cs_on, -0.04)    # Incandescent Orange-Yellow DoG (Imp Fireball)
+        add_blob((1.20, -0.70, -0.50), cs_on, -0.03)   # Localized Red-center / dark-surround (RedCard / EXIT)
+        add_blob((-0.50, -0.50, 1.20), cs_on, -0.03)   # Localized Blue-center / dark-surround (BlueCard)
+        add_blob((-0.50, 1.10, -0.50), cs_on, -0.02)   # Localized Green-center / dark-surround (items)
+        for th in (0.0, math.pi / 2.0):
+            gb = _make_gabor_3x3(th, phase_rad=math.pi / 2.0)
+            add_blob((1.0, -0.6, -0.4), gb, 0.0)       # Red-vs-bg V/H trim edge (Red Door / EXIT / Imp)
+            add_blob((-0.4, -0.4, 1.0), gb, 0.0)       # Blue-vs-warm V/H trim edge (Blue Door / tech trim)
+    else:
+        # 1. Color-opponent, Keycard (R/B/Y), Fireball & Luminance blobs (18 channels)
+        add_blob((0.33, 0.34, 0.33), g, 0.0)           # L+
+        add_blob((-0.33, -0.34, -0.33), g, 0.55)       # L- (dark shadows / silhouettes)
+        add_blob((1.0, 0.0, 0.0), g, 0.0)              # R+
+        add_blob((0.0, 1.0, 0.0), g, 0.0)              # G+
+        add_blob((0.0, 0.0, 1.0), g, 0.0)              # B+
+        add_blob((1.0, -0.85, -0.15), g, -0.02)        # R - G
+        add_blob((-0.85, 1.0, -0.15), g, -0.02)        # G - R
+        add_blob((-0.55, -0.55, 1.25), g, -0.04)       # Electric Blue (BlueCard / Blue Door / armor)
+        add_blob((0.80, 0.78, -1.25), g, -0.04)        # Pure Gold/Yellow (YellowCard / Yellow Door / pickups)
+        add_blob((1.45, -0.80, -0.80), g, -0.06)       # Pure Crimson (RedCard / Red Door / EXIT switch!)
+        add_blob((1.15, 0.62, -1.15), cs_on, -0.04)    # Incandescent Orange-Yellow DoG (Imp Fireball!)
+        add_blob((0.75, 0.42, -0.95), g, -0.02)        # Warm brown (Imp hide / wooden crates)
+        add_blob((-0.65, 1.25, -0.60), g, -0.04)       # Slime / green armor / Baron fireball
+        add_blob((0.35, 0.35, 0.30), cs_on, 0.0)       # Luminance ON-center DoG
+        add_blob((0.35, 0.35, 0.30), cs_off, 0.0)      # Luminance OFF-center DoG
+        add_blob((1.20, -0.70, -0.50), cs_on, -0.03)   # Localized Red-center / dark-surround (RedCard / EXIT)
+        add_blob((-0.50, -0.50, 1.20), cs_on, -0.03)   # Localized Blue-center / dark-surround (BlueCard)
+        add_blob((-0.50, 1.10, -0.50), cs_on, -0.02)   # Localized Green-center / dark-surround (items)
 
-    # 3. Chromatic edge filters (4 channels -> total 32 crisp V1 channels!)
-    for th in (0.0, math.pi / 2.0):
-        gb = _make_gabor_3x3(th, phase_rad=math.pi / 2.0)
-        add_blob((1.0, -0.6, -0.4), gb, 0.0)       # Red-vs-background edge (Red Door trim / EXIT / Imp)
-        add_blob((-0.4, -0.4, 1.0), gb, 0.0)       # Blue-vs-warm edge (Blue Door trim / tech walls)
+        # 2. Oriented Gabor simple cells (10 channels: 5 angles x 2 polarities on luminance)
+        for i in range(5):
+            th = i * math.pi / 5.0
+            gb = _make_gabor_3x3(th, phase_rad=math.pi / 2.0)
+            add_blob((0.30, 0.59, 0.11), gb, 0.0)
+            add_blob((-0.30, -0.59, -0.11), gb, 0.0)
+
+        # 3. Chromatic edge filters (4 channels -> total 32 crisp V1 channels!)
+        for th in (0.0, math.pi / 2.0):
+            gb = _make_gabor_3x3(th, phase_rad=math.pi / 2.0)
+            add_blob((1.0, -0.6, -0.4), gb, 0.0)       # Red-vs-background edge (Red Door trim / EXIT / Imp)
+            add_blob((-0.4, -0.4, 1.0), gb, 0.0)       # Blue-vs-warm edge (Blue Door trim / tech walls)
 
     for i in range(c1):
         k, bi = filters[i % len(filters)]

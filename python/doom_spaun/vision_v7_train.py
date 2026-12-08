@@ -54,6 +54,7 @@ from doom_spaun.wad_teacher import FOVEA_EDGES, NUM_FOVEA_ZONES, WadGeometryTeac
 
 VISION_WEIGHTS_MAGIC_V7: bytes = b"DSWGT007"
 VISION_WEIGHTS_MAGIC_V8: bytes = b"DSWGT008"
+VISION_WEIGHTS_MAGIC_V9: bytes = b"DSWGT009"
 
 C1_V7: int = 32
 C2_V7: int = 96
@@ -63,7 +64,7 @@ GRID_A: int = NUM_FOVEA_ZONES  # 9
 FLOW_CHANNELS: int = 3  # (flow_x, flow_y, flow_div)
 VSP_DIM_V7: int = 128
 
-# Phase 4.2 High-Acuity Central Macular Fovea (`DSWGT008`) on 50x80 V1/D1 + 25x40 V2/MT & 42x80 flow (`2.51 deg/bin`)
+# Phase 4.2 High-Acuity Central Macular Fovea (`DSWGT008` / `DSWGT009`) on 50x80 V1/D1 + 25x40 V2/MT & 42x80 flow (`2.51 deg/bin`)
 FOV_E: int = 3
 FOV_A: int = 8
 DEFAULT_C_FOV: int = 24
@@ -77,6 +78,35 @@ FOVEA_ELEV_BANDS_V2_25: tuple[tuple[int, int], ...] = (
     (6, 9),
     (9, 12),
     (12, 15),
+)
+# v5 (`DSWGT009`) Upward-Shifted Macular Fovea (`y_100 in [16..52)`, exact 2:1 `V2_25`):
+# captures 100% of elevated ledge/window Imps (`y_100 >= 16`) & completely exits `y_100 in [52..84)` weapon/flash band!
+FOVEA_ELEV_BANDS_42_V9: tuple[tuple[int, int], ...] = (
+    (8, 14),
+    (14, 20),
+    (20, 26),
+)
+FOVEA_ELEV_BANDS_V2_25_V9: tuple[tuple[int, int], ...] = (
+    (4, 7),
+    (7, 10),
+    (10, 13),
+)
+# v5 (`DSWGT009`) Melee-Safe Temporal-ONLY Lower-Weapon Motion Mask (`vc - vp` & flow `it` ONLY; static RGB 100% unmasked!)
+WEAPON_MASK_Y0_100: int = 56
+WEAPON_MASK_Y1_100: int = 84
+WEAPON_MASK_X0_160: int = 58
+WEAPON_MASK_X1_160: int = 104
+WEAPON_MASK_Y0_42: int = 28
+WEAPON_MASK_Y1_42: int = 42
+WEAPON_MASK_X0_80: int = 29
+WEAPON_MASK_X1_80: int = 52
+# Exact integer 25x40 wide-field V2/MT elevation bands (`DSWGT009` 5x9 multi-scale pooling)
+ELEV_BANDS_V2_5: tuple[tuple[int, int], ...] = (
+    (0, 4),
+    (4, 8),
+    (8, 13),
+    (13, 17),
+    (17, 21),
 )
 FOVEA_X0_80: int = 32
 FOVEA_BIN_W_80: int = 2  # x in [32..48) on 50x80 -> exact 1-to-1 match to x in [16..24) on 25x40 V2/MT!
@@ -128,9 +158,14 @@ def weber_fechner_adapt_160x100(x_chw: torch.Tensor) -> torch.Tensor:
 
 
 def compute_flash_immune_flow_maps(
-    prev_chw: torch.Tensor, cur_chw: torch.Tensor
+    prev_chw: torch.Tensor, cur_chw: torch.Tensor, v9_mode: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Flash-immune 1-tic Lucas-Kanade optical flow + smoothed looming divergence on `42x80`.
+
+    In `v9_mode` (`DSWGT009`):
+      - Zero-masks temporal `it = nc_img - np_img` strictly inside the lower self-weapon box
+        `y_42 in [28..42), x_80 in [29..52)` (`y_100 in [56..84), x_160 in [58..104)`).
+      - Pools `fovea_flow` on the upward-shifted `FOVEA_ELEV_BANDS_42_V9` (`y_100 in [16..52)`).
 
     Returns:
       `flow_grid`: `[B, 5, 9, 3]` wide-field `(flow_x, flow_y, flow_div)` in `[-1, 1]`
@@ -160,6 +195,8 @@ def compute_flash_immune_flow_maps(
     ix = 0.5 * (nc_pad[:, :, 1:-1, 2:] - nc_pad[:, :, 1:-1, :-2])
     iy = 0.5 * (nc_pad[:, :, 2:, 1:-1] - nc_pad[:, :, :-2, 1:-1])
     it = nc_img - np_img
+    if v9_mode:
+        it[:, :, WEAPON_MASK_Y0_42:WEAPON_MASK_Y1_42, WEAPON_MASK_X0_80:WEAPON_MASK_X1_80] = 0.0
 
     # 5x5 structure tensor box sums (avg * 25; scale cancels in ratio, use avg directly with scaled lam)
     sxx = F.avg_pool2d(ix * ix, kernel_size=5, stride=1, padding=2)
@@ -195,9 +232,10 @@ def compute_flash_immune_flow_maps(
             flow_grid[:, ei, ai, 1] = fy[:, 0, y0:y1, x0:x1].mean(dim=(1, 2))
             flow_grid[:, ei, ai, 2] = fd[:, 0, y0:y1, x0:x1].mean(dim=(1, 2))
 
-    # Central macular fovea `3 x 8 x 3` flow (`y in [12..30)`, `x in [32..48)` in 6x2 bins)
+    # Central macular fovea `3 x 8 x 3` flow (`x in [32..48)` in 6x2 bins)
+    fov_bands = FOVEA_ELEV_BANDS_42_V9 if v9_mode else FOVEA_ELEV_BANDS_42
     fovea_flow = torch.empty((b_sz, FOV_E, FOV_A, 3), device=prev_chw.device, dtype=torch.float32)
-    for ei, (y0, y1) in enumerate(FOVEA_ELEV_BANDS_42):
+    for ei, (y0, y1) in enumerate(fov_bands):
         for ai in range(FOV_A):
             x0 = FOVEA_X0_80 + ai * FOVEA_BIN_W_80
             x1 = x0 + FOVEA_BIN_W_80
@@ -223,6 +261,7 @@ def pool_macular_fovea_3x8(
     d1_map: torch.Tensor,
     v2_map: torch.Tensor,
     mt_map: torch.Tensor,
+    v9_mode: bool = False,
 ) -> torch.Tensor:
     """Pool high-acuity `V1/D1` (`50x80`, 6x2 bins) + mid-level figure-ground `V2/MT` (`25x40`, exact 3x1
     bins at `2.51 deg/px`!) onto the central macular fovea strip (`3 x 8`, `+-10 deg` around crosshair).
@@ -240,9 +279,11 @@ def pool_macular_fovea_3x8(
     o3 = 3 * c1
     o4 = 4 * c1
     o5 = o4 + c2
+    bands_42 = FOVEA_ELEV_BANDS_42_V9 if v9_mode else FOVEA_ELEV_BANDS_42
+    bands_v2 = FOVEA_ELEV_BANDS_V2_25_V9 if v9_mode else FOVEA_ELEV_BANDS_V2_25
     for ei in range(FOV_E):
-        y0, y1 = FOVEA_ELEV_BANDS_42[ei]
-        vy0, vy1 = FOVEA_ELEV_BANDS_V2_25[ei]
+        y0, y1 = bands_42[ei]
+        vy0, vy1 = bands_v2[ei]
         for ai in range(FOV_A):
             x0 = FOVEA_X0_80 + ai * FOVEA_BIN_W_80
             x1 = x0 + FOVEA_BIN_W_80
@@ -263,23 +304,29 @@ def pool_multiscale_5x9(
     d1_map: torch.Tensor,
     it_map: torch.Tensor,
     par_map: torch.Tensor,
+    v2_map: Optional[torch.Tensor] = None,
+    mt_map: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Pool multi-scale `IT/Parietal` (`13x20`) + crisp `V1/D1` (`50x80`, non-HUD `0..42`) onto
-    the exact crosshair-centered `5 x 9` grid -> `[B, 5, 9, 4 * (C3 + C1)]` (`768` raw dims/cell).
-
-    Retaining V1/D1 chromatic & edge channels alongside IT/Parietal complex cells preserves razor-sharp
-    small objects (distant Imps, keycards, switches, fireballs) while IT/Parietal capture coarse geometry!"""
+    """Pool multi-scale `IT/Parietal` (`13x20`) + crisp `V1/D1` (`50x80`, non-HUD `0..42`) + optional
+    `DSWGT009` mid-level `V2/MT` (`25x40`, `10 deg` doorframe/jamb scale) onto the exact crosshair-centered
+    `5 x 9` grid -> `[B, 5, 9, 768]` (v7/v8) or `[B, 5, 9, 960]` (v9)."""
     b_sz, c3, h, w = it_map.shape
     c1 = v1_map.shape[1]
     assert h == 13 and w == 20, f"Expected canonical 160x100 IT map (13, 20), got ({h}, {w})"
     assert v1_map.shape[2] == 50 and v1_map.shape[3] == 80, f"Expected V1 (50, 80), got {tuple(v1_map.shape[2:])}"
+    has_v2 = v2_map is not None and mt_map is not None
+    c2 = int(v2_map.shape[1]) if has_v2 else 0
+    if has_v2:
+        assert v2_map.shape[2] == 25 and v2_map.shape[3] == 40, f"Expected V2 (25, 40), got {tuple(v2_map.shape[2:])}"
 
     it_rf = F.avg_pool2d(F.pad(it_map, (0, 1, 0, 1), mode="replicate"), kernel_size=2, stride=1)
     par_rf = F.avg_pool2d(F.pad(par_map, (0, 1, 0, 1), mode="replicate"), kernel_size=2, stride=1)
     col_it = fovea_col_ranges_9(w)
     col_v1 = fovea_col_ranges_9(80)
+    col_v2 = fovea_col_ranges_9(40) if has_v2 else None
 
-    raw_dim = 4 * (c3 + c1)
+    base_dim = 4 * (c3 + c1)
+    raw_dim = base_dim + (2 * c2 if has_v2 else 0)
     out = torch.empty((b_sz, GRID_E, GRID_A, raw_dim), device=it_map.device, dtype=torch.float32)
     o0 = 0
     o1 = c3
@@ -289,9 +336,12 @@ def pool_multiscale_5x9(
     o5 = o4 + c1
     o6 = o5 + c1
     o7 = o6 + c1
+    o8 = base_dim
+    o9 = o8 + c2
     for ei in range(GRID_E):
         iy0, iy1 = ELEV_BANDS_IT13[ei]
         vy0, vy1 = ELEV_BANDS_FLOW42[ei]
+        m2y0, m2y1 = ELEV_BANDS_V2_5[ei]
         for ai in range(GRID_A):
             ix0, ix1 = col_it[ai]
             vx0, vx1 = col_v1[ai]
@@ -302,11 +352,23 @@ def pool_multiscale_5x9(
             out[:, ei, ai, o4:o5] = v1_map[:, :, vy0:vy1, vx0:vx1].amax(dim=(2, 3))
             out[:, ei, ai, o5:o6] = v1_map[:, :, vy0:vy1, vx0:vx1].mean(dim=(2, 3))
             out[:, ei, ai, o6:o7] = d1_map[:, :, vy0:vy1, vx0:vx1].amax(dim=(2, 3))
-            out[:, ei, ai, o7:raw_dim] = d1_map[:, :, vy0:vy1, vx0:vx1].mean(dim=(2, 3))
+            out[:, ei, ai, o7:o8] = d1_map[:, :, vy0:vy1, vx0:vx1].mean(dim=(2, 3))
+            if has_v2 and col_v2 is not None and v2_map is not None and mt_map is not None:
+                m2x0, m2x1 = col_v2[ai]
+                out[:, ei, ai, o8:o9] = v2_map[:, :, m2y0:m2y1, m2x0:m2x1].mean(dim=(2, 3))
+                out[:, ei, ai, o9:raw_dim] = mt_map[:, :, m2y0:m2y1, m2x0:m2x1].mean(dim=(2, 3))
     return out
 
 
 RAW_CELL_DIM_V7: int = 4 * (C3_V7 + C1_V7)  # 768
+RAW_CELL_DIM_V9: int = RAW_CELL_DIM_V7 + 2 * C2_V7  # 960 (+V2_mean 96 + MT_mean 96)
+
+
+def mask_dorsal_weapon_diff_(diff_chw: torch.Tensor) -> torch.Tensor:
+    """In-place melee-safe temporal-ONLY lower-weapon mask on `[B, 3, 100, 160]` (`vc - vp`).
+    Leaves static Ventral `RGB` (`vc`) 100% unmasked!"""
+    diff_chw[:, :, WEAPON_MASK_Y0_100:WEAPON_MASK_Y1_100, WEAPON_MASK_X0_160:WEAPON_MASK_X1_160] = 0.0
+    return diff_chw
 
 
 # ---------------------------------------------------------------------------
@@ -330,14 +392,17 @@ class VisualCortexV7:
         w_fovea: Optional[torch.Tensor] = None,
         b_fovea: Optional[torch.Tensor] = None,
         device: torch.device | str = "cpu",
+        is_v9: Optional[bool] = None,
     ) -> None:
         self.device = torch.device(device)
         assert len(conv_weights) == 6
         self.convs = [(w.to(self.device).contiguous(), b.to(self.device).contiguous()) for w, b in conv_weights]
-        self.w_cell = w_cell.to(self.device).contiguous()  # [C_grid, 768]
+        self.w_cell = w_cell.to(self.device).contiguous()  # [C_grid, 768 or 960]
         self.b_cell = b_cell.to(self.device).contiguous()  # [C_grid]
         self.w_vsp = w_vsp.to(self.device).contiguous()    # [VSP_DIM, 45 * C_grid]
         self.c_grid = int(self.w_cell.shape[0])
+        self.raw_cell_dim = int(self.w_cell.shape[1])
+        self.is_v9 = (self.raw_cell_dim == RAW_CELL_DIM_V9) if is_v9 is None else bool(is_v9)
         self.vsp_dim = int(self.w_vsp.shape[0])
         self.grid_channels = self.c_grid + FLOW_CHANNELS
         self.wide_grid_dim = GRID_E * GRID_A * self.grid_channels
@@ -385,11 +450,16 @@ class VisualCortexV7:
     def forward_pair_chw(
         self, prev_chw: torch.Tensor, cur_chw: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        flow_grid, fovea_flow, g_fx, g_div, _ = compute_flash_immune_flow_maps(prev_chw, cur_chw)
+        flow_grid, fovea_flow, g_fx, g_div, _ = compute_flash_immune_flow_maps(
+            prev_chw, cur_chw, v9_mode=self.is_v9
+        )
 
         vp = weber_fechner_adapt_160x100(prev_chw)
         vc = weber_fechner_adapt_160x100(cur_chw)
-        xd = torch.cat([vc, vc - vp], dim=1)
+        diff_d = vc - vp
+        if self.is_v9:
+            mask_dorsal_weapon_diff_(diff_d)
+        xd = torch.cat([vc, diff_d], dim=1)
 
         # Ventral V1 -> V2 -> IT
         v1 = _lif_rate_norm_torch(F.conv2d(vc, self.convs[0][0], self.convs[0][1], stride=2, padding=1))
@@ -401,7 +471,10 @@ class VisualCortexV7:
         d = _lif_rate_norm_torch(F.conv2d(d1, self.convs[4][0], self.convs[4][1], stride=2, padding=1))
         par = _lif_rate_norm_torch(F.conv2d(d, self.convs[5][0], self.convs[5][1], stride=2, padding=1))
 
-        raw_cells = pool_multiscale_5x9(v1, d1, it, par)  # [B, 5, 9, 768]
+        if self.is_v9:
+            raw_cells = pool_multiscale_5x9(v1, d1, it, par, h, d)  # [B, 5, 9, 960]
+        else:
+            raw_cells = pool_multiscale_5x9(v1, d1, it, par)        # [B, 5, 9, 768]
         vis_cells = F.relu(F.linear(raw_cells, self.w_cell, self.b_cell)).clamp(0.0, 2.0)  # [B, 5, 9, C_grid]
 
         # Normalized IT_VSP for Hippocampus Voja loop closure (strictly from wide-field vis_cells)
@@ -411,7 +484,7 @@ class VisualCortexV7:
 
         full_grid = torch.cat([vis_cells, flow_grid], dim=-1).reshape(vis_cells.shape[0], -1)  # [B, 2295]
         if self.w_fovea is not None and self.b_fovea is not None:
-            raw_fov = pool_macular_fovea_3x8(v1, d1, h, d)  # [B, 3, 8, 320]
+            raw_fov = pool_macular_fovea_3x8(v1, d1, h, d, v9_mode=self.is_v9)  # [B, 3, 8, 320]
             vis_fov = F.relu(F.linear(raw_fov, self.w_fovea, self.b_fovea)).clamp(0.0, 2.0)  # [B, 3, 8, C_fov]
             fov_full = torch.cat([vis_fov, fovea_flow], dim=-1).reshape(vis_cells.shape[0], -1)  # [B, 648]
             full_grid = torch.cat([full_grid, fov_full], dim=1)
@@ -420,7 +493,12 @@ class VisualCortexV7:
     def save(self, path: Path | str) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        magic = VISION_WEIGHTS_MAGIC_V8 if self.has_fovea else VISION_WEIGHTS_MAGIC_V7
+        if self.is_v9:
+            magic = VISION_WEIGHTS_MAGIC_V9
+        elif self.has_fovea:
+            magic = VISION_WEIGHTS_MAGIC_V8
+        else:
+            magic = VISION_WEIGHTS_MAGIC_V7
         with open(path, "wb") as f:
             f.write(magic)
             f.write(
@@ -466,9 +544,11 @@ class VisualCortexV7:
     def load(cls, path: Path | str, device: torch.device | str = "cpu") -> "VisualCortexV7":
         data = Path(path).read_bytes()
         magic = data[:8]
-        assert magic in (VISION_WEIGHTS_MAGIC_V7, VISION_WEIGHTS_MAGIC_V8), (
-            f"Invalid DSWGT007/008 magic: {magic!r}"
+        assert magic in (VISION_WEIGHTS_MAGIC_V7, VISION_WEIGHTS_MAGIC_V8, VISION_WEIGHTS_MAGIC_V9), (
+            f"Invalid DSWGT007/008/009 magic: {magic!r}"
         )
+        is_v9 = magic == VISION_WEIGHTS_MAGIC_V9
+        has_fov = magic in (VISION_WEIGHTS_MAGIC_V8, VISION_WEIGHTS_MAGIC_V9)
         pos = 8
         img_w, img_h, n_layers, ge, ga, c_grid, vsp_dim = struct.unpack_from("<7I", data, pos)
         pos += 28
@@ -496,20 +576,21 @@ class VisualCortexV7:
             w = torch.from_numpy(read_arr().reshape(shp))
             b = torch.from_numpy(read_arr())
             convs.append((w, b))
-        w_cell = torch.from_numpy(read_arr().reshape(c_grid, RAW_CELL_DIM_V7))
+        raw_cell_dim = RAW_CELL_DIM_V9 if is_v9 else RAW_CELL_DIM_V7
+        w_cell = torch.from_numpy(read_arr().reshape(c_grid, raw_cell_dim))
         b_cell = torch.from_numpy(read_arr().reshape(c_grid))
         w_vsp = torch.from_numpy(read_arr().reshape(vsp_dim, GRID_E * GRID_A * c_grid))
 
         w_fovea = None
         b_fovea = None
-        if magic == VISION_WEIGHTS_MAGIC_V8:
+        if has_fov:
             fov_e, fov_a, c_fov = struct.unpack_from("<3I", data, pos)
             pos += 12
-            assert (fov_e, fov_a) == (FOV_E, FOV_A), f"Unsupported DSWGT008 fovea grid: ({fov_e}, {fov_a})"
+            assert (fov_e, fov_a) == (FOV_E, FOV_A), f"Unsupported DSWGT008/009 fovea grid: ({fov_e}, {fov_a})"
             w_fovea = torch.from_numpy(read_arr().reshape(c_fov, RAW_FOVEA_DIM_V8))
             b_fovea = torch.from_numpy(read_arr().reshape(c_fov))
 
-        return cls(convs, w_cell, b_cell, w_vsp, w_fovea=w_fovea, b_fovea=b_fovea, device=device)
+        return cls(convs, w_cell, b_cell, w_vsp, w_fovea=w_fovea, b_fovea=b_fovea, device=device, is_v9=is_v9)
 
 
 # ---------------------------------------------------------------------------
@@ -587,20 +668,28 @@ def learn_softhebb_clapp_conv_layer(
     clapp_epochs: int = 14,
     zca_eps: float = 0.05,
     bias_shift: float = 0.02,
+    clean_batches_fn=None,
+    same_frame_neg_frac: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Learn `out_c` 3x3 cortical filters via 100% unsupervised local plasticity:
     LGN ZCA -> k-means++ -> SoftHebb (Journé et al. ICLR 2023) -> CLAPP temporal contrastive
-    local predictive plasticity (Illing et al. NeurIPS 2021) -> ZCA fold + Turrigiano LIF scaling."""
+    local predictive plasticity (Illing et al. NeurIPS 2021) -> ZCA fold + Turrigiano LIF scaling.
+
+    When `same_frame_neg_frac > 0` (`DSWGT009`), mixes hard within-frame spatially shifted negatives
+    (same room palette, different geometry) with cross-frame negatives inside CLAPP, while running
+    `_homeostatic_scale_conv` strictly on clean un-jittered `clean_batches_fn` frames!"""
     t0 = time.perf_counter()
     gen = torch.Generator(device=device).manual_seed(seed)
 
-    # 1. Sample aligned temporal patch pairs `(x_t, x_{t+1})` from non-HUD locations
-    p_cur_list, p_prv_list = [], []
+    # 1. Sample aligned temporal patch pairs `(x_t, x_{t+1})` + optional same-frame spatial negatives
+    p_cur_list, p_prv_list, p_neg_same_list = [], [], []
     collected = 0
     per_batch = max(1, (n_patches + 39) // 40)
+    use_same_neg = same_frame_neg_frac > 0.0
     for x_prv, x_cur in pair_batches_fn():
-        b_sz, c_sz, h, _w = x_cur.shape
+        b_sz, c_sz, h, w_sp = x_cur.shape
         y_hi = max(3, (h * 84) // 100)
+        n_loc = y_hi * w_sp
         u_cur = F.unfold(x_cur[:, :, :y_hi, :], kernel_size=3, padding=1, stride=1)
         u_prv = F.unfold(x_prv[:, :, :y_hi, :], kernel_size=3, padding=1, stride=1)
         f_cur = u_cur.permute(0, 2, 1).reshape(-1, c_sz * 9)
@@ -609,22 +698,34 @@ def learn_softhebb_clapp_conv_layer(
         idx = torch.randint(0, f_cur.shape[0], (take,), generator=gen, device=device)
         pc = f_cur[idx]
         pp = f_prv[idx]
+        if use_same_neg:
+            b_idx = idx // n_loc
+            loc_cur = idx % n_loc
+            shift = torch.randint(1, max(2, n_loc), (take,), generator=gen, device=device)
+            loc_neg = (loc_cur + shift) % n_loc
+            pns = f_cur[b_idx * n_loc + loc_neg]
         active = pc.norm(dim=1) > 0.04
         if int(active.sum().item()) > take // 4:
             pc, pp = pc[active], pp[active]
+            if use_same_neg:
+                pns = pns[active]
         p_cur_list.append(pc.cpu())
         p_prv_list.append(pp.cpu())
+        if use_same_neg:
+            p_neg_same_list.append(pns.cpu())
         collected += pc.shape[0]
         if collected >= n_patches:
             break
 
     X_cur = torch.cat(p_cur_list, dim=0)[:n_patches].to(device)
     X_prv = torch.cat(p_prv_list, dim=0)[:n_patches].to(device)
+    X_neg_same = torch.cat(p_neg_same_list, dim=0)[:n_patches].to(device) if use_same_neg else None
     n_p = X_cur.shape[0]
 
     # 2. Regularized LGN ZCA whitening (eps=0.18 avoids amplifying noisy trailing LIF modes!) & k-means++
     Xw, Z, mu = _zca_whiten(X_cur, eps=max(zca_eps, 0.18))
     Xw_prv = F.normalize((X_prv - mu) @ Z, dim=1, eps=1e-4)
+    Xw_neg_same = F.normalize((X_neg_same - mu) @ Z, dim=1, eps=1e-4) if X_neg_same is not None else None
     W = _kmeans_pp_seed(Xw, out_c, seed=seed)
 
     # 3. SoftHebb (Journé et al., ICLR 2023): softmax WTA competition + anti-Hebbian stabilization
@@ -655,6 +756,9 @@ def learn_softhebb_clapp_conv_layer(
             xc = Xw[idx_b]
             xp = Xw_prv[idx_b]
             xn = xc[torch.randperm(xc.shape[0], generator=gen, device=device)]
+            if Xw_neg_same is not None:
+                m_same = torch.rand((xc.shape[0], 1), generator=gen, device=device) < float(same_frame_neg_frac)
+                xn = torch.where(m_same, Xw_neg_same[idx_b], xn)
 
             zc = F.relu(xc @ W.T)
             zp = F.relu(xp @ W.T)
@@ -676,20 +780,21 @@ def learn_softhebb_clapp_conv_layer(
             dW_neg = ((gate_neg * zn_n).T @ xc) * inv_b
             W = F.normalize(W + lr_c * (dW_pos - 0.55 * dW_neg), dim=1, eps=1e-6)
 
-    # 5. Fold ZCA linearly into Conv2d + Turrigiano homeostatic LIF gain scaling
+    # 5. Fold ZCA linearly into Conv2d + Turrigiano homeostatic LIF gain scaling on CLEAN un-jittered frames!
     W_eff = W @ Z.T
     b_eff = -(W_eff @ mu.squeeze(0))
     W_conv = W_eff.reshape(out_c, in_c, 3, 3).contiguous()
+    scale_fn = clean_batches_fn if clean_batches_fn is not None else (lambda: (x_cur for _, x_cur in pair_batches_fn()))
     W_conv, b_eff = _homeostatic_scale_conv(
-        W_conv, b_eff, lambda: (x_cur for _, x_cur in pair_batches_fn()), stride=2, pad=1, bias_shift=bias_shift
+        W_conv, b_eff, scale_fn, stride=2, pad=1, bias_shift=bias_shift
     )
 
-    x_sample = next(iter(pair_batches_fn()))[1]
+    x_sample = next(iter(scale_fn()))
     out_lif = _lif_rate_norm_torch(F.conv2d(x_sample, W_conv, b_eff, stride=2, padding=1))
     ch_mean = out_lif.mean(dim=(0, 2, 3))
     alive = int((ch_mean > 0.005).sum().item())
     print(
-        f"  [{name}] Unsupervised SoftHebb+CLAPP ({in_c}->{out_c}, patches={n_p}) | "
+        f"  [{name}] Unsupervised SoftHebb+CLAPP ({in_c}->{out_c}, patches={n_p}, same_neg={same_frame_neg_frac:.2f}) | "
         f"alive={alive}/{out_c} | mean_LIF={float(ch_mean.mean().item()):.3f} | "
         f"{time.perf_counter() - t0:.1f}s",
         flush=True,
@@ -705,6 +810,7 @@ def learn_softhebb_cell_dictionary(
     seed: int = 2026,
     epochs: int = 28,
     zca_eps: float = 0.25,
+    block_shares: Optional[list[tuple[int, int, float]]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Learn shared `C_grid`-channel per-cell unsupervised local cortical bottleneck (`768 -> C_grid`),
     combining two strictly local unsupervised Hebbian sub-populations folded into ONE linear layer:
@@ -726,24 +832,30 @@ def learn_softhebb_cell_dictionary(
     c_oja = c_grid // 2
     c_wta = c_grid - c_oja
 
-    # Sub-population 1: Local Sanger-Oja Principal Subspace (closed-form fixed point of Sanger's
-    # strictly local Hebbian rule dW = eta * (y x^T - tril(y y^T) W) on centered variance-normalized cells)
+    # Sub-population 1: Local Sanger-Oja Principal Subspace (with optional block variance balancing!)
     mu = X.mean(dim=0, keepdim=True)
     std = X.std(dim=0, keepdim=True).clamp(min=0.05)
-    Xn = (X - mu) / std
+    if block_shares is not None:
+        blk_w = torch.ones((1, d_raw), device=device, dtype=torch.float32)
+        for s_i, e_i, share in block_shares:
+            n_b = max(1, e_i - s_i)
+            blk_w[0, s_i:e_i] = math.sqrt(float(share) * float(d_raw) / float(n_b))
+    else:
+        blk_w = torch.ones((1, d_raw), device=device, dtype=torch.float32)
+    col_scale = blk_w / std
+    Xn = (X - mu) * col_scale
     cov = ((Xn.T @ Xn) / float(max(take - 1, 1))).cpu().numpy().astype(np.float64)
     cov = 0.5 * (cov + cov.T)
     eigvals, eigvecs = np.linalg.eigh(cov)
     top_idx = np.argsort(eigvals)[::-1][:c_oja]
-    # Orthonormal top-K eigenvectors in standardized space, folded linearly back to raw X!
     V_top = torch.from_numpy(eigvecs[:, top_idx].T.astype(np.float32)).to(device)  # [c_oja, d_raw]
     ev_std = torch.from_numpy(np.sqrt(np.maximum(eigvals[top_idx], 1e-4)).astype(np.float32)).to(device)
-    # Map [-2.2*sigma, +2.2*sigma] linearly into [0.0, 2.0] centered at 1.0 (zero clipping of graded depth!)
-    W_oja = (V_top / (2.2 * ev_std.unsqueeze(1))) / std
+    W_oja = (V_top / (2.2 * ev_std.unsqueeze(1))) * col_scale
     b_oja = 1.0 - (W_oja @ mu.squeeze(0))
 
-    # Sub-population 2: Regularized ZCA + SoftHebb WTA Prototype Neurons (sparse rare object detectors!)
-    Xw, Z, mu_w = _zca_whiten(X, eps=zca_eps)
+    # Sub-population 2: Regularized ZCA + SoftHebb WTA Prototype Neurons (in variance-balanced space!)
+    X_for_wta = Xn if block_shares is not None else X
+    Xw, Z, mu_w = _zca_whiten(X_for_wta, eps=zca_eps)
     W_proto = _kmeans_pp_seed(Xw, c_wta, seed=seed)
     bs = 4096
     gen_dev = torch.Generator(device=device).manual_seed(seed + 1)
@@ -760,8 +872,13 @@ def learn_softhebb_cell_dictionary(
             dW = (y.T @ xb - yu_sum * W_proto) / float(xb.shape[0])
             W_proto = F.normalize(W_proto + lr * dW, dim=1, eps=1e-6)
 
-    W_wta_raw = W_proto @ Z.T
-    b_wta_raw = -(W_wta_raw @ mu_w.squeeze(0))
+    if block_shares is not None:
+        W_z = W_proto @ Z.T
+        W_wta_raw = W_z * col_scale
+        b_wta_raw = -(W_wta_raw @ mu.squeeze(0)) - (W_z @ mu_w.squeeze(0))
+    else:
+        W_wta_raw = W_proto @ Z.T
+        b_wta_raw = -(W_wta_raw @ mu_w.squeeze(0))
     pre_wta = F.linear(X[: min(32768, take)], W_wta_raw, b_wta_raw)
     q35 = torch.quantile(pre_wta, 0.35, dim=0)
     q99 = torch.quantile(pre_wta, 0.99, dim=0)
@@ -895,7 +1012,7 @@ def _collect_multimap_frames_with_probe_gt(
             str_l = 1.0 if float(rng.random()) < 0.15 else 0.0
             str_r = 1.0 if (str_l == 0.0 and float(rng.random()) < 0.15) else 0.0
             yaw = float(rng.uniform(-7.0, 7.0)) if float(rng.random()) < 0.65 else turn_dir * float(rng.uniform(2.0, 6.0))
-            atk = 1.0 if float(rng.random()) < 0.10 else 0.0
+            atk = 1.0 if float(rng.random()) < 0.15 else 0.0
             use = 1.0 if float(rng.random()) < 0.12 else 0.0
             act = [fwd, 0.0, str_l, str_r, yaw, atk, use]
 
@@ -1267,15 +1384,17 @@ def train_dswgt007(
     output_path: Path,
     c_grid_sweep: tuple[int, ...] = (48,),
     c_fov: int = DEFAULT_C_FOV,
-    frames_per_train_map: int = 800,
+    frames_per_train_map: int = 1600,
     frames_per_val_map: int = 600,
     device_str: str = "cuda",
     seed: int = 2026,
+    v9: bool = True,
 ) -> Path:
     import vizdoom as vzd
 
     device = torch.device(device_str if (device_str == "cpu" or torch.cuda.is_available()) else "cpu")
     f1_wad = str(Path(vzd.__file__).resolve().parent / "freedoom1.wad")
+    is_v9 = bool(v9 and c_fov > 0)
 
     # 1. Collect multi-map training frames (DOOM1 train + Freedoom1 train) & strictly held-out val frames!
     train_spec: list[tuple[str, str, int]] = []
@@ -1283,7 +1402,7 @@ def train_dswgt007(
         for m in DOOM1_TRAIN_MAPS:
             train_spec.append((doom1_wad, m, frames_per_train_map))
     for m in ("e1m1", "e1m2", "e1m3", "e1m4"):
-        train_spec.append((f1_wad, m, max(300, frames_per_train_map // 2)))
+        train_spec.append((f1_wad, m, max(400, frames_per_train_map // 2)))
 
     val_spec: list[tuple[str, str, int]] = []
     if doom1_wad and Path(doom1_wad).exists():
@@ -1293,11 +1412,12 @@ def train_dswgt007(
         for m in ("e1m5", "e1m7"):
             val_spec.append((f1_wad, m, frames_per_val_map))
 
-    print(f"[DSWGT007] Collecting multi-map 2-tic triples on {device}...", flush=True)
+    tag_hdr = "DSWGT009" if is_v9 else ("DSWGT008" if c_fov > 0 else "DSWGT007")
+    print(f"[{tag_hdr}] Collecting multi-map 2-tic triples on {device}...", flush=True)
     tr_f0, tr_prev, tr_cur, tr_probes = _collect_multimap_frames_with_probe_gt(doom1_wad, train_spec, seed=seed)
     _va_f0, va_prev, va_cur, va_probes = _collect_multimap_frames_with_probe_gt(doom1_wad, val_spec, seed=seed + 777)
     n_tr, n_va = tr_cur.shape[0], va_cur.shape[0]
-    print(f"[DSWGT007] Collected {n_tr} train triples + {n_va} held-out val triples (E1M5/E1M7)", flush=True)
+    print(f"[{tag_hdr}] Collected {n_tr} train triples + {n_va} held-out val triples (E1M5/E1M7)", flush=True)
 
     tr_f0_t = torch.from_numpy(tr_f0).permute(0, 3, 1, 2).contiguous()      # uint8 [N, 3, 100, 160]
     tr_prev_t = torch.from_numpy(tr_prev).permute(0, 3, 1, 2).contiguous()
@@ -1306,6 +1426,15 @@ def train_dswgt007(
     va_cur_t = torch.from_numpy(va_cur).permute(0, 3, 1, 2).contiguous()
 
     bs = 128
+
+    def _photometric_jitter(x_wf: torch.Tensor, gen_j: torch.Generator) -> torch.Tensor:
+        """Independent mild photometric gain (±15%) & RGB tint (±8%) strictly inside v9 CLAPP updates."""
+        b = x_wf.shape[0]
+        gain = 0.85 + 0.30 * torch.rand((b, 1, 1, 1), generator=gen_j, device=x_wf.device)
+        tint = 0.92 + 0.16 * torch.rand((b, 3, 1, 1), generator=gen_j, device=x_wf.device)
+        y = (x_wf * gain * tint).clamp(0.0, 1.0)
+        y[:, :, 84:, :] = 0.0
+        return y
 
     def prep_pair(p_u8: torch.Tensor, c_u8: torch.Tensor):
         p = weber_fechner_adapt_160x100(p_u8.to(device).float().mul_(1.0 / 255.0))
@@ -1318,8 +1447,14 @@ def train_dswgt007(
         c = weber_fechner_adapt_160x100(c_u8.to(device).float().mul_(1.0 / 255.0))
         return a, p, c
 
-    # 2. Stage 1: Analytical Biological V1 & D1 + Homeostatic LIF Scaling
-    v1_w_np, v1_b_np = build_analytical_v1_weights(C1_V7)
+    def _make_dorsal_in(prev_wf: torch.Tensor, cur_wf: torch.Tensor) -> torch.Tensor:
+        diff = cur_wf - prev_wf
+        if is_v9:
+            mask_dorsal_weapon_diff_(diff)
+        return torch.cat([cur_wf, diff], dim=1)
+
+    # 2. Stage 1: Analytical Biological V1 & D1 + Homeostatic LIF Scaling (on CLEAN un-jittered frames!)
+    v1_w_np, v1_b_np = build_analytical_v1_weights(C1_V7, v9_geometry=is_v9)
     d1_w_np, d1_b_np = build_analytical_d1_weights(C1_V7)
     v1_w = torch.from_numpy(v1_w_np).to(device)
     v1_b = torch.from_numpy(v1_b_np).to(device)
@@ -1334,50 +1469,105 @@ def train_dswgt007(
     def d_in_batches():
         for i in range(0, min(n_tr, 4096), bs):
             p, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
-            yield torch.cat([c, c - p], dim=1)
+            yield _make_dorsal_in(p, c)
 
     v1_w, v1_b = _homeostatic_scale_conv(v1_w, v1_b, v_in_batches, stride=2, pad=1, bias_shift=0.02)
     d1_w, d1_b = _homeostatic_scale_conv(d1_w, d1_b, d_in_batches, stride=2, pad=1, bias_shift=0.02)
 
     # 3. Stage 2: Unsupervised SoftHebb + CLAPP for V2/MT (32->96) and IT/Parietal (96->160)
-    def v1_pair_batches():
+    #    v9 ROCm Calibration Lock: photometric/tint jitter applies STRICTLY inside CLAPP updates;
+    #    `_homeostatic_scale_conv` runs strictly on clean un-jittered frames!
+    same_neg_f = 0.50 if is_v9 else 0.0
+
+    def v1_clean_batches():
+        for i in range(0, min(n_tr, 4096), bs):
+            _, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
+            yield _lif_rate_norm_torch(F.conv2d(c, v1_w, v1_b, stride=2, padding=1))
+
+    def v1_pair_batches(jit_seed: int = 0):
+        gen_j = torch.Generator(device=device).manual_seed(seed + 1001 + jit_seed)
         for i in range(0, n_tr, bs):
             p, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
+            if is_v9:
+                p = _photometric_jitter(p, gen_j)
+                c = _photometric_jitter(c, gen_j)
             h_p = _lif_rate_norm_torch(F.conv2d(p, v1_w, v1_b, stride=2, padding=1))
             h_c = _lif_rate_norm_torch(F.conv2d(c, v1_w, v1_b, stride=2, padding=1))
             yield h_p, h_c
 
-    v2_w, v2_b = learn_softhebb_clapp_conv_layer("V2", v1_pair_batches, C1_V7, C2_V7, device, seed=seed + 10)
+    v2_w, v2_b = learn_softhebb_clapp_conv_layer(
+        "V2", lambda: v1_pair_batches(1), C1_V7, C2_V7, device, seed=seed + 10,
+        clean_batches_fn=v1_clean_batches, same_frame_neg_frac=same_neg_f,
+    )
+
+    def v2_clean_batches():
+        for h_c in v1_clean_batches():
+            yield _lif_rate_norm_torch(F.conv2d(h_c, v2_w, v2_b, stride=2, padding=1))
 
     def v2_pair_batches():
-        for h_p, h_c in v1_pair_batches():
+        for h_p, h_c in v1_pair_batches(2):
             z_p = _lif_rate_norm_torch(F.conv2d(h_p, v2_w, v2_b, stride=2, padding=1))
             z_c = _lif_rate_norm_torch(F.conv2d(h_c, v2_w, v2_b, stride=2, padding=1))
             yield z_p, z_c
 
-    it_w, it_b = learn_softhebb_clapp_conv_layer("IT", v2_pair_batches, C2_V7, C3_V7, device, seed=seed + 20)
+    it_w, it_b = learn_softhebb_clapp_conv_layer(
+        "IT", v2_pair_batches, C2_V7, C3_V7, device, seed=seed + 20,
+        clean_batches_fn=v2_clean_batches, same_frame_neg_frac=same_neg_f,
+    )
 
-    def d1_pair_batches():
+    def d1_clean_batches():
+        for i in range(0, min(n_tr, 4096), bs):
+            p, c = prep_pair(tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
+            dc = _make_dorsal_in(p, c)
+            yield _lif_rate_norm_torch(F.conv2d(dc, d1_w, d1_b, stride=2, padding=1))
+
+    def d1_pair_batches(jit_seed: int = 0):
+        gen_j = torch.Generator(device=device).manual_seed(seed + 2001 + jit_seed)
         for i in range(0, n_tr, bs):
             a, p, c = prep_triple(tr_f0_t[i : i + bs], tr_prev_t[i : i + bs], tr_cur_t[i : i + bs])
-            # Both previous and current dorsal frames carry genuine 1-tic `dRGB` motion signals!
-            dp = torch.cat([p, p - a], dim=1)
-            dc = torch.cat([c, c - p], dim=1)
+            if is_v9:
+                g_p = 0.85 + 0.30 * torch.rand((a.shape[0], 1, 1, 1), generator=gen_j, device=device)
+                t_p = 0.92 + 0.16 * torch.rand((a.shape[0], 3, 1, 1), generator=gen_j, device=device)
+                a_j = (a * g_p * t_p).clamp(0.0, 1.0)
+                p_j1 = (p * g_p * t_p).clamp(0.0, 1.0)
+                a_j[:, :, 84:, :] = 0.0
+                p_j1[:, :, 84:, :] = 0.0
+                g_c = 0.85 + 0.30 * torch.rand((a.shape[0], 1, 1, 1), generator=gen_j, device=device)
+                t_c = 0.92 + 0.16 * torch.rand((a.shape[0], 3, 1, 1), generator=gen_j, device=device)
+                p_j2 = (p * g_c * t_c).clamp(0.0, 1.0)
+                c_j = (c * g_c * t_c).clamp(0.0, 1.0)
+                p_j2[:, :, 84:, :] = 0.0
+                c_j[:, :, 84:, :] = 0.0
+                dp = _make_dorsal_in(a_j, p_j1)
+                dc = _make_dorsal_in(p_j2, c_j)
+            else:
+                dp = _make_dorsal_in(a, p)
+                dc = _make_dorsal_in(p, c)
             h_p = _lif_rate_norm_torch(F.conv2d(dp, d1_w, d1_b, stride=2, padding=1))
             h_c = _lif_rate_norm_torch(F.conv2d(dc, d1_w, d1_b, stride=2, padding=1))
             yield h_p, h_c
 
-    mt_w, mt_b = learn_softhebb_clapp_conv_layer("MT", d1_pair_batches, C1_V7, C2_V7, device, seed=seed + 30)
+    mt_w, mt_b = learn_softhebb_clapp_conv_layer(
+        "MT", lambda: d1_pair_batches(1), C1_V7, C2_V7, device, seed=seed + 30,
+        clean_batches_fn=d1_clean_batches, same_frame_neg_frac=same_neg_f,
+    )
+
+    def mt_clean_batches():
+        for h_c in d1_clean_batches():
+            yield _lif_rate_norm_torch(F.conv2d(h_c, mt_w, mt_b, stride=2, padding=1))
 
     def mt_pair_batches():
-        for h_p, h_c in d1_pair_batches():
+        for h_p, h_c in d1_pair_batches(2):
             z_p = _lif_rate_norm_torch(F.conv2d(h_p, mt_w, mt_b, stride=2, padding=1))
             z_c = _lif_rate_norm_torch(F.conv2d(h_c, mt_w, mt_b, stride=2, padding=1))
             yield z_p, z_c
 
-    par_w, par_b = learn_softhebb_clapp_conv_layer("Parietal", mt_pair_batches, C2_V7, C3_V7, device, seed=seed + 40)
+    par_w, par_b = learn_softhebb_clapp_conv_layer(
+        "Parietal", mt_pair_batches, C2_V7, C3_V7, device, seed=seed + 40,
+        clean_batches_fn=mt_clean_batches, same_frame_neg_frac=same_neg_f,
+    )
 
-    # 4. Extract raw 5x9x768 wide-field + 3x8x128 central macular fovea maps & optical flow
+    # 4. Extract raw 5x9 (768 or 960) wide-field + 3x8x320 central macular fovea maps & optical flow
     @torch.no_grad()
     def extract_raw_and_flow(
         prev_u8: torch.Tensor, cur_u8: torch.Tensor
@@ -1386,19 +1576,22 @@ def train_dswgt007(
         for i in range(0, cur_u8.shape[0], bs):
             p_raw = prev_u8[i : i + bs].to(device).float().mul_(1.0 / 255.0)
             c_raw = cur_u8[i : i + bs].to(device).float().mul_(1.0 / 255.0)
-            fl, fl_fov, _, _, _ = compute_flash_immune_flow_maps(p_raw, c_raw)
+            fl, fl_fov, _, _, _ = compute_flash_immune_flow_maps(p_raw, c_raw, v9_mode=is_v9)
             vp = weber_fechner_adapt_160x100(p_raw)
             vc = weber_fechner_adapt_160x100(c_raw)
-            xd = torch.cat([vc, vc - vp], dim=1)
+            xd = _make_dorsal_in(vp, vc)
             v1 = _lif_rate_norm_torch(F.conv2d(vc, v1_w, v1_b, stride=2, padding=1))
             h = _lif_rate_norm_torch(F.conv2d(v1, v2_w, v2_b, stride=2, padding=1))
             it = _lif_rate_norm_torch(F.conv2d(h, it_w, it_b, stride=2, padding=1))
             d1 = _lif_rate_norm_torch(F.conv2d(xd, d1_w, d1_b, stride=2, padding=1))
             d = _lif_rate_norm_torch(F.conv2d(d1, mt_w, mt_b, stride=2, padding=1))
             par = _lif_rate_norm_torch(F.conv2d(d, par_w, par_b, stride=2, padding=1))
-            raw_chunks.append(pool_multiscale_5x9(v1, d1, it, par).cpu())
+            if is_v9:
+                raw_chunks.append(pool_multiscale_5x9(v1, d1, it, par, h, d).cpu())
+            else:
+                raw_chunks.append(pool_multiscale_5x9(v1, d1, it, par).cpu())
             flow_chunks.append(fl.cpu())
-            fov_raw_chunks.append(pool_macular_fovea_3x8(v1, d1, h, d).cpu())
+            fov_raw_chunks.append(pool_macular_fovea_3x8(v1, d1, h, d, v9_mode=is_v9).cpu())
             fov_flow_chunks.append(fl_fov.cpu())
         return (
             torch.cat(raw_chunks, dim=0),
@@ -1407,7 +1600,7 @@ def train_dswgt007(
             torch.cat(fov_flow_chunks, dim=0),
         )
 
-    tag = "DSWGT008" if c_fov > 0 else "DSWGT007"
+    tag = tag_hdr
     print(f"[{tag}] Extracting 5x9 wide-field + 3x8 macular fovea maps & optical flow...", flush=True)
     tr_raw, tr_flow, tr_fov_raw, tr_fov_flow = extract_raw_and_flow(tr_prev_t, tr_cur_t)
     va_raw, va_flow, va_fov_raw, va_fov_flow = extract_raw_and_flow(va_prev_t, va_cur_t)
@@ -1419,7 +1612,7 @@ def train_dswgt007(
     fl_pain = float(va_flow[pain_mask].abs().mean().item()) if pain_mask.any() else fl_calm
     print(f"  [Flow Flash Immunity] calm_mean={fl_calm:.3f} | pain_mean={fl_pain:.3f}", flush=True)
 
-    # 5. Gate 1.2 Sweep over C_grid in {32, 48, 64} on UNSEEN held-out maps (E1M5 / E1M7)!
+    # 5. Gate 1.2 Sweep over C_grid on UNSEEN held-out maps (E1M5 / E1M7)!
     y_tr_wall = torch.from_numpy(tr_probes["wall_2d"]).to(device)
     y_va_wall = torch.from_numpy(va_probes["wall_2d"]).to(device)
     y_tr_en = torch.from_numpy(tr_probes["enemy_2d"]).to(device)
@@ -1433,9 +1626,12 @@ def train_dswgt007(
     best_score = -1e9
     best_bundle = None
     best_c_grid = c_grid_sweep[0]
+    wide_block_shares = [(0, 640, 0.40), (640, 768, 0.30), (768, 960, 0.30)] if is_v9 else None
 
     for c_grid in c_grid_sweep:
-        w_cell, b_cell = learn_softhebb_cell_dictionary(tr_raw, c_grid=c_grid, device=device, seed=seed + c_grid)
+        w_cell, b_cell = learn_softhebb_cell_dictionary(
+            tr_raw, c_grid=c_grid, device=device, seed=seed + c_grid, block_shares=wide_block_shares
+        )
         # Project train & val grids (`5 x 9 x (c_grid + 3)`)
         with torch.no_grad():
             tr_vis = F.relu(F.linear(tr_raw.to(device), w_cell, b_cell)).clamp(0.0, 2.0)
@@ -1508,8 +1704,10 @@ def train_dswgt007(
     b_fovea_best: Optional[torch.Tensor] = None
     if c_fov > 0:
         # Train strictly on central macular crops (`tr_fov_raw: [N, 3, 8, 128]`), 100% unsupervised!
+        fov_block_shares = [(0, 128, 0.50), (128, 320, 0.50)] if is_v9 else None
         w_fovea_best, b_fovea_best = learn_softhebb_cell_dictionary(
-            tr_fov_raw, c_grid=c_fov, device=device, seed=seed + 500 + c_fov, epochs=28, zca_eps=0.18
+            tr_fov_raw, c_grid=c_fov, device=device, seed=seed + 500 + c_fov, epochs=28, zca_eps=0.18,
+            block_shares=fov_block_shares,
         )
         # Gate 4.2 Unseen `E1M5/E1M7` Central Enemy Bearing (`+-10 deg`) Diagnostic Probe!
         # Combine passive-walk central frames with dedicated strictly-offline pan-sweep diagnostic frames
@@ -1617,6 +1815,7 @@ def train_dswgt007(
         w_fovea=w_fovea_best,
         b_fovea=b_fovea_best,
         device=device,
+        is_v9=is_v9,
     )
     vc_model.save(output_path)
 
@@ -1637,13 +1836,14 @@ def train_dswgt007(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Zero-Backprop 2-D Visual Cortex (DSWGT007 / DSWGT008)")
+    parser = argparse.ArgumentParser(description="Train Zero-Backprop 2-D Visual Cortex (DSWGT007 / DSWGT008 / DSWGT009)")
     parser.add_argument("--wad", type=str, default=None, help="Path to DOOM1.WAD")
-    parser.add_argument("--output", type=Path, default=Path("outputs/dswgt008_multimap.dsweights"))
-    parser.add_argument("--frames-per-map", type=int, default=800)
+    parser.add_argument("--output", type=Path, default=Path("outputs/dswgt009_multimap.dsweights"))
+    parser.add_argument("--frames-per-map", type=int, default=1600)
     parser.add_argument("--val-frames-per-map", type=int, default=800)
     parser.add_argument("--c-grid-sweep", type=int, nargs="+", default=[48])
-    parser.add_argument("--c-fov", type=int, default=DEFAULT_C_FOV, help="Macular fovea channels (24 -> DSWGT008; 0 -> DSWGT007)")
+    parser.add_argument("--c-fov", type=int, default=DEFAULT_C_FOV, help="Macular fovea channels (24 -> DSWGT008/009; 0 -> DSWGT007)")
+    parser.add_argument("--v8-compat", action="store_true", help="Train legacy DSWGT008 instead of v5 DSWGT009")
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args()
@@ -1657,6 +1857,7 @@ def main() -> None:
         frames_per_val_map=args.val_frames_per_map,
         device_str=args.device,
         seed=args.seed,
+        v9=not args.v8_compat,
     )
 
 

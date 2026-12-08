@@ -11,9 +11,9 @@
 
 use crate::config::ScaleConfig;
 use crate::vision_v7_math::{
-    compute_flash_immune_flow_all, downsample_to_retina_160x100, extract_stbar_key_patches,
-    weber_fechner_adapt_160x100, Dswgt007Bundle, C1_V7, C3_V7, FLOW_CHANNELS, FOV_A, FOV_E,
-    GRID_A, GRID_E, RETINA_H, RETINA_W, VSP_DIM_V7,
+    compute_flash_immune_flow_all_v, downsample_to_retina_160x100, extract_stbar_key_patches,
+    mask_dorsal_weapon_diff, weber_fechner_adapt_160x100, Dswgt007Bundle, C1_V7, C3_V7,
+    FLOW_CHANNELS, FOV_A, FOV_E, GRID_A, GRID_E, RETINA_H, RETINA_W, VSP_DIM_V7,
 };
 use nef_core::{ComputeBackend, ConvLayerSpec, ConvMutableState, DeterministicRng, NefError, Result};
 use std::path::Path;
@@ -278,8 +278,9 @@ impl<B: ComputeBackend> VisualCortex<B> {
         }
 
         // 3. Exact 1-tic flash-immune optical flow + smoothed looming divergence (wide + macular fovea)
+        let is_v9 = self.dswgt007.as_ref().map(|b| b.is_v9()).unwrap_or(false);
         let (flow_grid, fovea_flow, g_fx, g_div) =
-            compute_flash_immune_flow_all(&self.prev_rgb160, &self.cur_rgb160);
+            compute_flash_immune_flow_all_v(&self.prev_rgb160, &self.cur_rgb160, is_v9);
         self.last_flow_grid = flow_grid;
         self.last_fovea_flow = fovea_flow;
         self.last_global_flow_x = g_fx;
@@ -293,6 +294,9 @@ impl<B: ComputeBackend> VisualCortex<B> {
         self.dorsal_host[0..CH3].copy_from_slice(&self.cur_chw);
         for i in 0..CH3 {
             self.dorsal_host[CH3 + i] = self.cur_chw[i] - self.prev_chw[i];
+        }
+        if is_v9 {
+            mask_dorsal_weapon_diff(&mut self.dorsal_host[CH3..]);
         }
 
         // Advance 1-tic frame buffer for the next 35 Hz tic
@@ -331,7 +335,7 @@ impl<B: ComputeBackend> VisualCortex<B> {
         backend.download_vec(&self.par_out, &mut self.par_host)?;
 
         if let Some(ref bundle) = self.dswgt007 {
-            if bundle.has_fovea() {
+            if bundle.has_fovea() || bundle.is_v9() {
                 backend.download_vec(&self.v2_out, &mut self.v2_host)?;
                 backend.download_vec(&self.mt_out, &mut self.mt_host)?;
             }

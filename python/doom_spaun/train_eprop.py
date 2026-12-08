@@ -56,22 +56,27 @@ def _build_lmu_input(
     hipp_cues: torch.Tensor,
     ego_t: torch.Tensor,
     r_nov: torch.Tensor,
+    ammo_spent: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Clean 8-channel 3-timescale LMU input (`v4`: zero autoregressive attack/turn leakage!):
+    """Clean 8-channel 3-timescale LMU input (`v5` Anti-Latch: zero autoregressive attack/turn leakage!):
       Fast (0.5s):  `[0: global_flow_x, 1: global_flow_div, 2: lift_gated_fwd_stall]`
-      Med  (3.0s):  `[3: efference_use, 4: pain_delta, 5: novelty_rate]`
+      Med  (6s/3s): `[3: ammo_spent (6.0s), 4: pain_delta (3.0s), 5: novelty_rate (3.0s)]`
       Slow (30.0s): `[6: efference_use_slow, 7: key_chroma_sum]`
     """
     pain = (-ego_t[:, 6]).clamp(0.0, 2.0)
     kp = ego_t[:, 21:30].reshape(-1, 3, 3)
     key_chroma_sum = torch.linalg.vector_norm(kp, dim=2).sum(dim=1).clamp(0.0, 2.0)
     use_pulse = prev_act[:, 4]
+    if ammo_spent is None:
+        ammo_spent_t = torch.zeros_like(r_nov)
+    else:
+        ammo_spent_t = ammo_spent.clamp(0.0, 2.0)
     return torch.stack(
         [
             g_fx,
             g_div,
             hipp_cues[:, 13],  # lift-gated proprioceptive forward stall (`|dz| < 0.5 u/tic`)
-            use_pulse,
+            ammo_spent_t,      # linear ammo expenditure rate (`6.0s` anti-latch window!)
             pain,
             r_nov,
             use_pulse,
@@ -89,12 +94,13 @@ def _assemble_policy_obs(
     prev_act: torch.Tensor,
     prev_rew: torch.Tensor,
 ) -> torch.Tensor:
-    """Assemble exact `[B, D_in]` policy observation vector (`5x9x(C_grid+3) + 48 + 14 + 30 + 6 + 1`).
-    Pillar A: zero-masks autoregressive & post-kill shortcuts (`ego[0:3]`, `ego[8:10]`, `prev_act(6)`, `prev_rew(1)`)
-    while preserving `ego[3]` (lift dz), interoception, weapon one-hot, STBAR keys, and `d_in` schema."""
+    """Assemble exact `[B, D_in]` policy observation vector (`vis + 48 + 50 + 30 + 6 + 1 = 3,078`).
+    Pillar A: zero-masks autoregressive & post-kill shortcuts (`ego[0:3]`, `ego[8:10]`, `prev_act(6)`, `prev_rew(1)`).
+    v5: applies `sqrt()` ammo compression strictly on `ego_masked[:, 10:14]` (keeping `ego_t` 100% linear!)."""
     ego_masked = ego_t.clone()
     ego_masked[:, 0:3] = 0.0
     ego_masked[:, 8:10] = 0.0
+    ego_masked[:, 10:14] = torch.sqrt(ego_masked[:, 10:14].clamp(min=0.0))
     z_act = torch.zeros_like(prev_act)
     z_rew = torch.zeros((ego_t.shape[0], 1), device=ego_t.device, dtype=ego_t.dtype)
     return torch.cat([grid_flat, lmu_feat, hipp_cues, ego_masked, z_act, z_rew], dim=1)
@@ -246,6 +252,7 @@ def evaluate_policy(
             sub_t = torch.from_numpy(obs_subtic).to(device)
             ego_t = torch.from_numpy(obs_ego).to(device)
             r_intero_t = torch.from_numpy(intero.step(obs_ego, reset_np)).to(device)
+            ammo_spent_t = torch.from_numpy(intero.last_ammo_spent).to(device)
             grid, it_vsp, g_fx, g_div = vc.forward_pair_uint8(rgb_t)
 
             dmg_t = (-ego_t[:, 6]).clamp(0.0, 2.0) * cont_f
@@ -258,7 +265,7 @@ def evaluate_policy(
             )
             prev_act = torch.where(reset_t.unsqueeze(1), torch.zeros_like(prev_act), prev_act)
             prev_rew = torch.where(reset_t, torch.zeros_like(r_intero_t), r_intero_t)
-            u_lmu = _build_lmu_input(g_fx, g_div, prev_act, cues_t, ego_t, r_nov_t * cont_f)
+            u_lmu = _build_lmu_input(g_fx, g_div, prev_act, cues_t, ego_t, r_nov_t * cont_f, ammo_spent_t)
             lmu_feat = lmu.step(u_lmu)
             x_obs = _assemble_policy_obs(grid, lmu_feat, cues_t, ego_t, prev_act, prev_rew)
             act_t, _, _ = pol.forward_step(x_obs, deterministic=deterministic, update_traces=False, rng=rng)
@@ -558,6 +565,7 @@ def train_eprop(args: argparse.Namespace) -> None:
             ego_t = torch.from_numpy(obs_ego).to(device)
             rew_ext_t = torch.from_numpy(rew_ext_np).to(device)
             r_intero_t = torch.from_numpy(intero.step(obs_ego, reset_np)).to(device)
+            ammo_spent_t = torch.from_numpy(intero.last_ammo_spent).to(device)
             grid_nxt, it_vsp_nxt, g_fx_nxt, g_div_nxt = vc.forward_pair_uint8(rgb_t)
 
             # 3. Advance zero-GPS HexSSP Hippocampus (`v4`: non-inverted 5-topology wavefront + M_unresolved_door!)
@@ -604,7 +612,7 @@ def train_eprop(args: argparse.Namespace) -> None:
             # 5. Advance 8-ch ZOH Spiking LMU & assemble `x_{t+1}` using pure zero-GPS `r_intero` (`R3-2`)
             prev_act_for_obs = torch.where(reset_t.unsqueeze(1), torch.zeros_like(prev_act), prev_act)
             prev_rew_for_obs = torch.where(reset_t, torch.zeros_like(r_intero_t), r_intero_t)
-            u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act_for_obs, cues_nxt, ego_t, r_nov_raw * cont_f)
+            u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act_for_obs, cues_nxt, ego_t, r_nov_raw * cont_f, ammo_spent_t)
             lmu_nxt = lmu.step(u_lmu_nxt)
             x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act_for_obs, prev_rew_for_obs)
             if step_i <= obs_calib_steps:

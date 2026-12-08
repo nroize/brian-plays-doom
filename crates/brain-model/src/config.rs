@@ -132,7 +132,7 @@ impl ScaleConfig {
             conv_pop3: 1,
             ssp_dim: 512,
             ssp_length_scale: 60.0,
-            ssp_coarse_length_scale: 220.0,
+            ssp_coarse_length_scale: 160.0,
             hipp_ssp_groups: 1,
             hipp_ssp_neurons_per_ens: 24,
             place_groups_per_scale: 32,
@@ -170,7 +170,7 @@ impl ScaleConfig {
             conv_pop3: 2,
             ssp_dim: 512,
             ssp_length_scale: 60.0,
-            ssp_coarse_length_scale: 220.0,
+            ssp_coarse_length_scale: 160.0,
             hipp_ssp_groups: 1,
             hipp_ssp_neurons_per_ens: 80,
             place_groups_per_scale: 300,
@@ -208,7 +208,7 @@ impl ScaleConfig {
             conv_pop3: 12,
             ssp_dim: 4096,
             ssp_length_scale: 60.0,
-            ssp_coarse_length_scale: 220.0,
+            ssp_coarse_length_scale: 160.0,
             hipp_ssp_groups: 4,
             hipp_ssp_neurons_per_ens: 96,
             place_groups_per_scale: 10_000,
@@ -246,7 +246,7 @@ impl ScaleConfig {
             conv_pop3: 44,  // 20*13*160*44  =  1.830M per stream (total VC = 87.629M, canonical DSWGT007!)
             ssp_dim: 65_536,
             ssp_length_scale: 60.0,
-            ssp_coarse_length_scale: 220.0,
+            ssp_coarse_length_scale: 160.0,
             hipp_ssp_groups: 8, // 8 slabs * 65536 * 8 * 100 = 419.43M
             hipp_ssp_neurons_per_ens: 100,
             place_groups_per_scale: 250_000, // 4 scales * 250k * 100 = 100.0M (2D Voja+PES)

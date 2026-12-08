@@ -1,8 +1,8 @@
 //! Clean 8-Channel 3-Timescale Spiking Legendre Memory Unit (`lmu.rs`).
 //!
-//! Zero semantic dependencies & zero autoregressive action leakage (`v4`):
+//! Zero semantic dependencies & zero autoregressive action leakage (`v5` Anti-Latch):
 //!   Fast (`0.50 s`): `[0: global_flow_x, 1: global_flow_div, 2: lift_gated_fwd_stall]`
-//!   Med  (`3.00 s`): `[3: efference_use, 4: pain_delta, 5: novelty_rate]`
+//!   Med  (`6s/3s`):  `[3: ammo_spent (6.0s), 4: pain_delta (3.0s), 5: novelty_rate (3.0s)]`
 //!   Slow (`30.0 s`): `[6: efference_use_slow, 7: key_chroma_sum]`
 //!
 //! Combines exact `CleanLmu8` ZOH Legendre state (matching `python/doom_spaun/eprop_policy.py`
@@ -87,9 +87,9 @@ impl<B: ComputeBackend> SpikingLmu<B> {
         LmuReadout {
             flow_x_mem: self.clean.state[0][0],
             flow_div_mem: self.clean.state[1][0],
-            use_mem: self.clean.state[3][0],
+            use_mem: self.clean.state[6][0],
             stall_mem: self.clean.state[2][0],
-            turn_mem: self.clean.state[7][0],
+            turn_mem: self.clean.state[3][0],
             pain_mem: self.clean.state[4][0],
         }
     }

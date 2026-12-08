@@ -218,9 +218,11 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     assert max_val_err < 1e-5, f"DSEPR001 critic parity drift: {max_val_err}"
     assert max_zf_err < 1e-5, f"DSEPR001 z_filt parity drift: {max_zf_err}"
 
-    # 4. Zero-GPS HexSSP Hippocampus Gate F0b: 500-step Python-vs-Rust `< 1e-5` parity + 5 topologies!
+    # 4. Zero-GPS HexSSP v5 Hippocampus (`D=2048`, `HIPP_DIM=50`): 120-step Python-vs-Rust `< 1e-5` parity + topologies!
+    from doom_spaun.batched_hipp import DEFAULT_SSP_DIM, HIPP_DIM
+
     seed_h = 2026
-    py_hipp = BatchedHexSSPHippocampus(batch_size=1, device="cpu", ssp_dim=512, vsp_dim=128, seed=seed_h)
+    py_hipp = BatchedHexSSPHippocampus(batch_size=1, device="cpu", ssp_dim=DEFAULT_SSP_DIM, vsp_dim=128, seed=seed_h)
     py_hipp.reset_mask()
     n_h = 120
     subtics = rng.uniform(-3.0, 9.0, size=(n_h, 4, 4)).astype(np.float32)
@@ -239,6 +241,7 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
             torch.tensor([float(cmd_uses[i])]),
             torch.tensor([float(dmgs[i])]),
         )
+        assert c_t.shape == (1, HIPP_DIM)
         py_h_out.append((c_t[0].clone().numpy(), float(rn_t[0].item())))
 
     rs_h_out = rs.parity_hex_ssp_steps(
@@ -248,27 +251,29 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
         cmd_fwds.tolist(),
         cmd_uses.tolist(),
         dmgs.tolist(),
+        DEFAULT_SSP_DIM,
     )
     hipp_err_12 = max(
         max(float(np.max(np.abs(pc - np.array(rc, dtype=np.float32)))), abs(pr - float(rr)))
         for (pc, pr), (rc, rr) in zip(py_h_out[:12], rs_h_out[:12])
     )
-    assert hipp_err_12 < 1e-5, f"HexSSP Hippocampus 12-step parity drift: {hipp_err_12}"
-    # Over 120 steps (480 sub-tics), verify all scalar & mag-weighted vector cues stay < 1e-5!
-    scalar_idx = [0, 1, 4, 7, 8, 9, 10, 11, 12, 13]
+    assert hipp_err_12 < 1e-5, f"HexSSP v5 Hippocampus 12-step parity drift: {hipp_err_12}"
+    # Over 120 steps (480 sub-tics), verify all scalars, open-passage & unvisited rings match < 1e-5,
+    # and mag-weighted vector & polar-ring cues stay < 2e-5!
+    exact_idx = [0, 1, 4, 7, 8, 9, 10, 11, 12, 13] + list(range(34, 50))
     for (pc, pr), (rc_l, rr) in zip(py_h_out, rs_h_out):
         rc = np.array(rc_l, dtype=np.float32)
-        assert float(np.max(np.abs(pc[scalar_idx] - rc[scalar_idx]))) < 1e-5
+        assert len(rc) == HIPP_DIM
+        assert float(np.max(np.abs(pc[exact_idx] - rc[exact_idx]))) < 1e-5
         assert abs(pr - float(rr)) < 1e-5
-        # Direction vectors weighted by magnitude (`mag * dir`) match to < 2e-5 over 480 f32 VCO sub-tics
-        # (11x softmax inverse-temperature gain on ~1e-6 cumulative BLAS/libm f32 rounding)!
         assert abs(float(pc[4] * pc[2] - rc[4] * rc[2])) < 2e-5
         assert abs(float(pc[4] * pc[3] - rc[4] * rc[3])) < 2e-5
         assert abs(float(pc[7] * pc[5] - rc[7] * rc[5])) < 2e-5
         assert abs(float(pc[7] * pc[6] - rc[7] * rc[6])) < 2e-5
+        assert float(np.max(np.abs(pc[18:34] - rc[18:34]))) < 3e-5
 
-    # 4b. Gate F0b 5-Topology Unit Verification on Python BatchedHexSSPHippocampus
-    h_topo = BatchedHexSSPHippocampus(batch_size=1, device="cpu", ssp_dim=512, vsp_dim=128, seed=2026)
+    # 4b. Gate F0b + v5 2-Scale Topology Unit Verification on Python BatchedHexSSPHippocampus
+    h_topo = BatchedHexSSPHippocampus(batch_size=1, device="cpu", ssp_dim=DEFAULT_SSP_DIM, vsp_dim=128, seed=2026)
     vsp0 = torch.full((1, 128), 0.1)
     z0 = torch.zeros(1)
     o1 = torch.ones(1)
@@ -347,7 +352,20 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
         c_t5, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
     assert float(c_t5[0, 4].item()) < 1e-4, f"F0b T5 failed to release gate in fresh open hall: fr_mag={c_t5[0,4].item():.4f}"
 
-    # 5. DSWGT007 / DSWGT008 Visual Cortex analytical parity (< 1e-5 on synthetic DSWGT008 + real weights)
+    # T6 (v5): Long-range 2,000u post-key return (beyond ±1,280u fine window!) -> coarse `sal_c` guides back cleanly!
+    h_topo.reset_mask()
+    for _ in range(3):
+        h_topo.step(stall_s, vsp0, o1, o1, z0)  # stamp locked door at origin
+    for _ in range(62):  # 62 * 32u = 1,984u straight East (> 1,280u fine horizon!)
+        c_t6, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
+    assert float(c_t6[0, 5].item()) < -0.85 and float(c_t6[0, 7].item()) > 0.25, (
+        f"v5 T6 long-range >1,500u door return failed: sal_cos={c_t6[0,5].item():.3f}, sal_mag={c_t6[0,7].item():.3f}"
+    )
+    assert float(c_t6[0, 26 + 4].item()) > 0.25, (
+        f"v5 T6 180-deg back door polar ring inactive: ring_sal[4]={c_t6[0,30].item():.3f}"
+    )
+
+    # 5. DSWGT007 / DSWGT008 / DSWGT009 Visual Cortex analytical parity (< 1e-5)
     from doom_spaun.vision_v7_train import (
         C1_V7,
         C2_V7,
@@ -356,6 +374,7 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
         GRID_A,
         GRID_E,
         RAW_CELL_DIM_V7,
+        RAW_CELL_DIM_V9,
         RAW_FOVEA_DIM_V8,
         VSP_DIM_V7,
         VisualCortexV7,
@@ -402,14 +421,36 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     assert abs(float(py_fx8[0].item()) - float(rs_fx8)) < 1e-5
     assert abs(float(py_div8[0].item()) - float(rs_div8)) < 1e-5
 
+    # 5a-v9. Synthetic DSWGT009 (wide V2/MT 960-dim + shifted fovea + dorsal weapon diff mask) < 1e-5 Rust parity
+    w_cell_9 = torch.from_numpy(rng.normal(0.0, 0.05, size=(c_grid_syn, RAW_CELL_DIM_V9)).astype(np.float32))
+    vc_syn9 = VisualCortexV7(
+        convs_syn, w_cell_9, b_cell_s, w_vsp_s, w_fovea=w_fov_s, b_fovea=b_fov_s, is_v9=True, device="cpu"
+    )
+    syn_v9_path = tmp_path / "syn_v9.dsweights"
+    vc_syn9.save(syn_v9_path)
+    assert syn_v9_path.read_bytes()[:8] == b"DSWGT009"
+    py_g9, py_v9, py_fx9, py_div9 = vc_syn9.forward_pair_uint8(pair_t)
+    rs_g9, rs_v9, rs_fx9, rs_div9 = rs.parity_dswgt007_pair(str(syn_v9_path), f1.tobytes(), f2.tobytes())
+    assert len(rs_g9) == vc_syn9.grid_flat_dim == GRID_E * GRID_A * (c_grid_syn + 3) + 3 * 8 * (c_fov_syn + 3)
+    g9_err = float(np.max(np.abs(py_g9[0].numpy() - np.array(rs_g9, dtype=np.float32))))
+    v9_err = float(np.max(np.abs(py_v9[0].numpy() - np.array(rs_v9, dtype=np.float32))))
+    assert g9_err < 1e-5, f"DSWGT009 synthetic grid+fovea parity drift: {g9_err}"
+    assert v9_err < 1e-5, f"DSWGT009 synthetic IT_VSP parity drift: {v9_err}"
+    assert abs(float(py_fx9[0].item()) - float(rs_fx9)) < 1e-5
+    assert abs(float(py_div9[0].item()) - float(rs_div9)) < 1e-5
+
     # Verify strict R3-5 d_in mismatch rejection in Rust DoomSpaunBrain
     brain_chk = rs.DoomSpaunBrain(scale="tiny", backend="cpu")
     brain_chk.load_vision_weights(str(syn_v8_path))
     with pytest.raises(RuntimeError):
         brain_chk.load_eprop_weights(str(dsepr_file))
 
-    # 5b. Real trained DSWGT008 / DSWGT007 weights parity if present locally
-    for dswgt_path in (Path("outputs/dswgt008_multimap.dsweights"), Path("outputs/dswgt007_multimap.dsweights")):
+    # 5b. Real trained DSWGT009 / DSWGT008 / DSWGT007 weights parity if present locally
+    for dswgt_path in (
+        Path("outputs/dswgt009_multimap.dsweights"),
+        Path("outputs/dswgt008_multimap.dsweights"),
+        Path("outputs/dswgt007_multimap.dsweights"),
+    ):
         if dswgt_path.exists():
             vc = VisualCortexV7.load(dswgt_path, device="cpu")
             py_grid, py_vsp, py_fx, py_div = vc.forward_pair_uint8(pair_t)
@@ -444,6 +485,56 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
     ri_err = max(abs(a - float(b)) for a, b in zip(py_ri, rs_ri))
     assert ri_err < 1e-6, f"r_intero Python vs Rust parity drift: {ri_err}"
     assert py_ri[0] == 0.0 and abs(py_ri[4] - 3.0) < 1e-5 and abs(py_ri[5] - 0.0) < 1e-5
+
+    # 7. v5 Gate F4a-3: Uniform 0.985 leaky I&F (0 spurious W2->W1 wraps @ p=0.00434 over 5,000 steps;
+    #    p_use=0.035 fires in < 40 steps!) + InteroValenceTracker linear `last_ammo_spent` + 6.0s LMU ramp
+    from doom_spaun.eprop_policy import IF_ACCUM_LEAK
+
+    assert abs(IF_ACCUM_LEAK - 0.985) < 1e-6
+    pol_if = EpropActorCritic(EpropConfig(d_in=16, n_lif=8, n_alif=8, seed=11), batch_size=1, device="cpu")
+    pol_if.w_actor_disc.zero_()
+    # Head 0 (ATK): p=0.50; Head 1 (USE): p=0.035; Head 2 (WPN): p=0.00434
+    p_test = np.array([0.50, 0.035, 0.00434], dtype=np.float32)
+    pol_if.b_actor_disc.copy_(torch.from_numpy(np.log(p_test / (1.0 - p_test))))
+    pol_if.reset_mask()
+    x_z = torch.zeros((1, 16))
+    first_use_step = None
+    wpn_fires = 0
+    for s in range(1, 5001):
+        a_if, _, _ = pol_if.forward_step(x_z, deterministic=True, update_traces=False)
+        if a_if[0, 4].item() > 0.5 and first_use_step is None:
+            first_use_step = s
+        if a_if[0, 5].item() > 0.5:
+            wpn_fires += 1
+    assert wpn_fires == 0, f"0.985 leaky I&F leaked spurious W2->W1 wraps at p=0.00434: {wpn_fires}"
+    assert first_use_step is not None and first_use_step < 40, (
+        f"0.985 leaky I&F blocked p_use=0.035 door: first_use_step={first_use_step}"
+    )
+
+    # Verify linear `last_ammo_spent` & monotonic 6.0s LMU ch3 ramp on stationary pistol shots
+    tr_a = InteroValenceTracker(batch_size=1)
+    e0 = np.zeros((1, 30), dtype=np.float32)
+    e0[0, 10] = 50.0 / 200.0
+    tr_a.reset_from_ego(e0)
+    assert tr_a.last_ammo_spent[0] == 0.0
+    lmu_a = BatchedSpikingLmu(batch_size=1, device="cpu")
+    lmu_a.reset_mask()
+    m3_vals = []
+    for shot in range(1, 25):
+        e_cur = np.zeros((1, 30), dtype=np.float32)
+        e_cur[0, 10] = max(0.0, (50.0 - float(shot)) / 200.0)
+        tr_a.step(e_cur, np.array([False]))
+        assert abs(float(tr_a.last_ammo_spent[0]) - 0.35) < 1e-4
+        u = torch.zeros((1, 8))
+        u[0, 3] = float(tr_a.last_ammo_spent[0])
+        feat = lmu_a.step(u)
+        m3_vals.append(float(feat[0, 18].item()))  # ch3 order-0 Legendre window mean!
+    assert m3_vals[-1] > m3_vals[5] > m3_vals[0] > 0.0, f"6.0s LMU ch3 failed monotonic ramp: {m3_vals[:6]}..{m3_vals[-1]}"
+    # Reset clears `last_ammo_spent` to 0 even if new episode spawns with less ammo!
+    e_rst = np.zeros((1, 30), dtype=np.float32)
+    e_rst[0, 10] = 0.0
+    tr_a.step(e_rst, np.array([True]))
+    assert tr_a.last_ammo_spent[0] == 0.0
 
 
 def test_phase4_v31_warmstart_traces_critic_pfloor_and_heading_corr(tmp_path: Path):

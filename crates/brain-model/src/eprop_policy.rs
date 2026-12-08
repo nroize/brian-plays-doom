@@ -21,7 +21,8 @@ pub const CLEAN_LMU_CHANNELS: usize = 8;
 pub const CLEAN_LMU_ORDER: usize = 6;
 pub const CLEAN_LMU_DIM: usize = CLEAN_LMU_CHANNELS * CLEAN_LMU_ORDER; // 48
 pub const CLEAN_LMU_THETAS: [f32; CLEAN_LMU_CHANNELS] =
-    [0.50, 0.50, 0.50, 3.00, 3.00, 3.00, 30.00, 30.00];
+    [0.50, 0.50, 0.50, 6.00, 3.00, 3.00, 30.00, 30.00];
+pub const IF_ACCUM_LEAK: f32 = 0.985;
 
 pub const N_CONT_ACTIONS: usize = 3;
 pub const N_DISC_ACTIONS: usize = 3;
@@ -653,7 +654,7 @@ impl EpropPolicy {
                 a_cont[a] = mu[a].tanh();
             }
             for a in 0..N_DISC_ACTIONS {
-                self.if_accum[a] += probs[a];
+                self.if_accum[a] = IF_ACCUM_LEAK * self.if_accum[a] + probs[a];
                 if self.if_accum[a] >= 1.0 {
                     a_disc[a] = true;
                     self.if_accum[a] -= 1.0;

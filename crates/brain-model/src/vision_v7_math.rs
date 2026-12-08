@@ -14,6 +14,7 @@ use std::path::Path;
 
 pub const VISION_WEIGHTS_MAGIC_V7: &[u8; 8] = b"DSWGT007";
 pub const VISION_WEIGHTS_MAGIC_V8: &[u8; 8] = b"DSWGT008";
+pub const VISION_WEIGHTS_MAGIC_V9: &[u8; 8] = b"DSWGT009";
 
 pub const RETINA_W: usize = 160;
 pub const RETINA_H: usize = 100;
@@ -25,14 +26,29 @@ pub const GRID_A: usize = 9;
 pub const FLOW_CHANNELS: usize = 3;
 pub const VSP_DIM_V7: usize = 128;
 pub const RAW_CELL_DIM_V7: usize = 4 * (C3_V7 + C1_V7); // 768
+pub const RAW_CELL_DIM_V9: usize = RAW_CELL_DIM_V7 + 2 * C2_V7; // 960 (+V2_mean 96 + MT_mean 96)
 
-// Phase 4.2 High-Acuity Central Macular Fovea (`DSWGT008`) on 50x80 V1/D1 + 25x40 V2/MT & 42x80 flow (`2.51 deg/bin`)
+// Phase 4.2 High-Acuity Central Macular Fovea (`DSWGT008` / `DSWGT009`) on 50x80 V1/D1 + 25x40 V2/MT & 42x80 flow (`2.51 deg/bin`)
 pub const FOV_E: usize = 3;
 pub const FOV_A: usize = 8;
 pub const DEFAULT_C_FOV: usize = 24;
 pub const RAW_FOVEA_DIM_V8: usize = 4 * C1_V7 + 2 * C2_V7; // 320: [V1_mean(32), V1_max(32), D1_mean(32), D1_max(32), V2_mean(96), MT_mean(96)]
 pub const FOVEA_ELEV_BANDS_42: [(usize, usize); FOV_E] = [(12, 18), (18, 24), (24, 30)];
 pub const FOVEA_ELEV_BANDS_V2_25: [(usize, usize); FOV_E] = [(6, 9), (9, 12), (12, 15)];
+// v5 (`DSWGT009`) Upward-Shifted Macular Fovea (`y_100 in [16..52)`, exact 2:1 `V2_25`)
+pub const FOVEA_ELEV_BANDS_42_V9: [(usize, usize); FOV_E] = [(8, 14), (14, 20), (20, 26)];
+pub const FOVEA_ELEV_BANDS_V2_25_V9: [(usize, usize); FOV_E] = [(4, 7), (7, 10), (10, 13)];
+// v5 (`DSWGT009`) Melee-Safe Temporal-ONLY Lower-Weapon Motion Mask (`vc - vp` & flow `it` ONLY; static RGB 100% unmasked!)
+pub const WEAPON_MASK_Y0_100: usize = 56;
+pub const WEAPON_MASK_Y1_100: usize = 84;
+pub const WEAPON_MASK_X0_160: usize = 58;
+pub const WEAPON_MASK_X1_160: usize = 104;
+pub const WEAPON_MASK_Y0_42: usize = 28;
+pub const WEAPON_MASK_Y1_42: usize = 42;
+pub const WEAPON_MASK_X0_80: usize = 29;
+pub const WEAPON_MASK_X1_80: usize = 52;
+// Exact integer 25x40 wide-field V2/MT elevation bands (`DSWGT009` 5x9 multi-scale pooling)
+pub const ELEV_BANDS_V2_5: [(usize, usize); GRID_E] = [(0, 4), (4, 8), (8, 13), (13, 17), (17, 21)];
 pub const FOVEA_X0_80: usize = 32;
 pub const FOVEA_BIN_W_80: usize = 2;
 pub const FOVEA_X0_40: usize = 16;
@@ -211,12 +227,41 @@ fn avg_pool_5x5_zero(src: &[f32], h: usize, w: usize, dst: &mut [f32]) {
     }
 }
 
+/// Melee-safe temporal-ONLY lower-weapon motion mask on CHW `f32` diff slice (`3 * 100 * 160`, `vc - vp`).
+/// Leaves static Ventral `RGB` (`vc`) 100% unmasked!
+pub fn mask_dorsal_weapon_diff(diff_chw: &mut [f32]) {
+    const HW: usize = RETINA_H * RETINA_W;
+    debug_assert_eq!(diff_chw.len(), 3 * HW);
+    for c in 0..3 {
+        let base = c * HW;
+        for y in WEAPON_MASK_Y0_100..WEAPON_MASK_Y1_100 {
+            let row = base + y * RETINA_W;
+            diff_chw[row + WEAPON_MASK_X0_160..row + WEAPON_MASK_X1_160].fill(0.0);
+        }
+    }
+}
+
 /// Exact Rust twin of `compute_flash_immune_flow_maps` (`python/doom_spaun/vision_v7_train.py`).
 /// Takes raw (unadapted!) 1-tic `160x100x3` `u8` frames `(prev_rgb160, cur_rgb160)` and returns:
 ///   `(flow_grid [5 * 9 * 3], fovea_flow [3 * 8 * 3], global_flow_x, global_flow_div)`.
 pub fn compute_flash_immune_flow_all(
     prev_rgb160: &[u8],
     cur_rgb160: &[u8],
+) -> (
+    [f32; GRID_E * GRID_A * FLOW_CHANNELS],
+    [f32; FOV_E * FOV_A * FLOW_CHANNELS],
+    f32,
+    f32,
+) {
+    compute_flash_immune_flow_all_v(prev_rgb160, cur_rgb160, false)
+}
+
+/// Version-aware optical flow (`v9_mode = true` enables temporal-only lower-weapon `it` masking and
+/// upward-shifted `DSWGT009` `FOVEA_ELEV_BANDS_42_V9`).
+pub fn compute_flash_immune_flow_all_v(
+    prev_rgb160: &[u8],
+    cur_rgb160: &[u8],
+    v9_mode: bool,
 ) -> (
     [f32; GRID_E * GRID_A * FLOW_CHANNELS],
     [f32; FOV_E * FOV_A * FLOW_CHANNELS],
@@ -285,7 +330,13 @@ pub fn compute_flash_immune_flow_all(
             let idx = y * FW + x;
             let ix = 0.5 * (nc_img[y * FW + xp] - nc_img[y * FW + xm]);
             let iy = 0.5 * (nc_img[yp * FW + x] - nc_img[ym * FW + x]);
-            let it = nc_img[idx] - np_img[idx];
+            let mut it = nc_img[idx] - np_img[idx];
+            if v9_mode
+                && (WEAPON_MASK_Y0_42..WEAPON_MASK_Y1_42).contains(&y)
+                && (WEAPON_MASK_X0_80..WEAPON_MASK_X1_80).contains(&x)
+            {
+                it = 0.0;
+            }
             ixix[idx] = ix * ix;
             iyiy[idx] = iy * iy;
             ixiy[idx] = ix * iy;
@@ -371,9 +422,14 @@ pub fn compute_flash_immune_flow_all(
         }
     }
 
-    // Central macular fovea `3 x 8 x 3` flow (`y in [12..30)`, `x in [32..48)` in 6x2 bins)
+    // Central macular fovea `3 x 8 x 3` flow (`x in [32..48)` in 6x2 bins)
+    let fov_bands = if v9_mode {
+        FOVEA_ELEV_BANDS_42_V9
+    } else {
+        FOVEA_ELEV_BANDS_42
+    };
     let mut fovea_flow = [0.0_f32; FOV_E * FOV_A * FLOW_CHANNELS];
-    for (ei, &(y0, y1)) in FOVEA_ELEV_BANDS_42.iter().enumerate() {
+    for (ei, &(y0, y1)) in fov_bands.iter().enumerate() {
         for ai in 0..FOV_A {
             let x0 = FOVEA_X0_80 + ai * FOVEA_BIN_W_80;
             let x1 = x0 + FOVEA_BIN_W_80;
@@ -433,16 +489,17 @@ pub fn lif_rate_norm_scalar(x: f32) -> f32 {
     }
 }
 
-/// Loaded `DSWGT007` / `DSWGT008` projection weights & metadata (convolutions are uploaded directly to `ComputeBackend`).
+/// Loaded `DSWGT007` / `DSWGT008` / `DSWGT009` projection weights & metadata (convolutions are uploaded directly to `ComputeBackend`).
 #[derive(Clone, Debug)]
 pub struct Dswgt007Bundle {
     pub conv_weights: Vec<(Vec<f32>, Vec<f32>)>, // 6 layers: V1, V2, IT, D1, MT, Parietal
     pub c_grid: usize,
     pub vsp_dim: usize,
-    pub w_cell: Vec<f32>, // [c_grid * RAW_CELL_DIM_V7]
+    pub is_v9: bool,
+    pub w_cell: Vec<f32>, // [c_grid * (RAW_CELL_DIM_V9 if is_v9 else RAW_CELL_DIM_V7)]
     pub b_cell: Vec<f32>, // [c_grid]
     pub w_vsp: Vec<f32>,  // [vsp_dim * (45 * c_grid)]
-    // Optional `DSWGT008` central macular fovea (`fov_e=3, fov_a=8, c_fov=24`, empty for `DSWGT007`)
+    // Optional `DSWGT008`/`DSWGT009` central macular fovea (`fov_e=3, fov_a=8, c_fov=24`, empty for `DSWGT007`)
     pub fov_e: usize,
     pub fov_a: usize,
     pub c_fov: usize,
@@ -451,6 +508,18 @@ pub struct Dswgt007Bundle {
 }
 
 impl Dswgt007Bundle {
+    pub fn is_v9(&self) -> bool {
+        self.is_v9
+    }
+
+    pub fn raw_cell_dim(&self) -> usize {
+        if self.is_v9 {
+            RAW_CELL_DIM_V9
+        } else {
+            RAW_CELL_DIM_V7
+        }
+    }
+
     pub fn has_fovea(&self) -> bool {
         self.c_fov > 0 && !self.w_fovea.is_empty()
     }
@@ -478,12 +547,13 @@ impl Dswgt007Bundle {
                 "Truncated DSWGT007/008 header".into(),
             ));
         }
-        let is_v8 = match &data[0..8] {
-            m if m == VISION_WEIGHTS_MAGIC_V7 => false,
-            m if m == VISION_WEIGHTS_MAGIC_V8 => true,
+        let (has_fov, is_v9) = match &data[0..8] {
+            m if m == VISION_WEIGHTS_MAGIC_V7 => (false, false),
+            m if m == VISION_WEIGHTS_MAGIC_V8 => (true, false),
+            m if m == VISION_WEIGHTS_MAGIC_V9 => (true, true),
             _ => {
                 return Err(NefError::Serialization(
-                    "Invalid DSWGT007/008 magic".into(),
+                    "Invalid DSWGT007/008/009 magic".into(),
                 ))
             }
         };
@@ -534,9 +604,14 @@ impl Dswgt007Bundle {
         let b_cell = read_vec(data, &mut pos)?;
         let w_vsp = read_vec(data, &mut pos)?;
 
-        if w_cell.len() != c_grid * RAW_CELL_DIM_V7 || b_cell.len() != c_grid {
+        let raw_cell_dim = if is_v9 {
+            RAW_CELL_DIM_V9
+        } else {
+            RAW_CELL_DIM_V7
+        };
+        if w_cell.len() != c_grid * raw_cell_dim || b_cell.len() != c_grid {
             return Err(NefError::DimensionMismatch {
-                expected: c_grid * RAW_CELL_DIM_V7,
+                expected: c_grid * raw_cell_dim,
                 got: w_cell.len(),
             });
         }
@@ -547,13 +622,13 @@ impl Dswgt007Bundle {
             });
         }
 
-        let (fov_e, fov_a, c_fov, w_fovea, b_fovea) = if is_v8 {
+        let (fov_e, fov_a, c_fov, w_fovea, b_fovea) = if has_fov {
             let fe = read_u32(data, &mut pos)? as usize;
             let fa = read_u32(data, &mut pos)? as usize;
             let cf = read_u32(data, &mut pos)? as usize;
             if (fe, fa) != (FOV_E, FOV_A) {
                 return Err(NefError::Serialization(format!(
-                    "Unsupported DSWGT008 fovea grid: ({fe}x{fa})"
+                    "Unsupported DSWGT008/009 fovea grid: ({fe}x{fa})"
                 )));
             }
             let wf = read_vec(data, &mut pos)?;
@@ -573,6 +648,7 @@ impl Dswgt007Bundle {
             conv_weights,
             c_grid,
             vsp_dim,
+            is_v9,
             w_cell,
             b_cell,
             w_vsp,
@@ -628,15 +704,21 @@ impl Dswgt007Bundle {
 
         let col_it = fovea_col_ranges_9(IW);
         let col_v1 = fovea_col_ranges_9(VW);
+        const V2H: usize = 25;
+        const V2W: usize = 40;
+        const V2HW: usize = V2H * V2W;
+        let col_v2 = fovea_col_ranges_9(V2W);
         let c_grid = self.c_grid;
+        let raw_dim = self.raw_cell_dim();
         let out_ch = c_grid + FLOW_CHANNELS;
         let mut full_grid = vec![0.0_f32; GRID_E * GRID_A * out_ch];
         let mut vis_flat = vec![0.0_f32; GRID_E * GRID_A * c_grid];
-        let mut raw = [0.0_f32; RAW_CELL_DIM_V7];
+        let mut raw = [0.0_f32; RAW_CELL_DIM_V9];
 
         for ei in 0..GRID_E {
             let (iy0, iy1) = ELEV_BANDS_IT13[ei];
             let (vy0, vy1) = ELEV_BANDS_FLOW42[ei];
+            let (m2y0, m2y1) = ELEV_BANDS_V2_5[ei];
             for ai in 0..GRID_A {
                 let (ix0, ix1) = col_it[ai];
                 let (vx0, vx1) = col_v1[ai];
@@ -702,13 +784,36 @@ impl Dswgt007Bundle {
                     raw[o4 + 3 * C1_V7 + c] = dsum / vcnt;
                 }
 
+                // v5 (`DSWGT009`): Mid-level V2_mean(96) & MT_mean(96) (768..960)
+                if self.is_v9 {
+                    let (m2x0, m2x1) = col_v2[ai];
+                    let m2cnt = ((m2y1 - m2y0) * (m2x1 - m2x0)).max(1) as f32;
+                    let o8 = RAW_CELL_DIM_V7;
+                    let o9 = o8 + C2_V7;
+                    for c in 0..C2_V7 {
+                        let base = c * V2HW;
+                        let mut v2sum = 0.0_f32;
+                        let mut mtsum = 0.0_f32;
+                        for y in m2y0..m2y1 {
+                            let rb = base + y * V2W;
+                            for x in m2x0..m2x1 {
+                                let idx = rb + x;
+                                v2sum += v2_chw[idx];
+                                mtsum += mt_chw[idx];
+                            }
+                        }
+                        raw[o8 + c] = v2sum / m2cnt;
+                        raw[o9 + c] = mtsum / m2cnt;
+                    }
+                }
+
                 let cell_idx = ei * GRID_A + ai;
                 let vf_off = cell_idx * c_grid;
                 let fg_off = cell_idx * out_ch;
                 for k in 0..c_grid {
-                    let w_row = &self.w_cell[k * RAW_CELL_DIM_V7..(k + 1) * RAW_CELL_DIM_V7];
+                    let w_row = &self.w_cell[k * raw_dim..(k + 1) * raw_dim];
                     let mut acc = self.b_cell[k];
-                    for d in 0..RAW_CELL_DIM_V7 {
+                    for d in 0..raw_dim {
                         acc += w_row[d] * raw[d];
                     }
                     let val = acc.clamp(0.0, 2.0);
@@ -740,17 +845,24 @@ impl Dswgt007Bundle {
             *v *= inv_n;
         }
 
-        // Optional Phase 4.2 `DSWGT008` Central Macular Fovea (`3 x 8 x (c_fov + 3)`) appended directly after wide grid
+        // Optional Phase 4.2 `DSWGT008` / v5 `DSWGT009` Central Macular Fovea (`3 x 8 x (c_fov + 3)`)
         if self.has_fovea() {
-            const V2H: usize = 25;
-            const V2W: usize = 40;
-            const V2HW: usize = V2H * V2W;
             let fov_ch = self.c_fov + FLOW_CHANNELS;
             full_grid.reserve(self.fov_e * self.fov_a * fov_ch);
             let mut raw_fov = [0.0_f32; RAW_FOVEA_DIM_V8];
+            let bands_42 = if self.is_v9 {
+                FOVEA_ELEV_BANDS_42_V9
+            } else {
+                FOVEA_ELEV_BANDS_42
+            };
+            let bands_v2 = if self.is_v9 {
+                FOVEA_ELEV_BANDS_V2_25_V9
+            } else {
+                FOVEA_ELEV_BANDS_V2_25
+            };
             for ei in 0..FOV_E {
-                let (y0, y1) = FOVEA_ELEV_BANDS_42[ei];
-                let (vy0, vy1) = FOVEA_ELEV_BANDS_V2_25[ei];
+                let (y0, y1) = bands_42[ei];
+                let (vy0, vy1) = bands_v2[ei];
                 let v2_cnt = (vy1 - vy0).max(1) as f32;
                 for ai in 0..FOV_A {
                     let x0 = FOVEA_X0_80 + ai * FOVEA_BIN_W_80;
@@ -827,7 +939,7 @@ impl Dswgt007Bundle {
         cur_rgb160: &[u8],
     ) -> (Vec<f32>, Vec<f32>, f32, f32) {
         let (flow_grid, fovea_flow, g_fx, g_div) =
-            compute_flash_immune_flow_all(prev_rgb160, cur_rgb160);
+            compute_flash_immune_flow_all_v(prev_rgb160, cur_rgb160, self.is_v9);
         const CH3: usize = 3 * RETINA_H * RETINA_W;
         let mut vp = vec![0.0_f32; CH3];
         let mut vc = vec![0.0_f32; CH3];
@@ -837,6 +949,9 @@ impl Dswgt007Bundle {
         xd[0..CH3].copy_from_slice(&vc);
         for i in 0..CH3 {
             xd[CH3 + i] = vc[i] - vp[i];
+        }
+        if self.is_v9 {
+            mask_dorsal_weapon_diff(&mut xd[CH3..]);
         }
 
         let conv3x3_s2_p1_lif = |inp: &[f32],

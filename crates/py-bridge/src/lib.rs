@@ -477,6 +477,7 @@ fn parity_stbar_key_patches(rgb320: &[u8], src_w: usize, src_h: usize) -> Vec<f3
 }
 
 #[pyfunction]
+#[pyo3(signature = (seed, subtic_steps, vsp_steps, cmd_fwds, cmd_uses, dmgs, ssp_dim=None))]
 fn parity_hex_ssp_steps(
     seed: u64,
     subtic_steps: Vec<Vec<[f32; 4]>>,
@@ -484,8 +485,10 @@ fn parity_hex_ssp_steps(
     cmd_fwds: Vec<f32>,
     cmd_uses: Vec<f32>,
     dmgs: Vec<f32>,
+    ssp_dim: Option<usize>,
 ) -> Vec<(Vec<f32>, f32)> {
-    let mut core = HexSspCore::new(512, 128, 60.0, 220.0, seed);
+    let dim = ssp_dim.unwrap_or(brain_model::hippocampus::HEX_SSP_CORE_DIM);
+    let mut core = HexSspCore::new(dim, 128, 60.0, 160.0, seed);
     let mut out = Vec::with_capacity(subtic_steps.len());
     for i in 0..subtic_steps.len() {
         let (cues, r_nov) = core.step(
