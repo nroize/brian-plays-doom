@@ -424,6 +424,8 @@ def train_eprop(args: argparse.Namespace) -> None:
         # and gentle 0.003 floor on attack/use (<1 stray pulse / 330 steps, never closes rising doors!)
         cfg_pol.p_floor_init = (0.003, 0.003, 0.0)
         cfg_pol.p_floor_final = (0.0005, 0.0005, 0.0)
+        # Gate F2e: freeze the solved 32-LIF `W2->W3` weapon-switcher sub-pool so pure Stage-B RL can never drift it!
+        cfg_pol.freeze_wpn_pool = True
         # Override training hyperparameters cleanly & rebuild pathway column LR multipliers!
         policy.set_config(cfg_pol)
         # Reset teacher-calibrated Critic offset & PopArt stats so RL starts unbiased (`V ~ 0 -> V_student`)!

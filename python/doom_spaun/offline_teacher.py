@@ -752,17 +752,23 @@ class OfflineMultiMapTeacher:
                 elif abs(rel_ccw) < 1.50 and d_c > 12.0:
                     fwd_nav = 0.32
                 else:
-                    fwd_nav = 0.0
-                # Gate F2d: Student-stall wall-escape supervision (breaks nose-into-wall attractor without dragging fwd < 0.22!)
+                    fwd_nav = 0.35 if (supervisor_mode and d_c > 12.0) else 0.0
+                # Gate F2e: visually observable consistent-handedness wall-slide (`fwd_nav=0.35 > 0.30` keeps motion &
+                # `tactile_stall` alive; strictly visual left-vs-right clearance with `+1.0` tie-break cures `0 deg` collapse!)
                 if (
                     (not (tgt.kind in ("door", "lift", "trigger", "exit") and dist_t < 96.0))
-                    and d_c < 7.0
+                    and d_c < 8.0
                     and moved < 2.5
                 ):
-                    fwd_nav = 0.0
-                    esc_sign = 1.0 if rel_ccw >= 0.0 else -1.0
-                    if abs(rel_ccw) < 0.25:
-                        esc_sign = 1.0 if (d_l + d_fl) >= (d_r + d_fr) else -1.0
+                    fwd_nav = 0.35
+                    left_clr = d_l + d_fl
+                    right_clr = d_r + d_fr
+                    if left_clr > right_clr + 2.0:
+                        esc_sign = 1.0
+                    elif right_clr > left_clr + 2.0:
+                        esc_sign = -1.0
+                    else:
+                        esc_sign = 1.0
                     turn_deg = esc_sign * 28.0
                 str_nav = 0.0
                 if not in_slime and not near_drop:

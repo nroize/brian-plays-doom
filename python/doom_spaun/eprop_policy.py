@@ -189,8 +189,9 @@ class EpropConfig:
     max_grad_norm: float = 2.0
     w_rec_row_norm_max: float = 1.5
     w_rec_spec_max: float = 1.60
-    w_in_row_norm_max: float = 3.5
-    w_apical_row_norm_max: float = 2.0
+    w_in_row_norm_max: float = 2.0
+    w_apical_row_norm_max: float = 0.75
+    freeze_wpn_pool: bool = False
     use_apical: bool = True
     apical_gain: float = 1.10
     d_vis_apical: int = 0
@@ -416,9 +417,10 @@ class EpropActorCritic:
                 col_lr[0, k_lo : k_lo + 9] = 1.5
             self.w_apical_col_lr = col_lr
         elif self.d_ctx == LMU_DIM + 14 + 30 + N_TOTAL_ACTIONS + 1:
-            # Standard 99-dim DOOM context layout: hard-mask hipp[11:13], ego[0:3], ego[8:21], eff(7)!
+            # Standard 99-dim DOOM context layout: hard-mask lmu_ch0 (global_flow_x), hipp[11:13], ego[0:3], ego[8:21], eff(7)!
             ap_mask = torch.ones((1, self.d_ctx), device=self.device, dtype=torch.float32)
             ego_c = LMU_DIM + 14
+            ap_mask[0, :6] = 0.0
             ap_mask[0, LMU_DIM + 11 : LMU_DIM + 13] = 0.0
             ap_mask[0, ego_c : ego_c + 3] = 0.0
             ap_mask[0, ego_c + 8 : ego_c + 21] = 0.0
@@ -479,6 +481,11 @@ class EpropActorCritic:
         self._acc_w_mu[:, :p].zero_()
         self._acc_w_disc[:2, :p].zero_()
         self._acc_w_disc[2, p:].zero_()
+        if self.cfg.freeze_wpn_pool:
+            self._acc_w_in[:p, :].zero_()
+            self._acc_b_rec[:p].zero_()
+            self._acc_w_disc[2, :].zero_()
+            self._acc_b_disc[2].zero_()
 
     @torch.no_grad()
     def _compute_balanced_feedback(
@@ -591,14 +598,22 @@ class EpropActorCritic:
             self.w_in[:p, :a_lo].zero_()
             self.w_in[:p, a_hi:].zero_()
             self.w_in[p:, a_lo:a_hi].zero_()
-        # Gate F2b: exact wide-field lighting/palette-DC invariance (45-cell spatial mean subtraction per
-        # appearance channel `0..c_grid-1`, leaving optical flow `:-3` and `vis_fov` untouched; zero Rust/inference cost!)
+        # Gate F2b + F2e: exact wide-field lighting/palette-DC invariance + egomotion-compensated `flow_x` zero-DC!
+        # Subtracts 45-cell spatial mean on wide appearance (`0..c_grid-1`) AND `flow_x` (`-3`), plus 24-cell spatial
+        # mean on fovea `flow_x` (`-3`), putting uniform self-yaw `raw_fx` strictly in the weight nullspace while
+        # preserving 100% of monocular motion parallax (`near wall - far doorway`) and moving-enemy lateral flow!
         d_wide = int(self.cfg.d_wide)
         if d_wide > 0 and d_wide <= self.d_in and (d_wide % 45 == 0):
             c_per_cell = d_wide // 45
             if c_per_cell > 3:
                 w_wide = self.w_in[p:, :d_wide].view(self.n_rec - p, 45, c_per_cell)
-                w_wide[:, :, :-3].sub_(w_wide[:, :, :-3].mean(dim=1, keepdim=True))
+                w_wide[:, :, :-2].sub_(w_wide[:, :, :-2].mean(dim=1, keepdim=True))
+        d_fov = int(self.cfg.d_fov)
+        if d_fov > 0 and (d_wide + d_fov) <= self.d_in and (d_fov % 24 == 0):
+            c_fov_cell = d_fov // 24
+            if c_fov_cell > 3:
+                w_fov = self.w_in[p:, d_wide : d_wide + d_fov].view(self.n_rec - p, 24, c_fov_cell)
+                w_fov[:, :, -3].sub_(w_fov[:, :, -3].mean(dim=1, keepdim=True))
         in_cap = float(self.cfg.w_in_row_norm_max)
         if in_cap > 0.0:
             in_n = self.w_in.norm(dim=1, keepdim=True).clamp(min=1e-6)
@@ -649,13 +664,14 @@ class EpropActorCritic:
         self.wpn_ego_lo = ego_start + 10
         self.wpn_ego_hi = ego_start + 21
 
-        # Active slices: wide, (fov), lmu(48), hipp(12: excl hd_cos/sin[11:13]), ego_vit(5), ego_ammo_wpn(11, low share/LR), keys(9)
+        # Active slices: wide, (fov), lmu(42: excl ch0 global_flow_x[0:6]), hipp(12: excl hd_cos/sin[11:13]),
+        # ego_vit(5), ego_ammo_wpn(11, isolated 32-LIF pool), keys(9)
         hipp_s = d_vis + d_lmu
         if d_fov > 0:
             active_slices = [
                 (0, d_wide, 0.460, d_wide),
                 (d_wide, d_vis, 0.300, d_fov),
-                (d_vis, hipp_s, 0.072, d_lmu),
+                (d_vis + 6, hipp_s, 0.072, d_lmu - 6),
                 (hipp_s, hipp_s + 11, 0.080, 12),
                 (hipp_s + 13, ego_start, 0.080, 12),
                 (ego_start + 3, ego_start + 8, 0.016, 5),
@@ -665,7 +681,7 @@ class EpropActorCritic:
         else:
             active_slices = [
                 (0, d_wide, 0.760, d_wide),
-                (d_vis, hipp_s, 0.072, d_lmu),
+                (d_vis + 6, hipp_s, 0.072, d_lmu - 6),
                 (hipp_s, hipp_s + 11, 0.080, 12),
                 (hipp_s + 13, ego_start, 0.080, 12),
                 (ego_start + 3, ego_start + 8, 0.016, 5),
@@ -1369,6 +1385,7 @@ class EpropActorCritic:
                 err_mu_bc = tgt_cont - torch.tanh(bc_mu_pred)
                 fwd_w_bc = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
                 err_mu_bc[:, 0] = err_mu_bc[:, 0] * fwd_w_bc
+                err_mu_bc[:, 2] = err_mu_bc[:, 2] * 2.0
                 tgt_disc = bc_target_actions[:, 3:6]
                 # Balanced rare-button weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,4,2], neg_w=[1,1,2]`)
                 pos_w_bc = torch.tensor([2.0, 4.0, 2.0], device=self.device, dtype=torch.float32)
@@ -1453,6 +1470,12 @@ class EpropActorCritic:
             self.opt_step += 1
             lr_out = self.cfg.lr * lr_scale
             lr_hid = lr_out * self.cfg.lr_hidden_mult
+            freeze_p = self.n_wpn_pool if self.cfg.freeze_wpn_pool else 0
+            if freeze_p > 0:
+                saved_w_in_p = self.w_in[:freeze_p].clone()
+                saved_b_rec_p = self.b_rec[:freeze_p].clone()
+                saved_w_d2 = self.w_actor_disc[2].clone()
+                saved_b_d2 = self.b_actor_disc[2].clone()
             self.opt_w_in.step(
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
@@ -1471,6 +1494,8 @@ class EpropActorCritic:
                 f_lo[self.n_lif :] = 0.35 * self.cfg.dt_sub
             f_hi = 24.0 * self.cfg.dt_sub
             rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
+            if freeze_p > 0:
+                rate_excess[:freeze_p] = 0.0
             self.b_rec.sub_(rate_excess, alpha=5.0 * lr_hid).clamp_(-2.5, 2.5)
 
             self.opt_w_mu.step(self.w_actor_mu, self._acc_w_mu, lr_out, self.opt_step, eps=1e-6)
@@ -1479,6 +1504,11 @@ class EpropActorCritic:
             self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
             self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
             self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
+            if freeze_p > 0:
+                self.w_in[:freeze_p].copy_(saved_w_in_p)
+                self.b_rec[:freeze_p].copy_(saved_b_rec_p)
+                self.w_actor_disc[2].copy_(saved_w_d2)
+                self.b_actor_disc[2].copy_(saved_b_d2)
             self._enforce_weight_constraints()
 
             self._acc_w_in.zero_()
@@ -1573,6 +1603,7 @@ class EpropActorCritic:
         err_mu = tgt_cont - pred_cont
         fwd_w = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
         err_mu[:, 0] = err_mu[:, 0] * fwd_w
+        err_mu[:, 2] = err_mu[:, 2] * 2.0
         # Class-balanced rare-button BCE weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,4,2], neg_w=[1,1,2]`)
         tgt_disc = target_actions[:, 3:6]
         pos_w = torch.tensor([2.0, 4.0, 2.0], device=self.device, dtype=torch.float32)
@@ -1647,6 +1678,12 @@ class EpropActorCritic:
             self.opt_step += 1
             lr_out = self.cfg.lr * lr_scale
             lr_hid = lr_out * self.cfg.lr_hidden_mult
+            freeze_p = self.n_wpn_pool if self.cfg.freeze_wpn_pool else 0
+            if freeze_p > 0:
+                saved_w_in_p = self.w_in[:freeze_p].clone()
+                saved_b_rec_p = self.b_rec[:freeze_p].clone()
+                saved_w_d2 = self.w_actor_disc[2].clone()
+                saved_b_d2 = self.b_actor_disc[2].clone()
             self.opt_w_in.step(
                 self.w_in, self._acc_w_in, lr_hid, self.opt_step, eps=1e-6, col_lr_scale=self.w_in_col_lr
             )
@@ -1664,12 +1701,19 @@ class EpropActorCritic:
                 f_lo[self.n_lif :] = 0.35 * self.cfg.dt_sub
             f_hi = 24.0 * self.cfg.dt_sub
             rate_excess = (self.rate_ema - f_hi).clamp(min=0.0) - (f_lo - self.rate_ema).clamp(min=0.0)
+            if freeze_p > 0:
+                rate_excess[:freeze_p] = 0.0
             self.b_rec.sub_(rate_excess, alpha=5.0 * lr_hid).clamp_(-2.5, 2.5)
 
             self.opt_w_mu.step(self.w_actor_mu, self._acc_w_mu, lr_out, self.opt_step, eps=1e-6)
             self.opt_b_mu.step(self.b_actor_mu, self._acc_b_mu, lr_out, self.opt_step, eps=1e-6)
             self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
             self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
+            if freeze_p > 0:
+                self.w_in[:freeze_p].copy_(saved_w_in_p)
+                self.b_rec[:freeze_p].copy_(saved_b_rec_p)
+                self.w_actor_disc[2].copy_(saved_w_d2)
+                self.b_actor_disc[2].copy_(saved_b_d2)
             self._enforce_weight_constraints()
 
             self._acc_w_in.zero_()
