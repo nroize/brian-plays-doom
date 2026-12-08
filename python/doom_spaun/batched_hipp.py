@@ -625,8 +625,8 @@ class BatchedHexSSPHippocampus:
         ws_re, ws_im = self._encode_shift(w_dx, w_dy, self.wx_fine, self.wy_fine)
         wp_re, wp_im = self._cmul(self.pos_f_re, self.pos_f_im, ws_re, ws_im)
 
-        self.vis_f_re.mul_(0.9992)
-        self.vis_f_im.mul_(0.9992)
+        self.vis_f_re.mul_(0.9970)
+        self.vis_f_im.mul_(0.9970)
         self.vis_c_re.mul_(0.9996)
         self.vis_c_im.mul_(0.9996)
         # Path-length recency decay (`1.0` when stationary -> zero false revisit triggers during duels/waits!)
@@ -644,7 +644,9 @@ class BatchedHexSSPHippocampus:
 
         nov_fine = (1.0 - fam_fine).clamp(0.0, 1.0)
         nov_coarse = (1.0 - fam_coarse).clamp(0.0, 1.0)
-        novelty = (0.65 * nov_fine + 0.35 * nov_coarse).clamp(0.0, 1.0)
+        # Anchor scalar novelty on 5-min map-wide `vis_c` (0.9996) so fast `vis_f` decay (0.9970)
+        # drops ghosts to <3% without creating a farmable 40s 2-room revisit loop in RL!
+        novelty = (0.35 * nov_fine + 0.65 * nov_coarse).clamp(0.0, 1.0)
         local_fam = 1.0 - novelty
 
         # Novelty-gated write into visited & recency maps
@@ -659,7 +661,7 @@ class BatchedHexSSPHippocampus:
         self.rec_f_im.add_(wr * self.pos_f_im)
 
         # Write to Voja visual loop-closure memory branchlessly ONLY when novel + distinctive + >120u apart!
-        lc_write = (novelty > 0.65) & (vsp_std > 0.025) & (dist_last_write > 120.0)
+        lc_write = (novelty > 0.50) & (vsp_std > 0.025) & (dist_last_write > 120.0)
         slot_arange_lc = torch.arange(VOJA_LC_SLOTS, device=self.device).unsqueeze(0)
         lc_slot_mask = (slot_arange_lc == (self.lc_ptr % VOJA_LC_SLOTS).unsqueeze(1)) & lc_write.unsqueeze(1)
         self.lc_keys = torch.where(lc_slot_mask.unsqueeze(2), query_key.unsqueeze(1), self.lc_keys)
@@ -687,29 +689,29 @@ class BatchedHexSSPHippocampus:
         self.wall_c_re.add_(wc_gain * wpc_re)
         self.wall_c_im.add_(wc_gain * wpc_im)
 
-        # 5. Consumable 2-Scale `M_unresolved_door` Episodic Affordance Memory (guarded against known solid walls `cur_w < 0.35`!)
+        # 5. Consumable 2-Scale `M_unresolved_door` Episodic Affordance Memory (v5 split-vector doorway stamp!):
+        #    Stamps at `+80u` ahead (`wp / wpc`, inside the doorway threshold) using `goal_wp / goal_wpc`
+        #    saturation, and consumes ONLY at `pos_f / pos_c` (`goal_here > 0.30`) when walking *through*
+        #    the unlocked doorway! Turning around and walking *away* from a locked door (`K_fine(80u)=0.126 << 0.30`)
+        #    100% preserves `sal_f` & `sal_c`!
         self.sal_f_re.mul_(0.9995)
         self.sal_f_im.mul_(0.9995)
         self.sal_c_re.mul_(0.99985)
         self.sal_c_im.mul_(0.99985)
-        cur_goal = ((self.sal_f_re * self.pos_f_re + self.sal_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
-        cur_goal_c = ((self.sal_c_re * self.pos_c_re + self.sal_c_im * self.pos_c_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
+        goal_wp = ((self.sal_f_re * wp_re + self.sal_f_im * wp_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
+        goal_wpc = ((self.sal_c_re * wpc_re + self.sal_c_im * wpc_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
+        goal_here = ((self.sal_f_re * self.pos_f_re + self.sal_f_im * self.pos_f_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
+        goal_c_here = ((self.sal_c_re * self.pos_c_re + self.sal_c_im * self.pos_c_im).sum(dim=1) * self.inv_m).clamp(0.0, 1.5)
         stamp_door = tactile_stall_any & (self.use_recent > 0) & (cur_w < 0.35)
-        # Strictly local fine `cur_goal > 0.15` gates consumption for BOTH fine and coarse beacons
-        # (prevents premature erasure when walking down an adjacent parallel hallway!).
-        consume_door = (~tactile_stall_any) & (mean_speed > 1.8) & (cur_goal > 0.15)
-        sal_delta = (
-            stamp_door.float() * 0.60 * (1.0 - cur_goal.clamp(0.0, 1.0))
-            - consume_door.float() * 0.85 * cur_goal.clamp(0.0, 1.0)
-        ).unsqueeze(1)
-        sal_c_delta = (
-            stamp_door.float() * 0.60 * (1.0 - cur_goal_c.clamp(0.0, 1.0))
-            - consume_door.float() * 0.85 * cur_goal_c.clamp(0.0, 1.0)
-        ).unsqueeze(1)
-        self.sal_f_re.add_(sal_delta * self.pos_f_re)
-        self.sal_f_im.add_(sal_delta * self.pos_f_im)
-        self.sal_c_re.add_(sal_c_delta * self.pos_c_re)
-        self.sal_c_im.add_(sal_c_delta * self.pos_c_im)
+        consume_door = (~tactile_stall_any) & (mean_speed > 1.8) & (goal_here > 0.45)
+        st_f = (stamp_door.float() * 0.60 * (1.0 - goal_wp).clamp(min=0.0)).unsqueeze(1)
+        st_c = (stamp_door.float() * 0.60 * (1.0 - goal_wpc).clamp(min=0.0)).unsqueeze(1)
+        cn_f = (consume_door.float() * 0.85 * goal_here.clamp(0.0, 1.0)).unsqueeze(1)
+        cn_c = (consume_door.float() * 0.85 * goal_c_here.clamp(0.0, 1.0)).unsqueeze(1)
+        self.sal_f_re.add_(st_f * wp_re - cn_f * self.pos_f_re)
+        self.sal_f_im.add_(st_f * wp_im - cn_f * self.pos_f_im)
+        self.sal_c_re.add_(st_c * wpc_re - cn_c * self.pos_c_re)
+        self.sal_c_im.add_(st_c * wpc_im - cn_c * self.pos_c_im)
 
         # 6a. Fine `33x33 @ 80u` (`±1,280u`) Non-Inverted Topological Bellman Wavefront
         # Batch all 3 fine-scale decodes into a single `[3*B, M] @ [M, R*R]` GEMM!
@@ -729,7 +731,8 @@ class BatchedHexSSPHippocampus:
         wb = ((wall_grid - 0.18) / 0.35).clamp(0.0, 1.0)
         wb[:, :, self.wf_half, self.wf_half] = 0.0
 
-        # Pure unvisited frontier source (no `vis_nbr` behind-trail spike!)
+        # Pure unvisited frontier source (keep crisp `vis_f_grid` on fine `g_front`/`g_goal` so `L_coarse=160u`
+        # never bleeds sideways onto unvisited corridor walls; 5-min map-wide routing runs on `wf_*_c`!)
         src_frontier = (
             (1.0 - vis_c_grid).clamp(0.0, 1.0)
             * (1.0 - vis_f_grid).clamp(0.0, 1.0)
@@ -974,10 +977,10 @@ def run_gate_1_3_verification(device: str = "cpu") -> None:
     # Verify frontier_dir on env 0 does NOT point straight forward into the stamped wall!
     assert float(cues[0, 2].item()) < 0.25, f"Frontier still pointing into wall: fr_cos={cues[0,2].item():.3f}"
 
-    # Test 3: Local consumption of M_unresolved_door when passing cleanly through unlocked doorway
+    # Test 3: Local consumption of M_unresolved_door when passing cleanly through unlocked doorway (+80u)
     sub_pass = torch.zeros((4, 4, 4), device=dev)
-    sub_pass[2, :, 0] = 4.0  # moving smoothly forward (`mean_speed=4.0 > 1.8`, no stall)
-    for _ in range(4):
+    sub_pass[2, :, 0] = 5.0  # 20u/step -> 6 steps = 120u crosses straight through +80u doorway!
+    for _ in range(6):
         hipp.step(sub_pass, vsp_dummy, torch.ones(4, device=dev), torch.zeros(4, device=dev), torch.zeros(4, device=dev))
     sal_after_pass = float(hipp.sal_f_re[2].norm().item())
     assert sal_after_pass < sal_norm_2 * 0.5, f"M_unresolved_door failed to consume on pass-through! {sal_norm_2:.2f} -> {sal_after_pass:.2f}"

@@ -352,12 +352,18 @@ def test_v3_python_vs_rust_numerical_parity(tmp_path: Path):
         c_t5, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
     assert float(c_t5[0, 4].item()) < 1e-4, f"F0b T5 failed to release gate in fresh open hall: fr_mag={c_t5[0,4].item():.4f}"
 
-    # T6 (v5): Long-range 2,000u post-key return (beyond ±1,280u fine window!) -> coarse `sal_c` guides back cleanly!
+    # T6 (v5): Long-range 2,000u post-key return (beyond ±1,280u fine window!) -> turn 180 deg away from locked door,
+    # walk 2,000u away -> coarse `sal_c` stays 100% preserved and guides back cleanly!
     h_topo.reset_mask()
     for _ in range(3):
-        h_topo.step(stall_s, vsp0, o1, o1, z0)  # stamp locked door at origin
-    for _ in range(62):  # 62 * 32u = 1,984u straight East (> 1,280u fine horizon!)
+        h_topo.step(stall_s, vsp0, o1, o1, z0)  # stamp locked door at (+80, 0)
+    sal_t6_init = float(h_topo.sal_f_re[0].norm().item())
+    h_topo.step(turn90_s, vsp0, z0, z0, z0)
+    h_topo.step(turn90_s, vsp0, z0, z0, z0)  # turn 180 deg around to face West (-x) and walk AWAY!
+    for st6 in range(62):  # 62 * 32u = 1,984u straight West (> 1,280u fine horizon!)
         c_t6, _ = h_topo.step(fwd_s, vsp0, o1, z0, z0)
+        if st6 == 3:
+            assert float(h_topo.sal_f_re[0].norm().item()) > 0.90 * sal_t6_init, "Walk-away falsely erased locked door!"
     assert float(c_t6[0, 5].item()) < -0.85 and float(c_t6[0, 7].item()) > 0.25, (
         f"v5 T6 long-range >1,500u door return failed: sal_cos={c_t6[0,5].item():.3f}, sal_mag={c_t6[0,7].item():.3f}"
     )

@@ -11,8 +11,8 @@
 
 use crate::config::ScaleConfig;
 use crate::vision_v7_math::{
-    compute_flash_immune_flow_all_v, downsample_to_retina_160x100, extract_stbar_key_patches,
-    mask_dorsal_weapon_diff, weber_fechner_adapt_160x100, Dswgt007Bundle, C1_V7, C3_V7,
+    compute_dorsal_diff_v9, compute_flash_immune_flow_all_v, downsample_to_retina_160x100,
+    extract_stbar_key_patches, weber_fechner_adapt_160x100, Dswgt007Bundle, C1_V7, C3_V7,
     FLOW_CHANNELS, FOV_A, FOV_E, GRID_A, GRID_E, RETINA_H, RETINA_W, VSP_DIM_V7,
 };
 use nef_core::{ComputeBackend, ConvLayerSpec, ConvMutableState, DeterministicRng, NefError, Result};
@@ -292,11 +292,12 @@ impl<B: ComputeBackend> VisualCortex<B> {
 
         const CH3: usize = 3 * RETINA_H * RETINA_W;
         self.dorsal_host[0..CH3].copy_from_slice(&self.cur_chw);
-        for i in 0..CH3 {
-            self.dorsal_host[CH3 + i] = self.cur_chw[i] - self.prev_chw[i];
-        }
         if is_v9 {
-            mask_dorsal_weapon_diff(&mut self.dorsal_host[CH3..]);
+            compute_dorsal_diff_v9(&self.prev_chw, &self.cur_chw, &mut self.dorsal_host[CH3..]);
+        } else {
+            for i in 0..CH3 {
+                self.dorsal_host[CH3 + i] = self.cur_chw[i] - self.prev_chw[i];
+            }
         }
 
         // Advance 1-tic frame buffer for the next 35 Hz tic

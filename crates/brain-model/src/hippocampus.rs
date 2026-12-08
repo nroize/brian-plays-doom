@@ -755,8 +755,8 @@ impl HexSspCore {
             wp_re[m] = wr;
             wp_im[m] = wi;
 
-            self.vis_f_re[m] *= 0.9992;
-            self.vis_f_im[m] *= 0.9992;
+            self.vis_f_re[m] *= 0.9970;
+            self.vis_f_im[m] *= 0.9970;
             self.vis_c_re[m] *= 0.9996;
             self.vis_c_im[m] *= 0.9996;
             self.rec_f_re[m] *= rec_decay;
@@ -782,7 +782,7 @@ impl HexSspCore {
 
         let nov_fine = (1.0 - fam_fine).clamp(0.0, 1.0);
         let nov_coarse = (1.0 - fam_coarse).clamp(0.0, 1.0);
-        let novelty = (0.65 * nov_fine + 0.35 * nov_coarse).clamp(0.0, 1.0);
+        let novelty = (0.35 * nov_fine + 0.65 * nov_coarse).clamp(0.0, 1.0);
         let local_fam = 1.0 - novelty;
 
         let wf = 0.48 * nov_fine;
@@ -797,7 +797,7 @@ impl HexSspCore {
             self.rec_f_im[m] += wr_g * self.pos_f_im[m];
         }
 
-        if novelty > 0.65 && vsp_std > 0.025 && dist_last_write > 120.0 {
+        if novelty > 0.50 && vsp_std > 0.025 && dist_last_write > 120.0 {
             let slot = self.lc_ptr % VOJA_LC_SLOTS;
             self.lc_keys[slot * self.lc_key_dim..(slot + 1) * self.lc_key_dim]
                 .copy_from_slice(&query_key);
@@ -842,46 +842,58 @@ impl HexSspCore {
             }
         }
 
-        // 5. Consumable 2-scale `M_unresolved_door` episodic affordance memory (guarded against known solid walls `cur_w < 0.35`!)
-        let mut cur_sal_sum = 0.0_f32;
-        let mut cur_sal_c_sum = 0.0_f32;
+        // 5. Consumable 2-scale `M_unresolved_door` episodic affordance memory (v5 split-vector `+80u` doorway stamp!)
+        let mut goal_wp_sum = 0.0_f32;
+        let mut goal_wpc_sum = 0.0_f32;
+        let mut goal_here_sum = 0.0_f32;
+        let mut goal_c_here_sum = 0.0_f32;
         for m in 0..self.m_bins {
             self.sal_f_re[m] *= 0.9995;
             self.sal_f_im[m] *= 0.9995;
             self.sal_c_re[m] *= 0.99985;
             self.sal_c_im[m] *= 0.99985;
-            cur_sal_sum += self.sal_f_re[m] * self.pos_f_re[m] + self.sal_f_im[m] * self.pos_f_im[m];
-            cur_sal_c_sum +=
+            goal_wp_sum += self.sal_f_re[m] * wp_re[m] + self.sal_f_im[m] * wp_im[m];
+            goal_wpc_sum += self.sal_c_re[m] * wpc_re[m] + self.sal_c_im[m] * wpc_im[m];
+            goal_here_sum += self.sal_f_re[m] * self.pos_f_re[m] + self.sal_f_im[m] * self.pos_f_im[m];
+            goal_c_here_sum +=
                 self.sal_c_re[m] * self.pos_c_re[m] + self.sal_c_im[m] * self.pos_c_im[m];
         }
-        let cur_goal = (cur_sal_sum * self.inv_m).clamp(0.0, 1.5);
-        let cur_goal_c = (cur_sal_c_sum * self.inv_m).clamp(0.0, 1.5);
+        let goal_wp = (goal_wp_sum * self.inv_m).clamp(0.0, 1.5);
+        let goal_wpc = (goal_wpc_sum * self.inv_m).clamp(0.0, 1.5);
+        let goal_here = (goal_here_sum * self.inv_m).clamp(0.0, 1.5);
+        let goal_c_here = (goal_c_here_sum * self.inv_m).clamp(0.0, 1.5);
         let stamp_door = tactile_stall_any && self.use_recent > 0 && cur_w < 0.35;
-        let consume_door = !tactile_stall_any && mean_speed > 1.8 && cur_goal > 0.15;
-        let sal_delta = if stamp_door {
-            0.60 * (1.0 - cur_goal.clamp(0.0, 1.0))
-        } else if consume_door {
-            -0.85 * cur_goal.clamp(0.0, 1.0)
+        let consume_door = !tactile_stall_any && mean_speed > 1.8 && goal_here > 0.45;
+        let st_f = if stamp_door {
+            0.60 * (1.0 - goal_wp).max(0.0)
         } else {
             0.0
         };
-        let sal_c_delta = if stamp_door {
-            0.60 * (1.0 - cur_goal_c.clamp(0.0, 1.0))
-        } else if consume_door {
-            -0.85 * cur_goal_c.clamp(0.0, 1.0)
+        let st_c = if stamp_door {
+            0.60 * (1.0 - goal_wpc).max(0.0)
         } else {
             0.0
         };
-        if sal_delta != 0.0 {
+        let cn_f = if consume_door {
+            0.85 * goal_here.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cn_c = if consume_door {
+            0.85 * goal_c_here.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if st_f != 0.0 || cn_f != 0.0 {
             for m in 0..self.m_bins {
-                self.sal_f_re[m] += sal_delta * self.pos_f_re[m];
-                self.sal_f_im[m] += sal_delta * self.pos_f_im[m];
+                self.sal_f_re[m] += st_f * wp_re[m] - cn_f * self.pos_f_re[m];
+                self.sal_f_im[m] += st_f * wp_im[m] - cn_f * self.pos_f_im[m];
             }
         }
-        if sal_c_delta != 0.0 {
+        if st_c != 0.0 || cn_c != 0.0 {
             for m in 0..self.m_bins {
-                self.sal_c_re[m] += sal_c_delta * self.pos_c_re[m];
-                self.sal_c_im[m] += sal_c_delta * self.pos_c_im[m];
+                self.sal_c_re[m] += st_c * wpc_re[m] - cn_c * self.pos_c_re[m];
+                self.sal_c_im[m] += st_c * wpc_im[m] - cn_c * self.pos_c_im[m];
             }
         }
 
@@ -1578,9 +1590,9 @@ mod tests {
         let sal_before = h.sal_f_re.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(sal_before > 1.0);
 
-        // Passing cleanly through after unlocking consumes M_unresolved_door!
-        let pass_motion = [[4.0, 0.0, 0.0, 0.0]; 4];
-        for _ in 0..4 {
+        // Passing cleanly through (+80u doorway) after unlocking consumes M_unresolved_door!
+        let pass_motion = [[5.0, 0.0, 0.0, 0.0]; 4];
+        for _ in 0..6 {
             let _ = h.step(&pass_motion, &vsp, 0.8, 0.0, 0.0);
         }
         let sal_after = h.sal_f_re.iter().map(|v| v * v).sum::<f32>().sqrt();

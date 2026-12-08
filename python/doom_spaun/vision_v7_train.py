@@ -79,24 +79,26 @@ FOVEA_ELEV_BANDS_V2_25: tuple[tuple[int, int], ...] = (
     (9, 12),
     (12, 15),
 )
-# v5 (`DSWGT009`) Upward-Shifted Macular Fovea (`y_100 in [16..52)`, exact 2:1 `V2_25`):
-# captures 100% of elevated ledge/window Imps (`y_100 >= 16`) & completely exits `y_100 in [52..84)` weapon/flash band!
+# v5 (`DSWGT009`) Upward-Shifted Macular Fovea (`y_100 in [12..48)`, exact 2:1 `V2_25`):
+# captures 100% of elevated ledge/window Imps (`y_100 >= 12`), keeps crosshair (`y_100=42`) dead-center
+# in band 2 (`[36..48)`), and completely exits `y_100 >= 48` W1/W2/W4 gun-tip/muzzle-flash band!
 FOVEA_ELEV_BANDS_42_V9: tuple[tuple[int, int], ...] = (
-    (8, 14),
-    (14, 20),
-    (20, 26),
+    (6, 12),
+    (12, 18),
+    (18, 24),
 )
 FOVEA_ELEV_BANDS_V2_25_V9: tuple[tuple[int, int], ...] = (
-    (4, 7),
-    (7, 10),
-    (10, 13),
+    (3, 6),
+    (6, 9),
+    (9, 12),
 )
-# v5 (`DSWGT009`) Melee-Safe Temporal-ONLY Lower-Weapon Motion Mask (`vc - vp` & flow `it` ONLY; static RGB 100% unmasked!)
-WEAPON_MASK_Y0_100: int = 56
+# v5 (`DSWGT009`) Melee-Safe Temporal-ONLY Lower-Weapon Motion Mask (`diff` & flow `it` ONLY; static RGB 100% unmasked!)
+# Top y_100 = 46 (y_42 = 23) covers W2/W3/W4 muzzle flashes (`y_100 >= 47`) while keeping crosshair (`42`) & melee bodies unmasked!
+WEAPON_MASK_Y0_100: int = 46
 WEAPON_MASK_Y1_100: int = 84
 WEAPON_MASK_X0_160: int = 58
 WEAPON_MASK_X1_160: int = 104
-WEAPON_MASK_Y0_42: int = 28
+WEAPON_MASK_Y0_42: int = 23
 WEAPON_MASK_Y1_42: int = 42
 WEAPON_MASK_X0_80: int = 29
 WEAPON_MASK_X1_80: int = 52
@@ -364,9 +366,26 @@ RAW_CELL_DIM_V7: int = 4 * (C3_V7 + C1_V7)  # 768
 RAW_CELL_DIM_V9: int = RAW_CELL_DIM_V7 + 2 * C2_V7  # 960 (+V2_mean 96 + MT_mean 96)
 
 
+def compute_dorsal_diff_v9(prev_wf: torch.Tensor, cur_wf: torch.Tensor) -> torch.Tensor:
+    """Flash-immune Dorsal temporal diff (`DSWGT009`):
+      1. Per-channel divisive gain-matching over non-HUD `y in [0..84)` cancels multiplicative
+         DOOM `A_Light1/2` (`extralight`) full-screen weapon flashes (`vc ≈ alpha * vp`).
+      2. Per-channel non-HUD spatial mean subtraction cancels additive pain/pickup tints.
+      3. Zeroes HUD (`y >= 84`) and temporal-ONLY lower-weapon box (`y_100 in [46..84), x_160 in [58..104)`).
+    Leaves static Ventral `RGB` (`cur_wf`) 100% unmasked! Matches Rust `compute_dorsal_diff_v9` to `< 1e-7`."""
+    mu_p = prev_wf[:, :, :84, :].mean(dim=(2, 3), keepdim=True).clamp(min=0.02)
+    mu_c = cur_wf[:, :, :84, :].mean(dim=(2, 3), keepdim=True)
+    alpha = (mu_c / mu_p).clamp(0.65, 1.55)
+    diff = cur_wf - (prev_wf * alpha).clamp(0.0, 1.0)
+    mu_d = diff[:, :, :84, :].mean(dim=(2, 3), keepdim=True)
+    diff = diff - mu_d
+    diff[:, :, 84:, :] = 0.0
+    diff[:, :, WEAPON_MASK_Y0_100:WEAPON_MASK_Y1_100, WEAPON_MASK_X0_160:WEAPON_MASK_X1_160] = 0.0
+    return diff
+
+
 def mask_dorsal_weapon_diff_(diff_chw: torch.Tensor) -> torch.Tensor:
-    """In-place melee-safe temporal-ONLY lower-weapon mask on `[B, 3, 100, 160]` (`vc - vp`).
-    Leaves static Ventral `RGB` (`vc`) 100% unmasked!"""
+    """In-place melee-safe temporal-ONLY lower-weapon mask on `[B, 3, 100, 160]` (`vc - vp`)."""
     diff_chw[:, :, WEAPON_MASK_Y0_100:WEAPON_MASK_Y1_100, WEAPON_MASK_X0_160:WEAPON_MASK_X1_160] = 0.0
     return diff_chw
 
@@ -456,9 +475,7 @@ class VisualCortexV7:
 
         vp = weber_fechner_adapt_160x100(prev_chw)
         vc = weber_fechner_adapt_160x100(cur_chw)
-        diff_d = vc - vp
-        if self.is_v9:
-            mask_dorsal_weapon_diff_(diff_d)
+        diff_d = compute_dorsal_diff_v9(vp, vc) if self.is_v9 else (vc - vp)
         xd = torch.cat([vc, diff_d], dim=1)
 
         # Ventral V1 -> V2 -> IT
@@ -834,15 +851,16 @@ def learn_softhebb_cell_dictionary(
 
     # Sub-population 1: Local Sanger-Oja Principal Subspace (with optional block variance balancing!)
     mu = X.mean(dim=0, keepdim=True)
-    std = X.std(dim=0, keepdim=True).clamp(min=0.05)
     if block_shares is not None:
+        std = X.std(dim=0, keepdim=True).clamp(min=0.12)
         blk_w = torch.ones((1, d_raw), device=device, dtype=torch.float32)
         for s_i, e_i, share in block_shares:
             n_b = max(1, e_i - s_i)
             blk_w[0, s_i:e_i] = math.sqrt(float(share) * float(d_raw) / float(n_b))
+        col_scale = (blk_w / std).clamp(max=10.0)
     else:
-        blk_w = torch.ones((1, d_raw), device=device, dtype=torch.float32)
-    col_scale = blk_w / std
+        std = X.std(dim=0, keepdim=True).clamp(min=0.05)
+        col_scale = 1.0 / std
     Xn = (X - mu) * col_scale
     cov = ((Xn.T @ Xn) / float(max(take - 1, 1))).cpu().numpy().astype(np.float64)
     cov = 0.5 * (cov + cov.T)
@@ -853,9 +871,10 @@ def learn_softhebb_cell_dictionary(
     W_oja = (V_top / (2.2 * ev_std.unsqueeze(1))) * col_scale
     b_oja = 1.0 - (W_oja @ mu.squeeze(0))
 
-    # Sub-population 2: Regularized ZCA + SoftHebb WTA Prototype Neurons (in variance-balanced space!)
+    # Sub-population 2: Regularized ZCA + SoftHebb WTA Prototype Neurons (unit-variance scaled `eps_wta`!)
     X_for_wta = Xn if block_shares is not None else X
-    Xw, Z, mu_w = _zca_whiten(X_for_wta, eps=zca_eps)
+    eps_wta = (1.0 if d_raw >= 640 else 0.72) if block_shares is not None else zca_eps
+    Xw, Z, mu_w = _zca_whiten(X_for_wta, eps=eps_wta)
     W_proto = _kmeans_pp_seed(Xw, c_wta, seed=seed)
     bs = 4096
     gen_dev = torch.Generator(device=device).manual_seed(seed + 1)
@@ -1448,9 +1467,7 @@ def train_dswgt007(
         return a, p, c
 
     def _make_dorsal_in(prev_wf: torch.Tensor, cur_wf: torch.Tensor) -> torch.Tensor:
-        diff = cur_wf - prev_wf
-        if is_v9:
-            mask_dorsal_weapon_diff_(diff)
+        diff = compute_dorsal_diff_v9(prev_wf, cur_wf) if is_v9 else (cur_wf - prev_wf)
         return torch.cat([cur_wf, diff], dim=1)
 
     # 2. Stage 1: Analytical Biological V1 & D1 + Homeostatic LIF Scaling (on CLEAN un-jittered frames!)

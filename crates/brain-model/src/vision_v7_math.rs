@@ -35,15 +35,15 @@ pub const DEFAULT_C_FOV: usize = 24;
 pub const RAW_FOVEA_DIM_V8: usize = 4 * C1_V7 + 2 * C2_V7; // 320: [V1_mean(32), V1_max(32), D1_mean(32), D1_max(32), V2_mean(96), MT_mean(96)]
 pub const FOVEA_ELEV_BANDS_42: [(usize, usize); FOV_E] = [(12, 18), (18, 24), (24, 30)];
 pub const FOVEA_ELEV_BANDS_V2_25: [(usize, usize); FOV_E] = [(6, 9), (9, 12), (12, 15)];
-// v5 (`DSWGT009`) Upward-Shifted Macular Fovea (`y_100 in [16..52)`, exact 2:1 `V2_25`)
-pub const FOVEA_ELEV_BANDS_42_V9: [(usize, usize); FOV_E] = [(8, 14), (14, 20), (20, 26)];
-pub const FOVEA_ELEV_BANDS_V2_25_V9: [(usize, usize); FOV_E] = [(4, 7), (7, 10), (10, 13)];
-// v5 (`DSWGT009`) Melee-Safe Temporal-ONLY Lower-Weapon Motion Mask (`vc - vp` & flow `it` ONLY; static RGB 100% unmasked!)
-pub const WEAPON_MASK_Y0_100: usize = 56;
+// v5 (`DSWGT009`) Upward-Shifted Macular Fovea (`y_100 in [12..48)`, exact 2:1 `V2_25`, crosshair `42` centered in band 2!)
+pub const FOVEA_ELEV_BANDS_42_V9: [(usize, usize); FOV_E] = [(6, 12), (12, 18), (18, 24)];
+pub const FOVEA_ELEV_BANDS_V2_25_V9: [(usize, usize); FOV_E] = [(3, 6), (6, 9), (9, 12)];
+// v5 (`DSWGT009`) Melee-Safe Temporal-ONLY Lower-Weapon Motion Mask (`diff` & flow `it` ONLY; static RGB 100% unmasked!)
+pub const WEAPON_MASK_Y0_100: usize = 46;
 pub const WEAPON_MASK_Y1_100: usize = 84;
 pub const WEAPON_MASK_X0_160: usize = 58;
 pub const WEAPON_MASK_X1_160: usize = 104;
-pub const WEAPON_MASK_Y0_42: usize = 28;
+pub const WEAPON_MASK_Y0_42: usize = 23;
 pub const WEAPON_MASK_Y1_42: usize = 42;
 pub const WEAPON_MASK_X0_80: usize = 29;
 pub const WEAPON_MASK_X1_80: usize = 52;
@@ -223,6 +223,50 @@ fn avg_pool_5x5_zero(src: &[f32], h: usize, w: usize, dst: &mut [f32]) {
                 }
             }
             dst[y * w + x] = sum * (1.0 / 25.0);
+        }
+    }
+}
+
+/// Flash-immune Dorsal temporal diff (`DSWGT009`):
+///   1. Per-channel divisive gain-matching over non-HUD `y in [0..84)` cancels multiplicative
+///      DOOM `A_Light1/2` (`extralight`) full-screen flashes (`vc ≈ alpha * vp`).
+///   2. Per-channel non-HUD spatial mean subtraction cancels additive pain/pickup tints.
+///   3. Zeroes HUD (`y >= 84`) and temporal-ONLY lower-weapon box (`y_100 in [46..84), x_160 in [58..104)`).
+/// Exact match to Python `compute_dorsal_diff_v9` (`< 1e-7` parity).
+pub fn compute_dorsal_diff_v9(prev_chw: &[f32], cur_chw: &[f32], diff_chw: &mut [f32]) {
+    const HW: usize = RETINA_H * RETINA_W;
+    const HUD_Y: usize = 84;
+    const NH_PX: usize = HUD_Y * RETINA_W;
+    const INV_NH: f32 = 1.0 / (NH_PX as f32);
+    debug_assert_eq!(prev_chw.len(), 3 * HW);
+    debug_assert_eq!(cur_chw.len(), 3 * HW);
+    debug_assert_eq!(diff_chw.len(), 3 * HW);
+    for c in 0..3 {
+        let base = c * HW;
+        let mut sum_p = 0.0_f32;
+        let mut sum_c = 0.0_f32;
+        for i in 0..NH_PX {
+            sum_p += prev_chw[base + i];
+            sum_c += cur_chw[base + i];
+        }
+        let mu_p = (sum_p * INV_NH).max(0.02);
+        let mu_c = sum_c * INV_NH;
+        let alpha = (mu_c / mu_p).clamp(0.65, 1.55);
+
+        let mut sum_d = 0.0_f32;
+        for i in 0..NH_PX {
+            let d = cur_chw[base + i] - (prev_chw[base + i] * alpha).clamp(0.0, 1.0);
+            diff_chw[base + i] = d;
+            sum_d += d;
+        }
+        let mu_d = sum_d * INV_NH;
+        for i in 0..NH_PX {
+            diff_chw[base + i] -= mu_d;
+        }
+        diff_chw[base + NH_PX..base + HW].fill(0.0);
+        for y in WEAPON_MASK_Y0_100..WEAPON_MASK_Y1_100 {
+            let row = base + y * RETINA_W;
+            diff_chw[row + WEAPON_MASK_X0_160..row + WEAPON_MASK_X1_160].fill(0.0);
         }
     }
 }
@@ -947,11 +991,12 @@ impl Dswgt007Bundle {
         let _ = weber_fechner_adapt_160x100(cur_rgb160, &mut vc);
         let mut xd = vec![0.0_f32; 2 * CH3];
         xd[0..CH3].copy_from_slice(&vc);
-        for i in 0..CH3 {
-            xd[CH3 + i] = vc[i] - vp[i];
-        }
         if self.is_v9 {
-            mask_dorsal_weapon_diff(&mut xd[CH3..]);
+            compute_dorsal_diff_v9(&vp, &vc, &mut xd[CH3..]);
+        } else {
+            for i in 0..CH3 {
+                xd[CH3 + i] = vc[i] - vp[i];
+            }
         }
 
         let conv3x3_s2_p1_lif = |inp: &[f32],
