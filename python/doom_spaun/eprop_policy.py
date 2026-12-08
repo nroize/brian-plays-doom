@@ -631,10 +631,10 @@ class EpropActorCritic:
             self.w_actor_mu[:, :p].zero_()
             self.w_actor_disc[:2, :p].zero_()
             self.w_actor_disc[2, p:].zero_()
-        # Per-head readout L2 norm caps (`[4.0, 4.0, 8.0]` on disc gives 32-LIF wpn_sw `+17` logit range!)
+        # Per-head readout L2 norm caps (`5.0` mu, `[5.5, 5.5, 8.0]` disc un-pins 4-map ATK/USE sharpness!)
         mu_n = self.w_actor_mu.norm(dim=1, keepdim=True).clamp(min=1e-6)
-        self.w_actor_mu.mul_((4.0 / mu_n).clamp(max=1.0))
-        disc_caps = torch.tensor([[4.0], [4.0], [8.0 if p > 0 else 4.0]], device=self.device, dtype=torch.float32)
+        self.w_actor_mu.mul_((5.0 / mu_n).clamp(max=1.0))
+        disc_caps = torch.tensor([[5.5], [5.5], [8.0 if p > 0 else 5.5]], device=self.device, dtype=torch.float32)
         disc_n = self.w_actor_disc.norm(dim=1, keepdim=True).clamp(min=1e-6)
         self.w_actor_disc.mul_((disc_caps / disc_n).clamp(max=1.0))
 
@@ -697,8 +697,8 @@ class EpropActorCritic:
             col_init[0, lo:hi] = init_r
             col_lr[0, lo:hi] = min(max(math.sqrt(init_r), 0.75), 1.80)
             active_mask[0, lo:hi] = 1.0
-        # Gate F2d: boost Hipp wavefront cues (`hipp[2:8]`) LR to 1.5; full 1.0 LR on isolated `ego[10:21]` pool!
-        col_lr[0, hipp_s + 2 : hipp_s + 8] = 1.5
+        # Gate F3b: boost Hipp wavefront cues (`hipp[2:8]`) LR to 2.5 so pure RL + r_nov activates `fr_sin`!
+        col_lr[0, hipp_s + 2 : hipp_s + 8] = 2.5
         col_lr[0, ego_start + 10 : ego_start + 21] = 1.0 if self.n_wpn_pool > 0 else 0.35
         self.w_in_col_lr = col_lr
         self.w_in_active_mask = active_mask

@@ -633,27 +633,27 @@ class WadSpawnSampler:
         self, stage: int, rng: np.random.Generator
     ) -> Optional[tuple[float, float, float, float, float]]:
         """Sample a legally clearable (`key_mask = 0`) geodesic reverse-curriculum spawn for `stage`,
-        mixing natural-spawn replays into every stage to prevent catastrophic forgetting of start rooms:
-          - Stage 0: `70%` near-exit (`d_goal <= min_d + 350u`), `30%` natural map spawn
-          - Stage 1: `60%` final 2-3 rooms (`d_goal <= min_d + 800u`), `40%` natural map spawn
-          - Stage 2: `50%` mid-map (`d_goal <= min_d + 1500u`), `50%` natural map spawn
-          - Stage 3: `15%` Stages 0-2 replay, `85%` natural map spawn
+        using locked-door-invariant quantile-rank slicing on sorted `geodesic_spawns` (`Gate F3b`)
+        while mixing natural-spawn replays into every stage:
+          - Stage 0: `70%` nearest 20% (post-door exit wing), `30%` natural map spawn
+          - Stage 1: `60%` nearest 50% (key hubs & rising-bridge switches), `40%` natural map spawn
+          - Stage 2: `50%` nearest 85% (pre-key ambush chokepoints), `50%` natural map spawn
+          - Stage 3: `20%` Stages 0-2 replay, `80%` natural map spawn
         Returns `(x, y, face_deg, d_goal, dist_from_start)` or `None` for natural spawn.
         """
         if not self.geodesic_spawns:
             return None
         if stage >= 3:
-            if float(rng.random()) >= 0.15:
+            if float(rng.random()) >= 0.20:
                 return None
             stage = int(rng.integers(0, 3))
         else:
             nat_prob = 0.30 if stage == 0 else (0.40 if stage == 1 else 0.50)
             if float(rng.random()) < nat_prob:
                 return None
-        band_cap = self.min_d_goal + (350.0 if stage == 0 else (800.0 if stage == 1 else 1500.0))
-        cands = [s for s in self.geodesic_spawns if s[3] <= band_cap]
-        if not cands:
-            cands = self.geodesic_spawns[: max(1, min(6, len(self.geodesic_spawns)))]
+        q = 0.20 if stage == 0 else (0.50 if stage == 1 else 0.85)
+        k = max(1, min(len(self.geodesic_spawns), int(round(q * len(self.geodesic_spawns)))))
+        cands = self.geodesic_spawns[:k]
         idx = int(rng.integers(0, len(cands)))
         return cands[idx]
 

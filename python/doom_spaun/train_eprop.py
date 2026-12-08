@@ -739,7 +739,7 @@ def train_eprop(args: argparse.Namespace) -> None:
                     st_clr = float(np.mean(stage_clear_win)) if len(stage_clear_win) >= 24 else 0.0
                     max_st_f = args.max_stage_frames
                     if st_clr >= args.stage_advance_clear or (
-                        max_st_f > 0 and (frames_done - stage_start_frames) >= max_st_f and st_clr >= 0.15
+                        max_st_f > 0 and (frames_done - stage_start_frames) >= max_st_f
                     ):
                         old_s = cur_stage
                         stage_snap = out_path.with_name(out_path.stem + f"_s{old_s}" + out_path.suffix)
@@ -806,10 +806,15 @@ def train_eprop(args: argparse.Namespace) -> None:
                         "g_v_over_pi": round(gv_ratio, 3),
                     }
                 )
+                best_min_frames = max(
+                    96_000,
+                    (args.stage_warmup_frames if stage_start_frames > 0 else c_warmup) + 32_000,
+                )
                 if (
                     args.eval_every == 0
+                    and (cur_stage is None or cur_stage >= 3)
                     and len(ep_ret_win) >= 64
-                    and frames_done >= max(96_000, c_warmup + 32_000)
+                    and (frames_done - stage_start_frames) >= best_min_frames
                     and (not freeze_actor)
                     and m_ext > best_score
                 ):
