@@ -768,7 +768,9 @@ class BatchedHexSSPHippocampus:
         coarse_grids = (loc_c3_re @ self.grid_cos_c200 + loc_c3_im @ self.grid_sin_c200).clamp(0.0, 1.0).view(3, self.B, 1, self.wf_res, self.wf_res)
         vis_c200, wall_c200, sal_c200 = coarse_grids[0], coarse_grids[1], coarse_grids[2]
 
-        wb_c = ((wall_c200 - 0.22) / 0.35).clamp(0.0, 1.0)
+        # Visited-corridor protection: any coarse cell walked straight through (`vis_c200 >= 0.80`) stays open
+        # even when bumping side walls at `+80u`, while unvisited dividers (`vis_c200 <= 0.55`) keep 100% barrier!
+        wb_c = ((wall_c200 - 0.22) / 0.35).clamp(0.0, 1.0) * (1.0 - ((vis_c200 - 0.55) / 0.25).clamp(0.0, 1.0))
         wb_c[:, :, self.wf_half, self.wf_half] = 0.0
 
         src_frontier_c = (1.0 - vis_c200).clamp(0.0, 1.0) * (1.0 - wb_c) * self.center_excl_mask

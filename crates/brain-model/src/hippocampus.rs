@@ -989,6 +989,7 @@ impl HexSspCore {
                 0.0
             } else {
                 ((wall_c200[i] - 0.22) / 0.35).clamp(0.0, 1.0)
+                    * (1.0 - ((vis_c200[i] - 0.55) / 0.25).clamp(0.0, 1.0))
             };
             src_frontier_c[i] =
                 (1.0 - vis_c200[i]).clamp(0.0, 1.0) * (1.0 - wb_c) * self.center_excl_mask[i];
