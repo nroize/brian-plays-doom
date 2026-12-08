@@ -102,8 +102,8 @@ def _assemble_policy_obs(
 
 def _default_beta_nov(mode: str, scenario: str) -> float:
     if mode == "multimap":
-        # Thresholded novelty `0.005 * (r_nov_raw - 0.35).clamp(min=0)`: strictly <= +0.00325 < |r_living|=0.0035!
-        return 0.005
+        # Non-farmable thresholded novelty `0.015 * (r_nov_raw - 0.35).clamp(min=0)`: 0.0 on <650-step loops!
+        return 0.015
     sc = scenario.lower()
     if sc == "my_way_home":
         return 0.03
@@ -421,9 +421,9 @@ def train_eprop(args: argparse.Namespace) -> None:
         )
         assert cg_loaded == vc.c_grid, f"C_grid mismatch: policy={cg_loaded} vs vision={vc.c_grid}"
         # Warm-started policies already know discrete actions: zero weapon_switch floor (never toggle W2->W1!)
-        # and gentle 0.003 floor on attack/use (<1 stray pulse / 330 steps, never closes rising doors!)
-        cfg_pol.p_floor_init = (0.003, 0.003, 0.0)
-        cfg_pol.p_floor_final = (0.0005, 0.0005, 0.0)
+        # and ultra-low 0.0005 floor on attack/use (strictly below median idle p_use ~ 0.0037!)
+        cfg_pol.p_floor_init = (0.0005, 0.0005, 0.0)
+        cfg_pol.p_floor_final = (0.0001, 0.0001, 0.0)
         # Gate F2e: freeze the solved 32-LIF `W2->W3` weapon-switcher sub-pool so pure Stage-B RL can never drift it!
         cfg_pol.freeze_wpn_pool = True
         # Override training hyperparameters cleanly & rebuild pathway column LR multipliers!
@@ -806,7 +806,13 @@ def train_eprop(args: argparse.Namespace) -> None:
                         "g_v_over_pi": round(gv_ratio, 3),
                     }
                 )
-                if args.eval_every == 0 and len(ep_ret_win) >= 30 and (not freeze_actor) and m_ext > best_score:
+                if (
+                    args.eval_every == 0
+                    and len(ep_ret_win) >= 64
+                    and frames_done >= max(96_000, c_warmup + 32_000)
+                    and (not freeze_actor)
+                    and m_ext > best_score
+                ):
                     best_score = m_ext
                     policy.save_dsepr001(best_path, c_grid=vc.c_grid)
                 t_log = now

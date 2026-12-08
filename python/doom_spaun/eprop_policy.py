@@ -1160,11 +1160,19 @@ class EpropActorCritic:
             self.E_pi_ap.mul_(gl_pi).addcmul_(L_pi.unsqueeze(2), self.e_bar_ap)
             self.E_V_ap.mul_(gl_v).addcmul_(L_V.unsqueeze(2), self.e_bar_ap)
 
-        self.E_out_mu.mul_(gl_pi).addcmul_(self.pending_g_mu.unsqueeze(2), self.z_filt.unsqueeze(1))
+        p = self.n_wpn_pool
+        z_c = self.z_filt[:, p:] - self.z_filt[:, p:].mean(dim=1, keepdim=True)
+        self.E_out_mu.mul_(gl_pi)
+        self.E_out_mu[:, :, p:].addcmul_(self.pending_g_mu.unsqueeze(2), z_c.unsqueeze(1))
         self.E_out_b_mu.mul_(gl_pi).add_(self.pending_g_mu)
         self.E_out_log_std.mul_(gl_pi).add_(self.pending_g_log_std)
 
-        self.E_out_disc.mul_(gl_pi).addcmul_(self.pending_g_disc.unsqueeze(2), self.z_filt.unsqueeze(1))
+        self.E_out_disc.mul_(gl_pi)
+        self.E_out_disc[:, :2, p:].addcmul_(self.pending_g_disc[:, :2].unsqueeze(2), z_c.unsqueeze(1))
+        if p > 0:
+            self.E_out_disc[:, 2, :p].addcmul_(self.pending_g_disc[:, 2:3], self.z_filt[:, :p])
+        else:
+            self.E_out_disc[:, 2, :].addcmul_(self.pending_g_disc[:, 2:3], z_c)
         self.E_out_b_disc.mul_(gl_pi).add_(self.pending_g_disc)
 
         # Accumulate centered `z_filt - mean(z_filt)` so zero-mean Critic AdamW sees true per-neuron
@@ -1309,17 +1317,22 @@ class EpropActorCritic:
             g_w_rec = torch.zeros_like(self.w_rec)
             g_b_rec = torch.zeros_like(self.b_rec)
         else:
-            # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1`!)
+            # Readout Actor + direct entropy gradient OUTSIDE `delta_pi * E` (`P1-1` + F2f centered `z_c`!)
+            p_act = self.n_wpn_pool
+            z_c = self.z_filt[:, p_act:] - self.z_filt[:, p_act:].mean(dim=1, keepdim=True)
             g_w_mu = (delta_pi.view(-1, 1, 1) * self.E_out_mu).sum(dim=0) * inv_b
             g_b_mu = (delta_pi.unsqueeze(1) * self.E_out_b_mu).sum(dim=0) * inv_b
             # Only apply continuous-std floor entropy if log_std approaches minimum (-2.95 -> crisp aiming!)
             std_floor_push = (self.log_std < -2.95).float() * (c_h * 0.25)
             g_log_std = (delta_pi.unsqueeze(1) * self.E_out_log_std).sum(dim=0) * inv_b + std_floor_push
 
-            g_w_disc = (
-                (delta_pi.view(-1, 1, 1) * self.E_out_disc).sum(dim=0)
-                + c_h * torch.einsum("ba,bj->aj", self.pending_ent_disc, self.z_filt)
-            ) * inv_b
+            g_w_disc = (delta_pi.view(-1, 1, 1) * self.E_out_disc).sum(dim=0)
+            g_w_disc[:2, p_act:].add_(torch.einsum("ba,bj->aj", self.pending_ent_disc[:, :2], z_c), alpha=c_h)
+            if p_act > 0:
+                g_w_disc[2, :p_act].add_(torch.einsum("b,bj->j", self.pending_ent_disc[:, 2], self.z_filt[:, :p_act]), alpha=c_h)
+            else:
+                g_w_disc[2, :].add_(torch.einsum("b,bj->j", self.pending_ent_disc[:, 2], z_c), alpha=c_h)
+            g_w_disc.mul_(inv_b)
             g_b_disc = (
                 (delta_pi.unsqueeze(1) * self.E_out_b_disc).sum(dim=0)
                 + c_h * self.pending_ent_disc.sum(dim=0)
@@ -1387,9 +1400,9 @@ class EpropActorCritic:
                 err_mu_bc[:, 0] = err_mu_bc[:, 0] * fwd_w_bc
                 err_mu_bc[:, 2] = err_mu_bc[:, 2] * 2.0
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Balanced rare-button weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,4,2], neg_w=[1,1,2]`)
-                pos_w_bc = torch.tensor([2.0, 4.0, 2.0], device=self.device, dtype=torch.float32)
-                neg_w_bc = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
+                # Balanced rare-button weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,16], neg_w=[1,1,0.75]`)
+                pos_w_bc = torch.tensor([2.0, 5.0, 16.0], device=self.device, dtype=torch.float32)
+                neg_w_bc = torch.tensor([1.0, 1.0, 0.75], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
                 idle_wpn_bc = (tgt_disc[:, 2] < 0.5) & (bc_disc_probs[:, 2] < 8e-5)
@@ -1397,9 +1410,13 @@ class EpropActorCritic:
 
                 L_bc, _ = self._compute_balanced_feedback(err_mu_bc, err_disc_bc)
 
-                g_w_mu.add_(torch.einsum("ba,bj->aj", err_mu_bc, self.z_filt), alpha=bc_anchor_coef * inv_b)
+                g_w_mu[:, p_act:].add_(torch.einsum("ba,bj->aj", err_mu_bc, z_c), alpha=bc_anchor_coef * inv_b)
                 g_b_mu.add_(err_mu_bc.mean(dim=0), alpha=bc_anchor_coef)
-                g_w_disc.add_(torch.einsum("ba,bj->aj", err_disc_bc, self.z_filt), alpha=bc_anchor_coef * inv_b)
+                g_w_disc[:2, p_act:].add_(torch.einsum("ba,bj->aj", err_disc_bc[:, :2], z_c), alpha=bc_anchor_coef * inv_b)
+                if p_act > 0:
+                    g_w_disc[2, :p_act].add_(torch.einsum("b,bj->j", err_disc_bc[:, 2], self.z_filt[:, :p_act]), alpha=bc_anchor_coef * inv_b)
+                else:
+                    g_w_disc[2, :].add_(torch.einsum("b,bj->j", err_disc_bc[:, 2], z_c), alpha=bc_anchor_coef * inv_b)
                 g_b_disc.add_(err_disc_bc.mean(dim=0), alpha=bc_anchor_coef)
                 g_w_in.add_(torch.einsum("bj,bji->ji", L_bc, self.e_bar_in), alpha=bc_anchor_coef * inv_b)
                 if self.d_ctx > 0:
@@ -1439,6 +1456,9 @@ class EpropActorCritic:
             self._acc_w_disc.mul_(inv_acc)
             self._acc_b_disc.mul_(inv_acc)
             self._zero_isolated_pool_grads()
+            p_act = self.n_wpn_pool
+            self._acc_w_mu[:, p_act:].sub_(self._acc_w_mu[:, p_act:].mean(dim=1, keepdim=True))
+            self._acc_w_disc[:2, p_act:].sub_(self._acc_w_disc[:2, p_act:].mean(dim=1, keepdim=True))
 
             hid_grads = [self._acc_w_in, self._acc_w_rec, self._acc_b_rec]
             if self.d_ctx > 0:
@@ -1498,11 +1518,16 @@ class EpropActorCritic:
                 rate_excess[:freeze_p] = 0.0
             self.b_rec.sub_(rate_excess, alpha=5.0 * lr_hid).clamp_(-2.5, 2.5)
 
+            # Post-AdamW active-slice delta-mean projection: prevents 736-col LIF/ALIF AdamW common-mode DC drift!
+            mu_rm0 = self.w_actor_mu[:, p_act:].mean(dim=1, keepdim=True)
+            disc_rm0 = self.w_actor_disc[:2, p_act:].mean(dim=1, keepdim=True)
             self.opt_w_mu.step(self.w_actor_mu, self._acc_w_mu, lr_out, self.opt_step, eps=1e-6)
+            self.w_actor_mu[:, p_act:].sub_(self.w_actor_mu[:, p_act:].mean(dim=1, keepdim=True) - mu_rm0)
             self.opt_b_mu.step(self.b_actor_mu, self._acc_b_mu, lr_out, self.opt_step, eps=1e-6)
             self.opt_log_std.step(self.log_std, self._acc_log_std, lr_out * 0.5, self.opt_step, eps=1e-6)
             self.log_std.clamp_(self.cfg.log_std_min, self.cfg.log_std_max)
             self.opt_w_disc.step(self.w_actor_disc, self._acc_w_disc, lr_out, self.opt_step, eps=1e-6)
+            self.w_actor_disc[:2, p_act:].sub_(self.w_actor_disc[:2, p_act:].mean(dim=1, keepdim=True) - disc_rm0)
             self.opt_b_disc.step(self.b_actor_disc, self._acc_b_disc, lr_out, self.opt_step, eps=1e-6)
             if freeze_p > 0:
                 self.w_in[:freeze_p].copy_(saved_w_in_p)
@@ -1604,10 +1629,10 @@ class EpropActorCritic:
         fwd_w = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
         err_mu[:, 0] = err_mu[:, 0] * fwd_w
         err_mu[:, 2] = err_mu[:, 2] * 2.0
-        # Class-balanced rare-button BCE weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,4,2], neg_w=[1,1,2]`)
+        # Class-balanced rare-button BCE weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,16], neg_w=[1,1,0.75]`)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([2.0, 4.0, 2.0], device=self.device, dtype=torch.float32)
-        neg_w = torch.tensor([1.0, 1.0, 2.0], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([2.0, 5.0, 16.0], device=self.device, dtype=torch.float32)
+        neg_w = torch.tensor([1.0, 1.0, 0.75], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w
         idle_wpn = (tgt_disc[:, 2] < 0.5) & (disc_probs[:, 2] < 8e-5)
