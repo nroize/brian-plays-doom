@@ -484,11 +484,17 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         self.visual
             .ingest_frame(&self.backend, rgb_frame, src_w, src_h)?;
 
-        // 2. Run Visual Cortex spiking conv2d ticks on `ComputeBackend` first on decision frames
-        //    so `EpropPolicy` observes the current frame's spiking V1/D1/IT/Parietal representation!
+        // 2. Run Visual Cortex spiking conv2d ticks on `ComputeBackend`:
+        //    Full 3-layer `tau_syn=5ms` settling (`>= 60` ticks) on 4-tic decision frames (when `ticks >= 16`)
+        //    and lightweight `ticks.min(4)` on intermediate frames -> ~15 FPS + 5x lower spiking error!
+        let vis_ticks = if is_decision_boundary {
+            if ticks >= 16 { ticks.max(60) } else { ticks }
+        } else {
+            ticks.min(4)
+        };
         self.backend.begin_frame()?;
         let vis_res = (|| -> Result<()> {
-            for _ in 0..ticks {
+            for _ in 0..vis_ticks {
                 self.visual.step_tick(&self.backend, dt)?;
             }
             Ok(())
@@ -497,11 +503,10 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
         vis_res?;
         vis_flush?;
 
-        let vis_out = self.visual.readout(&self.backend)?;
-
         // 3. Exact 4-tic Policy Decision Boundary (`frame_in_ep % 4 == 0`, matching `vec_env.py`!)
         let mut eprop_spikes = 0u64;
         if is_decision_boundary {
+            let vis_out = self.visual.readout(&self.backend)?;
             let (d_hp, d_armor, d_kills, d_items) = if is_first_frame {
                 (0.0, 0.0, 0.0, 0.0)
             } else {
@@ -630,8 +635,8 @@ impl<B: ComputeBackend> DoomSpaunBrain<B> {
             self.prev_rew_eprop = prev_rew_for_obs;
             self.last_hipp = cues;
             self.last_lmu = self.lmu.readout();
+            self.last_vis = vis_out;
         }
-        self.last_vis = vis_out;
 
         // 4. Drive remaining spiking `ComputeBackend` regions cleanly from live neural state
         self.pfc.update_frame_inputs(

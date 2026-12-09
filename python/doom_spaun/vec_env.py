@@ -642,6 +642,7 @@ class _SingleManagedEnv:
         self._init_game_for_entry(self.cur_entry)
 
         assert self.game is not None
+        self.game.set_seed(int(self.rng.integers(1, 2_000_000_000)))
         self.game.new_episode()
         self.smooth_fwd = 0.0
         self.smooth_str = 0.0

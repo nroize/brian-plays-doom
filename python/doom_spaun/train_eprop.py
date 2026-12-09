@@ -614,7 +614,10 @@ def train_eprop(args: argparse.Namespace) -> None:
             prev_rew_for_obs = torch.where(reset_t, torch.zeros_like(r_intero_t), r_intero_t)
             u_lmu_nxt = _build_lmu_input(g_fx_nxt, g_div_nxt, prev_act_for_obs, cues_nxt, ego_t, r_nov_raw * cont_f, ammo_spent_t)
             lmu_nxt = lmu.step(u_lmu_nxt)
-            x_nxt = _assemble_policy_obs(grid_nxt, lmu_nxt, cues_nxt, ego_t, prev_act_for_obs, prev_rew_for_obs)
+            grid_obs = grid_nxt
+            if args.vis_spike_noise > 0.0:
+                grid_obs = grid_nxt + torch.randn_like(grid_nxt) * float(args.vis_spike_noise)
+            x_nxt = _assemble_policy_obs(grid_obs, lmu_nxt, cues_nxt, ego_t, prev_act_for_obs, prev_rew_for_obs)
             if step_i <= obs_calib_steps:
                 policy.update_obs_stats(x_nxt)
 
@@ -952,6 +955,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--accum-steps", type=int, default=4)
     p.add_argument("--lr-hidden-mult", type=float, default=0.35)
     p.add_argument("--beta-nov", type=float, default=None)
+    p.add_argument("--vis-spike-noise", type=float, default=0.0, help="Optional Gaussian noise on visual features during RL for spiking robustness")
     p.add_argument("--cosine-lr", action="store_true")
     p.add_argument("--random-feedback", action="store_true")
     p.add_argument("--log-every", type=int, default=100)
