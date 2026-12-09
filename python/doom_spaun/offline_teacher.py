@@ -428,7 +428,7 @@ class OfflineMultiMapTeacher:
             act[0] = fwd
             act[1] = strafe
             act[2] = turn_cmd
-            aim_fire_tol = 0.115 if h_px > 34.0 else 0.095
+            aim_fire_tol = 0.130 if h_px > 34.0 else 0.110
             if abs(aim_left) < aim_fire_tol and not close_barrel:
                 act[3] = 1.0
             self.use_wait_steps = 0
@@ -677,7 +677,7 @@ class OfflineMultiMapTeacher:
                 if tgt.kind in ("door", "lift", "trigger", "exit"):
                     already_trig = tgt.kind == "trigger" and tgt.trigger_tag > 0 and (tgt.trigger_tag in self.activated_tags)
                     is_use_ready = (self.node_cooldown.get(tgt.idx, 0) <= self.step_i) and (not already_trig)
-                    use_reach = 56.0 if is_wall_switch else 54.0
+                    use_reach = 58.0 if is_wall_switch else 64.0
                     cur_reach_dist = dist_wall if is_wall_switch else dist_t
                     # If approaching/inside a door and depth buffer clearly sees far open hallway beyond it, walk straight through!
                     door_already_open = (

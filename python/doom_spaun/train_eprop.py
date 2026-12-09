@@ -456,7 +456,7 @@ def train_eprop(args: argparse.Namespace) -> None:
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     best_path = out_path.with_name(out_path.stem + "_best" + out_path.suffix)
-    snap75_path = out_path.with_name(out_path.stem + "_75pct" + out_path.suffix)
+    snap85_path = out_path.with_name(out_path.stem + "_85pct" + out_path.suffix)
 
     # Phase 4.3: default 64,000-frame Critic warmup whenever --init-weights is provided!
     c_warmup = args.critic_warmup_frames
@@ -648,26 +648,31 @@ def train_eprop(args: argparse.Namespace) -> None:
                     stage_warmup_min_step = 0
                     stage_warmup_max_step = 0
             freeze_actor = (not initial_warmup_done) or (step_i <= stage_warmup_max_step)
-            lr_scale = cos_w * 0.92 + 0.08 if args.cosine_lr else 1.0
-            # Post-warmup annealed DAPG teacher anchor (`R4-4`): starts full strength at `actor_unfreeze_step`,
-            # decays linearly to strictly `0.0` at 75% of post-warmup steps (final 25% = 100% pure RL!)
+            lr_scale = cos_w * 0.70 + 0.30 if args.cosine_lr else 1.0
+            # Post-warmup annealed DAPG teacher anchor (v5.1): decays `bc_init -> 0.010` over `0..50%`,
+            # holds `0.010` drift-guard floor over `50..85%` (combat/slime/exit TD dominates 50:1 while
+            # blocking quiet-corridor USE drift!), saves `_85pct`, then decays `0.010 -> 0.0` over `85..100%`.
             if use_bc_anchor:
+                bc_init = float(args.bc_anchor_coef)
+                bc_floor = min(0.010, bc_init)
                 if not initial_warmup_done:
-                    cur_bc = float(args.bc_anchor_coef)
+                    cur_bc = bc_init
                 else:
                     post_tot = max(1, total_steps - actor_unfreeze_step)
                     post_frac = float(step_i - actor_unfreeze_step) / float(post_tot)
-                    if post_frac < 0.75:
-                        cur_bc = float(args.bc_anchor_coef) * (1.0 - post_frac / 0.75)
+                    if post_frac < 0.50:
+                        cur_bc = bc_init - (bc_init - bc_floor) * (post_frac / 0.50)
+                    elif post_frac < 0.85:
+                        cur_bc = bc_floor
                     else:
-                        cur_bc = 0.0
                         if not saved_75pct:
-                            policy.save_dsepr001(snap75_path, c_grid=vc.c_grid)
+                            policy.save_dsepr001(snap85_path, c_grid=vc.c_grid)
                             saved_75pct = True
                             print(
-                                f"  >>> [BC Anchor -> 0.0] Saved 75% snapshot -> {snap75_path} (final 25% = pure RL!)",
+                                f"  >>> [BC Anchor 85% Floor Snapshot] Saved -> {snap85_path} (final 15% anneal -> 0.0)",
                                 flush=True,
                             )
+                        cur_bc = bc_floor * max(0.0, 1.0 - (post_frac - 0.85) / 0.15)
             else:
                 cur_bc = 0.0
 

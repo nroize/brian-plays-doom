@@ -640,10 +640,10 @@ class EpropActorCritic:
             self.w_actor_mu[:, :p].zero_()
             self.w_actor_disc[:2, :p].zero_()
             self.w_actor_disc[2, p:].zero_()
-        # Per-head readout L2 norm caps (`5.0` mu, `[5.5, 5.5, 8.0]` disc un-pins 4-map ATK/USE sharpness!)
+        # Per-head readout L2 norm caps (`5.0` mu, `[6.5, 6.5, 8.0]` disc un-pins ATK/USE sharpness!)
         mu_n = self.w_actor_mu.norm(dim=1, keepdim=True).clamp(min=1e-6)
         self.w_actor_mu.mul_((5.0 / mu_n).clamp(max=1.0))
-        disc_caps = torch.tensor([[5.5], [5.5], [8.0 if p > 0 else 5.5]], device=self.device, dtype=torch.float32)
+        disc_caps = torch.tensor([[6.5], [6.5], [8.0 if p > 0 else 6.5]], device=self.device, dtype=torch.float32)
         disc_n = self.w_actor_disc.norm(dim=1, keepdim=True).clamp(min=1e-6)
         self.w_actor_disc.mul_((disc_caps / disc_n).clamp(max=1.0))
 
@@ -1419,8 +1419,8 @@ class EpropActorCritic:
                 err_mu_bc[:, 0] = err_mu_bc[:, 0] * fwd_w_bc
                 err_mu_bc[:, 2] = err_mu_bc[:, 2] * 2.0
                 tgt_disc = bc_target_actions[:, 3:6]
-                # Balanced rare-button weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,8], neg_w=[1,1,1.25]`)
-                pos_w_bc = torch.tensor([2.0, 5.0, 8.0], device=self.device, dtype=torch.float32)
+                # Balanced rare-button weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[3,8,8], neg_w=[1,1,1.25]`)
+                pos_w_bc = torch.tensor([3.0, 8.0, 8.0], device=self.device, dtype=torch.float32)
                 neg_w_bc = torch.tensor([1.0, 1.0, 1.25], device=self.device, dtype=torch.float32)
                 disc_w_bc = torch.where(tgt_disc > 0.5, pos_w_bc, neg_w_bc)
                 err_disc_bc = (tgt_disc - bc_disc_probs) * disc_w_bc
@@ -1648,9 +1648,9 @@ class EpropActorCritic:
         fwd_w = torch.where(tgt_cont[:, 0] > 0.25, 2.0, 1.0)
         err_mu[:, 0] = err_mu[:, 0] * fwd_w
         err_mu[:, 2] = err_mu[:, 2] * 2.0
-        # Class-balanced rare-button BCE weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[2,5,8], neg_w=[1,1,1.25]`)
+        # Class-balanced rare-button BCE weighting + isolated 32-LIF `wpn_sw` sub-pool (`pos_w=[3,8,8], neg_w=[1,1,1.25]`)
         tgt_disc = target_actions[:, 3:6]
-        pos_w = torch.tensor([2.0, 5.0, 8.0], device=self.device, dtype=torch.float32)
+        pos_w = torch.tensor([3.0, 8.0, 8.0], device=self.device, dtype=torch.float32)
         neg_w = torch.tensor([1.0, 1.0, 1.25], device=self.device, dtype=torch.float32)
         disc_w = torch.where(tgt_disc > 0.5, pos_w, neg_w)
         err_disc = (tgt_disc - disc_probs) * disc_w

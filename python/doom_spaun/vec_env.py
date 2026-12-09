@@ -951,7 +951,7 @@ class _SingleManagedEnv:
             reward_parts_slot[0] = reward
         elif self.cur_entry.kind == "door_switch_micro":
             r_exit = 5.0 if door_crossed else 0.0
-            r_surv = -0.04 * max(0.0, -d_hp) - (4.0 if died else 0.0)
+            r_surv = -0.07 * max(0.0, -d_hp) - (5.0 if died else 0.0)
             r_liv = -0.004 + r_miss_attack + r_wpn_cost + r_use_cost + r_turn_effort
             reward_parts_slot[1] = r_surv
             reward_parts_slot[4] = r_exit
@@ -960,7 +960,7 @@ class _SingleManagedEnv:
         else:
             # Unified exploit-free domain-general reward (P0-1, P0-4, Phase 4.3 effort & per-pool ammo costs)
             r_combat = 1.5 * float(d_kills) + 0.15 * float(d_hits)
-            r_surv = -0.04 * max(0.0, -d_hp) - (4.0 if died else 0.0)
+            r_surv = -0.07 * max(0.0, -d_hp) - (5.0 if died else 0.0)
             # Weighted total-inventory ammo pickups (per-pool <= wasted-ammo cost to block max-cap farm!)
             ammo_gain = (
                 0.005 * max(0.0, float(d_ammo[0]))   # Bullets
@@ -1539,8 +1539,8 @@ def build_micro_pool(scenario: str, wad_path: Optional[str] = None) -> list[MapE
 def build_single_map_pool(
     doom1_wad: str,
     doom_map: str = "e1m1",
-    skill_min: int = 1,
-    skill_max: int = 3,
+    skill_min: int = 2,
+    skill_max: int = 2,
     mid_spawn_prob: float = 0.0,
     episode_timeout_tics: int = 8400,
 ) -> list[MapEntry]:
@@ -1579,8 +1579,8 @@ def build_multimap_train_pool(
                         name=f"doom1_{m}",
                         wad_path=str(Path(doom1_wad).resolve()),
                         doom_map=m,
-                        skill_min=1,
-                        skill_max=3,
+                        skill_min=2,
+                        skill_max=2,
                         episode_timeout_tics=episode_timeout_tics,
                         mid_spawn_prob=mid_spawn_prob,
                         use_native_reward=False,
@@ -1596,8 +1596,8 @@ def build_multimap_train_pool(
                     name=f"freedoom1_{m}",
                     wad_path=f1,
                     doom_map=m,
-                    skill_min=1,
-                    skill_max=3,
+                    skill_min=2,
+                    skill_max=2,
                     episode_timeout_tics=episode_timeout_tics,
                     mid_spawn_prob=mid_spawn_prob,
                     use_native_reward=False,
